@@ -205,6 +205,7 @@ test('default-off hub fails closed without calling resolvers, providers, or audi
   await hub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front' }),
   await hub.requestMedia({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', capability: CAPABILITIES.MEDIA_STILL }),
   await hub.controlDevice({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', capability: CAPABILITIES.CONTROL_ARM, requestId: 'req-1' }),
+  await hub.reconcileControlRequest({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', requestId: 'req-1', verifiedState: 'disarmed' }),
   await hub.prepareMediaForAi({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', capability: CAPABILITIES.MEDIA_STILL, mediaId: 'm-1', purpose: 'check', aiProvider: 'local' })
  ]) {
   assert.equal(res.ok, false);
@@ -348,20 +349,42 @@ test('default-deny per-member, per-room, device approval, and policy boundaries 
  assert.equal((await brokenDeviceHub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).code, 'device_unavailable');
 });
 
-test('stale polled data, Blink poll throttling, and concurrent status coalescing', async () => {
+test('stale polled data, Blink poll throttling, and concurrent read coalescing', async () => {
  let observedOffset = 15_000;
- let releaseSlowCall;
- let slowOnce = true;
+ let releaseSlowStatus;
+ let releaseSlowEvents;
+ let releaseSlowMedia;
+ let slowStatusOnce = true;
+ let slowEventsOnce = true;
+ let slowMediaOnce = true;
+ let mediaSeq = 0;
  const f = createFixture({
   providers: {
    blink: {
     async getStatus({ deviceId }) {
      f.calls.blink.push(['getStatus', deviceId]);
-     if (slowOnce) {
-      slowOnce = false;
-      await new Promise(resolve => { releaseSlowCall = resolve; });
+     if (slowStatusOnce) {
+      slowStatusOnce = false;
+      await new Promise(resolve => { releaseSlowStatus = resolve; });
      }
      return { online: true, armed: true, batteryPercent: 80, wifiRssi: -60, observedAt: f.now() - observedOffset };
+    },
+    async getEvents({ deviceId }) {
+     f.calls.blink.push(['getEvents', deviceId]);
+     if (slowEventsOnce) {
+      slowEventsOnce = false;
+      await new Promise(resolve => { releaseSlowEvents = resolve; });
+     }
+     return [{ eventId: 'blink-evt-1', type: 'motion', occurredAt: f.now() - 5_000, entityDomain: 'blink' }];
+    },
+    async getMedia({ deviceId, capability }) {
+     f.calls.blink.push(['getMedia', deviceId, capability]);
+     if (slowMediaOnce) {
+      slowMediaOnce = false;
+      await new Promise(resolve => { releaseSlowMedia = resolve; });
+     }
+     mediaSeq++;
+     return { mediaId: `blink-still-${mediaSeq}`, contentType: 'image/jpeg', capturedAt: f.now() - 4_000 };
     }
    }
   }
@@ -371,7 +394,7 @@ test('stale polled data, Blink poll throttling, and concurrent status coalescing
  const p1 = f.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
  const p2 = f.hub.queryStatus({ subject: 'parent-sub', room: 'family', deviceId: 'blink-porch' });
  await new Promise(r => setImmediate(r));
- releaseSlowCall();
+ releaseSlowStatus();
  const [r1, r2] = await Promise.all([p1, p2]);
  assert.equal(r1.ok, true);
  assert.equal(r2.ok, true);
@@ -379,7 +402,7 @@ test('stale polled data, Blink poll throttling, and concurrent status coalescing
  assert.equal(r1.stale, false);
  assert.equal(r1.cloudDependent, true);
  assert.equal(r1.polled, true);
- assert.equal(f.calls.blink.length, 1);
+ assert.equal(f.calls.blink.filter(c => c[0] === 'getStatus').length, 1);
 
  // Within minPollIntervalMs (10s), cached snapshot is returned without re-polling Blink
  f.advance(5_000);
@@ -387,7 +410,7 @@ test('stale polled data, Blink poll throttling, and concurrent status coalescing
  assert.equal(cached.ok, true);
  assert.equal(cached.cached, true);
  assert.equal(cached.attempts, 0);
- assert.equal(f.calls.blink.length, 1);
+ assert.equal(f.calls.blink.filter(c => c[0] === 'getStatus').length, 1);
 
  // Advance past minPollIntervalMs and return stale observedAt (>60s)
  f.advance(10_000);
@@ -416,9 +439,78 @@ test('stale polled data, Blink poll throttling, and concurrent status coalescing
  assert.equal(futureTs.freshness, 'unknown');
  assert.equal(futureTs.stale, true);
  assert.equal(futureTs.observedAt, null);
+
+ // Five simultaneous event reads coalesce into a single Blink getEvents call
+ const evtPromises = Array.from({ length: 5 }, (_, idx) =>
+  f.hub.queryEvents({ subject: idx % 2 === 0 ? 'owner-sub' : 'parent-sub', room: 'family', deviceId: 'blink-porch' })
+ );
+ await new Promise(r => setImmediate(r));
+ releaseSlowEvents();
+ const evtResults = await Promise.all(evtPromises);
+ assert.equal(f.calls.blink.filter(c => c[0] === 'getEvents').length, 1);
+ for (const res of evtResults) {
+  assert.equal(res.ok, true);
+  assert.equal(res.cached, false);
+  assert.equal(res.attempts, 1);
+  assert.equal(res.events.length, 1);
+ }
+
+ // Immediate event repeat within minPollIntervalMs returns cached result without calling provider
+ f.advance(5_000);
+ const cachedEvts = await f.hub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ assert.equal(cachedEvts.ok, true);
+ assert.equal(cachedEvts.cached, true);
+ assert.equal(cachedEvts.attempts, 0);
+ assert.equal(cachedEvts.events.length, 0);
+ assert.equal(cachedEvts.deduplicatedCount, 1);
+ assert.equal(f.calls.blink.filter(c => c[0] === 'getEvents').length, 1);
+
+ // After minPollIntervalMs (still within dedupeTtlMs), provider is re-polled and duplicates are filtered
+ f.advance(10_000);
+ const repolledEvts = await f.hub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ assert.equal(repolledEvts.ok, true);
+ assert.equal(repolledEvts.cached, false);
+ assert.equal(repolledEvts.attempts, 1);
+ assert.equal(repolledEvts.events.length, 0);
+ assert.equal(repolledEvts.deduplicatedCount, 1);
+ assert.equal(f.calls.blink.filter(c => c[0] === 'getEvents').length, 2);
+
+ // Five simultaneous media.still reads coalesce into a single Blink getMedia call
+ const mediaPromises = Array.from({ length: 5 }, () =>
+  f.hub.requestMedia({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', capability: CAPABILITIES.MEDIA_STILL })
+ );
+ await new Promise(r => setImmediate(r));
+ releaseSlowMedia();
+ const mediaResults = await Promise.all(mediaPromises);
+ assert.equal(f.calls.blink.filter(c => c[0] === 'getMedia').length, 1);
+ for (const res of mediaResults) {
+  assert.equal(res.ok, true);
+  assert.equal(res.cached, false);
+  assert.equal(res.attempts, 1);
+  assert.equal(res.mediaId, 'blink-still-1');
+ }
+
+ // Immediate media repeat within minPollIntervalMs returns cached handle without calling provider
+ f.advance(5_000);
+ const cachedMedia = await f.hub.requestMedia({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', capability: CAPABILITIES.MEDIA_STILL });
+ assert.equal(cachedMedia.ok, true);
+ assert.equal(cachedMedia.cached, true);
+ assert.equal(cachedMedia.attempts, 0);
+ assert.equal(cachedMedia.mediaId, 'blink-still-1');
+ assert.equal(cachedMedia.ageMs, 9_000);
+ assert.equal(f.calls.blink.filter(c => c[0] === 'getMedia').length, 1);
+
+ // After minPollIntervalMs, media refreshes from provider
+ f.advance(10_000);
+ const refreshedMedia = await f.hub.requestMedia({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', capability: CAPABILITIES.MEDIA_STILL });
+ assert.equal(refreshedMedia.ok, true);
+ assert.equal(refreshedMedia.cached, false);
+ assert.equal(refreshedMedia.attempts, 1);
+ assert.equal(refreshedMedia.mediaId, 'blink-still-2');
+ assert.equal(f.calls.blink.filter(c => c[0] === 'getMedia').length, 2);
 });
 
-test('unavailable providers, bounded transient retries, non-retryable auth errors, and event deduplication', async () => {
+test('unavailable providers, bounded transient retries, non-retryable auth errors, throttling cooldowns, and event deduplication', async () => {
  // Missing provider adapters fail closed (also exercises default clock/retry/stale/no-audit config)
  const emptyProvidersHub = createBlinkRingHub({
   enabled: true,
@@ -459,17 +551,30 @@ test('unavailable providers, bounded transient retries, non-retryable auth error
  assert.equal(blinkMedia.ok, true);
  assert.equal(blinkMedia.contentType, 'application/octet-stream');
 
- // Transient 503 & explicit retryable errors retry; non-retryable 401 & string throws do NOT retry
+ // Transient 503 & explicit retryable errors retry; non-retryable 401/403 (even if retryable: true) & string throws do NOT retry
  let statusAttempts = 0;
  let eventAttempts = 0;
+ let mediaAttempts = 0;
  let blinkRetryAttempts = 0;
+ let ringEventTimestamp = null;
  const f = createFixture({
   providers: {
    blink: {
     async getStatus() {
      blinkRetryAttempts++;
-     if (blinkRetryAttempts === 1) throw { retryable: true, message: 'rate limited' };
-     throw 'non-object-failure';
+     if (blinkRetryAttempts === 1) throw { retryable: true, message: 'transient upstream glitch' };
+     if (blinkRetryAttempts === 2) throw 'non-object-failure';
+     if (blinkRetryAttempts === 3) {
+      const err = Error('forbidden 2FA challenge');
+      err.statusCode = 403;
+      err.retryable = true;
+      err.code = 'ETIMEDOUT';
+      throw err;
+     }
+     const err = Error('explicitly non-retryable 503');
+     err.status = 503;
+     err.retryable = false;
+     throw err;
     }
    },
    ring: {
@@ -487,17 +592,19 @@ test('unavailable providers, bounded transient retries, non-retryable auth error
      if (eventAttempts === 1) {
       const err = Error('unauthorized 2FA expired');
       err.status = 401;
-      err.retryable = false;
+      err.retryable = true;
       throw err;
      }
+     if (ringEventTimestamp === null) ringEventTimestamp = f.now();
      return [
-      { eventId: 'evt-1', type: 'ding', occurredAt: f.now() - 2_000, entityDomain: 'event' },
-      { type: 'motion', occurredAt: f.now() - 1_000, entityDomain: 'event' },
-      { eventId: 'legacy-1', type: 'motion', occurredAt: f.now() - 1_000, entityDomain: 'binary_sensor' },
+      { eventId: 'evt-1', type: 'ding', occurredAt: ringEventTimestamp - 2_000, entityDomain: 'event' },
+      { type: 'motion', occurredAt: ringEventTimestamp - 1_000, entityDomain: 'event' },
+      { eventId: 'legacy-1', type: 'motion', occurredAt: ringEventTimestamp - 1_000, entityDomain: 'binary_sensor' },
       null
      ];
     },
     async getMedia() {
+     mediaAttempts++;
      const err = new Error('timeout');
      err.name = 'AbortError';
      throw err;
@@ -509,34 +616,77 @@ test('unavailable providers, bounded transient retries, non-retryable auth error
  const blinkRetryFail = await f.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
  assert.equal(blinkRetryFail.ok, false);
  assert.equal(blinkRetryFail.attempts, 2);
+ assert.equal(blinkRetryFail.retryAfterMs, 10_000);
+
+ // Failed poll enforces cooldown so immediate retry does not hit provider
+ const blinkInCooldown = await f.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ assert.equal(blinkInCooldown.ok, false);
+ assert.equal(blinkInCooldown.code, 'provider_unavailable');
+ assert.equal(blinkInCooldown.attempts, 0);
+ assert.equal(blinkRetryAttempts, 2);
+
+ // 403 with retryable: true and ETIMEDOUT NEVER retries (attempts === 1)
+ f.advance(10_000);
+ const forbiddenFail = await f.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ assert.equal(forbiddenFail.ok, false);
+ assert.equal(forbiddenFail.code, 'provider_unavailable');
+ assert.equal(forbiddenFail.attempts, 1);
+
+ // Non-auth error with retryable: false does not retry (attempts === 1)
+ f.advance(10_000);
+ const nonRetryable503 = await f.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ assert.equal(nonRetryable503.ok, false);
+ assert.equal(nonRetryable503.attempts, 1);
 
  const statusRes = await f.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front' });
  assert.equal(statusRes.ok, true);
  assert.equal(statusRes.attempts, 2);
 
- // 401 does not retry (attempts === 1)
+ // 401 with retryable: true NEVER retries (attempts === 1) and triggers shared device cooldown
  const authFail = await f.hub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front' });
  assert.equal(authFail.ok, false);
  assert.equal(authFail.code, 'provider_unavailable');
  assert.equal(authFail.attempts, 1);
+ assert.equal(authFail.retryAfterMs, 10_000);
 
- // AbortError exhausts maxAttempts (2)
+ // Shared device cooldown blocks requestMedia immediately after failed queryEvents
+ const mediaCooldown = await f.hub.requestMedia({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front', capability: CAPABILITIES.MEDIA_LIVE_VIEW });
+ assert.equal(mediaCooldown.ok, false);
+ assert.equal(mediaCooldown.code, 'provider_unavailable');
+ assert.equal(mediaCooldown.attempts, 0);
+ assert.equal(mediaAttempts, 0);
+
+ // After cooldown elapses, AbortError exhausts maxAttempts (2)
+ f.advance(10_000);
  const mediaFail = await f.hub.requestMedia({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front', capability: CAPABILITIES.MEDIA_LIVE_VIEW });
  assert.equal(mediaFail.ok, false);
  assert.equal(mediaFail.code, 'provider_unavailable');
  assert.equal(mediaFail.attempts, 2);
 
  // Event polling filters legacy binary_sensor and deduplicates repeated events across polls
+ f.advance(10_000);
  const poll1 = await f.hub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front' });
  assert.equal(poll1.ok, true);
  assert.equal(poll1.events.length, 2);
  assert.equal(poll1.deduplicatedCount, 0);
  assert.deepEqual(poll1.events.map(e => e.type), ['ding', 'motion']);
 
+ // Immediate repeat hits events cache without re-polling provider
  const poll2 = await f.hub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front' });
  assert.equal(poll2.ok, true);
+ assert.equal(poll2.cached, true);
+ assert.equal(poll2.attempts, 0);
  assert.equal(poll2.events.length, 0);
  assert.equal(poll2.deduplicatedCount, 2);
+
+ // Advancing past minPollIntervalMs re-polls provider and exercises seenEvents deduplication
+ f.advance(10_000);
+ const poll2Fresh = await f.hub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front' });
+ assert.equal(poll2Fresh.ok, true);
+ assert.equal(poll2Fresh.cached, false);
+ assert.equal(poll2Fresh.attempts, 1);
+ assert.equal(poll2Fresh.events.length, 0);
+ assert.equal(poll2Fresh.deduplicatedCount, 2);
 
  // After dedupeTtlMs elapses, events can be observed again if emitted anew
  f.advance(65_000);
@@ -544,8 +694,146 @@ test('unavailable providers, bounded transient retries, non-retryable auth error
  assert.equal(poll3.ok, true);
  assert.equal(poll3.events.length, 2);
 
+ // HTTP 429 and Retry-After hints never retry immediately and enforce shared cooldown across all read paths
+ let throttleMode = 'status429';
+ let throttleStatusCalls = 0;
+ let throttleEventCalls = 0;
+ let throttleMediaCalls = 0;
+ let releaseConcurrentEvents;
+ const throttleFixture = createFixture({
+  providers: {
+   blink: {
+    async getStatus() {
+     throttleStatusCalls++;
+     if (throttleMode === 'status429') {
+      const err = Error('too many requests');
+      err.status = 429;
+      err.retryable = true;
+      err.retryAfterMs = 25_000;
+      throw err;
+     }
+     if (throttleMode === 'concurrent429') {
+      const err = Error('rate limited');
+      err.status = 429;
+      err.retryAfterMs = 30_000;
+      throw err;
+     }
+     return { online: true, armed: true, observedAt: throttleFixture.now() - 1_000 };
+    },
+    async getEvents() {
+     throttleEventCalls++;
+     if (throttleMode === 'events429') {
+      const err = Error('rate limited events');
+      err.status = 429;
+      err.retryAfter = 15;
+      throw err;
+     }
+     if (throttleMode === 'concurrent429') {
+      await new Promise(resolve => { releaseConcurrentEvents = resolve; });
+      const err = Error('downstream failure');
+      err.status = 500;
+      err.retryable = false;
+      throw err;
+     }
+     return [{ eventId: 'ok-evt', type: 'motion', occurredAt: throttleFixture.now() - 1_000 }];
+    },
+    async getMedia() {
+     throttleMediaCalls++;
+     if (throttleMode === 'mediaHeaderHint') {
+      const err = Error('slow down');
+      err.status = 503;
+      err.headers = { 'retry-after': '12' };
+      throw err;
+     }
+     return { mediaId: 'ok-media', contentType: 'image/jpeg', capturedAt: throttleFixture.now() - 1_000 };
+    }
+   }
+  }
+ });
+
+ const t429 = await throttleFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ assert.equal(t429.ok, false);
+ assert.equal(t429.code, 'provider_throttled');
+ assert.equal(t429.attempts, 1);
+ assert.equal(t429.retryAfterMs, 25_000);
+ assert.equal(throttleStatusCalls, 1);
+
+ // Shared cooldown blocks status, events, and media reads until Retry-After elapses
+ throttleFixture.advance(5_000);
+ const blockedStatus = await throttleFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ const blockedEvents = await throttleFixture.hub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ const blockedMedia = await throttleFixture.hub.requestMedia({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', capability: CAPABILITIES.MEDIA_STILL });
+ assert.equal(blockedStatus.code, 'provider_throttled');
+ assert.equal(blockedStatus.attempts, 0);
+ assert.equal(blockedStatus.retryAfterMs, 20_000);
+ assert.equal(blockedEvents.code, 'provider_throttled');
+ assert.equal(blockedEvents.attempts, 0);
+ assert.equal(blockedEvents.retryAfterMs, 20_000);
+ assert.equal(blockedMedia.code, 'provider_throttled');
+ assert.equal(blockedMedia.attempts, 0);
+ assert.equal(blockedMedia.retryAfterMs, 20_000);
+ assert.equal(throttleStatusCalls, 1);
+ assert.equal(throttleEventCalls, 0);
+ assert.equal(throttleMediaCalls, 0);
+
+ // Once cooldown expires, reads resume; test numeric retryAfter (seconds) on queryEvents
+ throttleFixture.advance(20_000);
+ throttleMode = 'events429';
+ const ev429 = await throttleFixture.hub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ assert.equal(ev429.ok, false);
+ assert.equal(ev429.code, 'provider_throttled');
+ assert.equal(ev429.attempts, 1);
+ assert.equal(ev429.retryAfterMs, 15_000);
+
+ // Test headers['retry-after'] hint on requestMedia
+ throttleFixture.advance(15_000);
+ throttleMode = 'mediaHeaderHint';
+ const mediaHint = await throttleFixture.hub.requestMedia({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', capability: CAPABILITIES.MEDIA_STILL });
+ assert.equal(mediaHint.ok, false);
+ assert.equal(mediaHint.code, 'provider_throttled');
+ assert.equal(mediaHint.attempts, 1);
+ assert.equal(mediaHint.retryAfterMs, 12_000);
+
+ // Concurrent status 429 (30s) + slower events 500 preserves longer 30s throttled cooldown
+ throttleFixture.advance(12_000);
+ throttleMode = 'concurrent429';
+ const concurrentEv = throttleFixture.hub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ const concurrentSt = await throttleFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ assert.equal(concurrentSt.code, 'provider_throttled');
+ assert.equal(concurrentSt.retryAfterMs, 30_000);
+ releaseConcurrentEvents();
+ const concurrentEvRes = await concurrentEv;
+ assert.equal(concurrentEvRes.code, 'provider_unavailable');
+ throttleFixture.advance(15_000);
+ const stillThrottled = await throttleFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' });
+ assert.equal(stillThrottled.code, 'provider_throttled');
+ assert.equal(stillThrottled.attempts, 0);
+ assert.equal(stillThrottled.retryAfterMs, 15_000);
+
+ // After full 30s cooldown expires, reads succeed again
+ throttleFixture.advance(15_000);
+ throttleMode = 'ok';
+ assert.equal((await throttleFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).ok, true);
+
+ // minPollIntervalMs: 0 skips failure cooldown when no Retry-After hint is provided
+ let zeroPollCalls = 0;
+ const zeroCooldownHub = createFixture({
+  retryPolicy: { maxAttempts: 1, minPollIntervalMs: 0 },
+  providers: {
+   blink: {
+    async getStatus() {
+     zeroPollCalls++;
+     throw Error('transient');
+    }
+   }
+  }
+ }).hub;
+ assert.equal((await zeroCooldownHub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).retryAfterMs, 0);
+ assert.equal((await zeroCooldownHub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).attempts, 1);
+ assert.equal(zeroPollCalls, 2);
+
  // Malformed provider payloads fail closed
- const badPayloadHub = createFixture({
+ const badPayloadFixture = createFixture({
   providers: {
    blink: {
     async getStatus() { return 'not-an-object'; },
@@ -553,10 +841,12 @@ test('unavailable providers, bounded transient retries, non-retryable auth error
     async getMedia() { return { mediaId: 'bad space' }; }
    }
   }
- }).hub;
- assert.equal((await badPayloadHub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).code, 'provider_unavailable');
- assert.equal((await badPayloadHub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).code, 'provider_unavailable');
- assert.equal((await badPayloadHub.requestMedia({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', capability: CAPABILITIES.MEDIA_STILL })).code, 'provider_unavailable');
+ });
+ assert.equal((await badPayloadFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).code, 'provider_unavailable');
+ badPayloadFixture.advance(10_000);
+ assert.equal((await badPayloadFixture.hub.queryEvents({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).code, 'provider_unavailable');
+ badPayloadFixture.advance(10_000);
+ assert.equal((await badPayloadFixture.hub.requestMedia({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', capability: CAPABILITIES.MEDIA_STILL })).code, 'provider_unavailable');
 });
 
 test('device control requires owner role, explicit approval, idempotency, concurrency safety, and never auto-retries', async () => {
@@ -777,6 +1067,353 @@ test('device control requires owner role, explicit approval, idempotency, concur
   requestId: 'req-no-adapter',
   approval: { approvalId: 'app-7', expiresAt: noControlAdapter.now() + 30_000, confirmation: 'approve:req-no-adapter:blink-porch:control.arm' }
  })).code, 'provider_unavailable');
+
+ // Non-JSON-safe params rejected synchronously before approval/provider
+ const circular = {};
+ circular.self = circular;
+ for (const badParams of [
+  null,
+  ['array-not-object'],
+  new Date(),
+  { fn: () => {} },
+  { level: Infinity },
+  { zones: [Symbol('bad')] },
+  circular
+ ]) {
+  const res = await f.hub.controlDevice({
+   subject: 'owner-sub',
+   room: 'family',
+   deviceId: 'blink-porch',
+   capability: CAPABILITIES.CONTROL_ARM,
+   params: badParams,
+   requestId: 'req-bad-params',
+   approval: { approvalId: 'app-bad', expiresAt: f.now() + 30_000, confirmation: 'approve:req-bad-params:blink-porch:control.arm' }
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'invalid_request');
+ }
+
+ // Null-prototype plain object params are accepted and immutable
+ const nullProtoParams = Object.assign(Object.create(null), { armed: true, note: null });
+ const nullProtoRes = await f.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'blink-porch',
+  capability: CAPABILITIES.CONTROL_ARM,
+  params: nullProtoParams,
+  requestId: 'req-null-proto',
+  approval: { approvalId: 'app-np', expiresAt: f.now() + 30_000, confirmation: 'approve:req-null-proto:blink-porch:control.arm' }
+ });
+ assert.equal(nullProtoRes.ok, true);
+
+ // Mutating params (top-level + nested object/array) while verifyControlApproval is pending
+ // cannot alter approved or dispatched parameters, nor desync deduplication fingerprint
+ let releaseMutateApproval;
+ let approvedParamsSeen;
+ let dispatchedParamsSeen;
+ const mutateFixture = createFixture({
+  verifyControlApproval: async ctx => {
+   approvedParamsSeen = ctx.params;
+   assert.equal(Object.isFrozen(ctx.params), true);
+   assert.equal(Object.isFrozen(ctx.params.nested), true);
+   assert.equal(Object.isFrozen(ctx.params.zones), true);
+   await releaseMutateApproval;
+   return ctx.confirmation === `approve:${ctx.requestId}:${ctx.deviceId}:${ctx.capability}`;
+  },
+  providers: {
+   blink: {
+    async control({ params }) {
+     dispatchedParamsSeen = params;
+     return { state: params.armed ? 'armed' : 'disarmed' };
+    }
+   }
+  }
+ });
+ let finishMutateApproval;
+ releaseMutateApproval = new Promise(resolve => { finishMutateApproval = resolve; });
+ const mutableParams = { armed: true, nested: { mode: 'away', extra: null }, zones: ['porch'] };
+ const mutatePromise = mutateFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'blink-porch',
+  capability: CAPABILITIES.CONTROL_ARM,
+  params: mutableParams,
+  requestId: 'req-mutate',
+  approval: { approvalId: 'app-mut', expiresAt: mutateFixture.now() + 30_000, confirmation: 'approve:req-mutate:blink-porch:control.arm' }
+ });
+ // Mutate original caller object and nested structures while verification is pending
+ mutableParams.armed = false;
+ mutableParams.nested.mode = 'bypass';
+ mutableParams.zones.push('garage');
+ finishMutateApproval();
+ const mutateRes = await mutatePromise;
+ assert.equal(mutateRes.ok, true);
+ assert.equal(mutateRes.state, 'armed');
+ assert.equal(dispatchedParamsSeen, approvedParamsSeen);
+ assert.deepEqual(dispatchedParamsSeen, { armed: true, nested: { mode: 'away', extra: null }, zones: ['porch'] });
+
+ // Replay with approved values deduplicates; replay with mutated values conflicts
+ const mutateReplayOk = await mutateFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'blink-porch',
+  capability: CAPABILITIES.CONTROL_ARM,
+  params: { armed: true, nested: { mode: 'away', extra: null }, zones: ['porch'] },
+  requestId: 'req-mutate',
+  approval: { approvalId: 'app-mut', expiresAt: mutateFixture.now() + 30_000, confirmation: 'approve:req-mutate:blink-porch:control.arm' }
+ });
+ assert.equal(mutateReplayOk.ok, true);
+ assert.equal(mutateReplayOk.deduplicated, true);
+ const mutateReplayConflict = await mutateFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'blink-porch',
+  capability: CAPABILITIES.CONTROL_ARM,
+  params: mutableParams,
+  requestId: 'req-mutate',
+  approval: { approvalId: 'app-mut', expiresAt: mutateFixture.now() + 30_000, confirmation: 'approve:req-mutate:blink-porch:control.arm' }
+ });
+ assert.equal(mutateReplayConflict.ok, false);
+ assert.equal(mutateReplayConflict.code, 'request_id_conflict');
+
+ // Approval expiring while verifyControlApproval is pending is rejected before provider dispatch
+ let releaseSlowApproval;
+ let slowApprovalEntered;
+ const slowApprovalEnteredPromise = new Promise(resolve => { slowApprovalEntered = resolve; });
+ let slowDispatchCount = 0;
+ const slowApprovalFixture = createFixture({
+  verifyControlApproval: async ctx => {
+   slowApprovalEntered();
+   await releaseSlowApproval;
+   return ctx.confirmation === `approve:${ctx.requestId}:${ctx.deviceId}:${ctx.capability}`;
+  },
+  providers: {
+   blink: {
+    async control() {
+     slowDispatchCount++;
+     return { state: 'armed' };
+    }
+   }
+  }
+ });
+ let finishSlowApproval;
+ releaseSlowApproval = new Promise(resolve => { finishSlowApproval = resolve; });
+ const mutableApproval = {
+  approvalId: 'app-slow',
+  expiresAt: slowApprovalFixture.now() + 5_000,
+  confirmation: 'approve:req-slow:blink-porch:control.arm'
+ };
+ const slowPromise = slowApprovalFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'blink-porch',
+  capability: CAPABILITIES.CONTROL_ARM,
+  params: { armed: true },
+  requestId: 'req-slow',
+  approval: mutableApproval
+ });
+ // Wait until verifyControlApproval is actively pending, then expire the approval
+ await slowApprovalEnteredPromise;
+ slowApprovalFixture.advance(6_000);
+ mutableApproval.expiresAt = slowApprovalFixture.now() + 60_000;
+ finishSlowApproval();
+ const slowRes = await slowPromise;
+ assert.equal(slowRes.ok, false);
+ assert.equal(slowRes.code, 'approval_expired');
+ assert.equal(slowDispatchCount, 0);
+
+ // 5-minute approval retains completed requestId past dedupeTtlMs (60s) for full approval replay window
+ let longApprovalCalls = 0;
+ const retentionFixture = createFixture({
+  dedupeTtlMs: 60_000,
+  providers: {
+   ring: {
+    async control({ capability }) {
+     longApprovalCalls++;
+     if (capability === CAPABILITIES.CONTROL_VOLUME) throw Error('timeout after dispatch');
+     return { state: 'siren_on' };
+    }
+   }
+  }
+ });
+ const fiveMinApproval = {
+  approvalId: 'app-5min',
+  expiresAt: retentionFixture.now() + 300_000,
+  confirmation: 'approve:req-5min:ring-front:control.siren'
+ };
+ const first5m = await retentionFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_SIREN,
+  params: { active: true },
+  requestId: 'req-5min',
+  approval: fiveMinApproval
+ });
+ assert.equal(first5m.ok, true);
+ assert.equal(longApprovalCalls, 1);
+
+ // After 61s (> dedupeTtlMs), replay with the 5-minute approval MUST still deduplicate
+ retentionFixture.advance(61_000);
+ const replayAt61s = await retentionFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_SIREN,
+  params: { active: true },
+  requestId: 'req-5min',
+  approval: fiveMinApproval
+ });
+ assert.equal(replayAt61s.ok, true);
+ assert.equal(replayAt61s.deduplicated, true);
+ assert.equal(longApprovalCalls, 1);
+
+ // After 5-minute approval expires, replaying with the expired approval fails with approval_required
+ retentionFixture.advance(240_000);
+ const replayAfterExpiry = await retentionFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_SIREN,
+  params: { active: true },
+  requestId: 'req-5min',
+  approval: fiveMinApproval
+ });
+ assert.equal(replayAfterExpiry.ok, false);
+ assert.equal(replayAfterExpiry.code, 'approval_required');
+ assert.equal(longApprovalCalls, 1);
+
+ // control_uncertain records are NEVER auto-discarded even after dedupeTtlMs and approval expiry,
+ // and require explicit owner reconciliation via reconcileControlRequest
+ const uncertainFirst = await retentionFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_VOLUME,
+  params: { level: 7 },
+  requestId: 'req-uncertain-persist',
+  approval: { approvalId: 'app-unc', expiresAt: retentionFixture.now() + 30_000, confirmation: 'approve:req-uncertain-persist:ring-front:control.volume' }
+ });
+ assert.equal(uncertainFirst.ok, false);
+ assert.equal(uncertainFirst.code, 'control_uncertain');
+ assert.equal(longApprovalCalls, 2);
+
+ // Advance 10 minutes (past both dedupeTtlMs and approval.expiresAt)
+ retentionFixture.advance(600_000);
+ // Trigger another control call so pruneMap runs over controlLedger
+ const unrelatedAfter = await retentionFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_SIREN,
+  params: { active: false },
+  requestId: 'req-unrelated',
+  approval: { approvalId: 'app-unrel', expiresAt: retentionFixture.now() + 30_000, confirmation: 'approve:req-unrelated:ring-front:control.siren' }
+ });
+ assert.equal(unrelatedAfter.ok, true);
+ assert.equal(longApprovalCalls, 3);
+
+ // Replaying the uncertain requestId (even with a brand new approval) still returns control_uncertain
+ const uncertainStillBlocked = await retentionFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_VOLUME,
+  params: { level: 7 },
+  requestId: 'req-uncertain-persist',
+  approval: { approvalId: 'app-unc-new', expiresAt: retentionFixture.now() + 30_000, confirmation: 'approve:req-uncertain-persist:ring-front:control.volume' }
+ });
+ assert.equal(uncertainStillBlocked.ok, false);
+ assert.equal(uncertainStillBlocked.code, 'control_uncertain');
+ assert.equal(uncertainStillBlocked.deduplicated, true);
+ assert.equal(longApprovalCalls, 3);
+
+ // reconcileControlRequest validates inputs, owner/room/device auth, and uncertain ledger state
+ assert.equal((await retentionFixture.hub.reconcileControlRequest()).code, 'invalid_request');
+ assert.equal((await retentionFixture.hub.reconcileControlRequest({
+  subject: 'owner-sub', room: 'family', deviceId: 'ring-front', requestId: 'req-uncertain-persist', verifiedState: '   '
+ })).code, 'invalid_request');
+ assert.equal((await retentionFixture.hub.reconcileControlRequest({
+  subject: 'unknown-sub', room: 'family', deviceId: 'ring-front', requestId: 'req-uncertain-persist', verifiedState: 'level_7'
+ })).code, 'authorization_denied');
+ assert.equal((await retentionFixture.hub.reconcileControlRequest({
+  subject: 'child-sub', room: 'parents', deviceId: 'ring-subscribed', requestId: 'req-uncertain-persist', verifiedState: 'level_7'
+ })).code, 'authorization_denied');
+ assert.equal((await retentionFixture.hub.reconcileControlRequest({
+  subject: 'parent-sub', room: 'family', deviceId: 'ring-front', requestId: 'req-uncertain-persist', verifiedState: 'level_7'
+ })).code, 'authorization_denied');
+ assert.equal((await retentionFixture.hub.reconcileControlRequest({
+  subject: 'owner-sub', room: 'parents', deviceId: 'ring-front', requestId: 'req-uncertain-persist', verifiedState: 'level_7'
+ })).code, 'authorization_denied');
+ assert.equal((await retentionFixture.hub.reconcileControlRequest({
+  subject: 'owner-sub', room: 'family', deviceId: 'blink-porch', requestId: 'req-uncertain-persist', verifiedState: 'level_7'
+ })).code, 'reconcile_not_found');
+ assert.equal((await retentionFixture.hub.reconcileControlRequest({
+  subject: 'owner-sub', room: 'family', deviceId: 'ring-front', requestId: 'req-unrelated', verifiedState: 'siren_off'
+ })).code, 'reconcile_not_found');
+ assert.equal((await retentionFixture.hub.reconcileControlRequest({
+  subject: 'owner-sub', room: 'family', deviceId: 'ring-front', requestId: 'req-missing', verifiedState: 'level_7'
+ })).code, 'reconcile_not_found');
+
+ const brokenReconcileMember = createFixture({ resolveMember: async () => { throw Error('id down'); } });
+ assert.equal((await brokenReconcileMember.hub.reconcileControlRequest({
+  subject: 'owner-sub', room: 'family', deviceId: 'ring-front', requestId: 'req-1', verifiedState: 'ok'
+ })).code, 'authorization_unavailable');
+ const brokenReconcileDevice = createFixture({ resolveDevice: async () => { throw Error('reg down'); } });
+ assert.equal((await brokenReconcileDevice.hub.reconcileControlRequest({
+  subject: 'owner-sub', room: 'family', deviceId: 'ring-front', requestId: 'req-1', verifiedState: 'ok'
+ })).code, 'device_unavailable');
+
+ // Owner explicitly reconciles the uncertain outcome
+ const reconciled = await retentionFixture.hub.reconcileControlRequest({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  requestId: 'req-uncertain-persist',
+  verifiedState: 'volume_7_verified'
+ });
+ assert.equal(reconciled.ok, true);
+ assert.equal(reconciled.reconciled, true);
+ assert.equal(reconciled.state, 'volume_7_verified');
+ assert.equal(reconciled.deduplicated, false);
+
+ // Reconciling the same requestId again is rejected (no longer uncertain)
+ assert.equal((await retentionFixture.hub.reconcileControlRequest({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  requestId: 'req-uncertain-persist',
+  verifiedState: 'volume_7_verified'
+ })).code, 'reconcile_not_found');
+
+ // Replaying the reconciled requestId within retention window returns deduplicated reconciled result without re-dispatch
+ const afterReconcileReplay = await retentionFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_VOLUME,
+  params: { level: 7 },
+  requestId: 'req-uncertain-persist',
+  approval: { approvalId: 'app-unc-new2', expiresAt: retentionFixture.now() + 30_000, confirmation: 'approve:req-uncertain-persist:ring-front:control.volume' }
+ });
+ assert.equal(afterReconcileReplay.ok, true);
+ assert.equal(afterReconcileReplay.reconciled, true);
+ assert.equal(afterReconcileReplay.deduplicated, true);
+ assert.equal(longApprovalCalls, 3);
+
+ // Once retention window elapses after reconciliation, the entry expires and is pruned cleanly
+ retentionFixture.advance(65_000);
+ const afterReconcileExpired = await retentionFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_VOLUME,
+  params: { level: 7 },
+  requestId: 'req-uncertain-persist',
+  approval: { approvalId: 'app-unc-expired', expiresAt: retentionFixture.now() - 1, confirmation: 'approve:req-uncertain-persist:ring-front:control.volume' }
+ });
+ assert.equal(afterReconcileExpired.ok, false);
+ assert.equal(afterReconcileExpired.code, 'approval_required');
 });
 
 test('camera media stays private and is blocked from AI without single-use per-item consent', async () => {
@@ -923,6 +1560,48 @@ test('camera media stays private and is blocked from AI without single-use per-i
  const replay = await aiFixture.hub.prepareMediaForAi(validReq);
  assert.equal(replay.ok, false);
  assert.equal(replay.code, 'consent_replayed');
+
+ // Consent expiring while verifyAiMediaConsent is pending is rejected before authorizing AI share
+ let finishSlowConsent;
+ let slowConsentEntered;
+ const slowConsentEnteredPromise = new Promise(resolve => { slowConsentEntered = resolve; });
+ const slowConsentFixture = createFixture({
+  aiMediaSharingEnabled: true,
+  verifyAiMediaConsent: async ctx => {
+   slowConsentEntered();
+   await releaseSlowConsent;
+   return ctx.confirmation === `consent:${ctx.consentId}:${ctx.mediaId}:${ctx.aiProvider}`;
+  }
+ });
+ const releaseSlowConsent = new Promise(resolve => { finishSlowConsent = resolve; });
+ const mutableConsent = {
+  consentId: 'c-slow-expire',
+  deviceId: 'blink-porch',
+  mediaId: 'blink-still-1',
+  purpose: 'Check porch',
+  aiProvider: 'assistant-a',
+  singleUse: true,
+  expiresAt: slowConsentFixture.now() + 5_000,
+  confirmation: 'consent:c-slow-expire:blink-still-1:assistant-a'
+ };
+ const slowConsentPromise = slowConsentFixture.hub.prepareMediaForAi({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'blink-porch',
+  capability: CAPABILITIES.MEDIA_STILL,
+  mediaId: 'blink-still-1',
+  purpose: 'Check porch',
+  aiProvider: 'assistant-a',
+  consent: mutableConsent
+ });
+ // Wait until verifyAiMediaConsent is actively pending, then expire the consent
+ await slowConsentEnteredPromise;
+ slowConsentFixture.advance(6_000);
+ mutableConsent.expiresAt = slowConsentFixture.now() + 60_000;
+ finishSlowConsent();
+ const slowConsentRes = await slowConsentPromise;
+ assert.equal(slowConsentRes.ok, false);
+ assert.equal(slowConsentRes.code, 'consent_expired');
 });
 
 test('audit entries strip secrets and camera media and audit sink failures never break operations', async () => {

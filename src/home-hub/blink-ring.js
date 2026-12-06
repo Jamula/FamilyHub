@@ -263,6 +263,41 @@ function stableSerialize(value){
  return '{'+keys.map(k=>JSON.stringify(k)+':'+stableSerialize(value[k])).join(',')+'}';
 }
 
+const INVALID_SNAPSHOT=Symbol('invalid_snapshot');
+
+function cloneImmutableValue(value,seen){
+ if(value===null||typeof value==='boolean'||typeof value==='string')return value;
+ if(typeof value==='number')return Number.isFinite(value)?value:INVALID_SNAPSHOT;
+ if(typeof value!=='object'||seen.has(value))return INVALID_SNAPSHOT;
+ if(Array.isArray(value)){
+  seen.add(value);
+  const copy=[];
+  for(let i=0;i<value.length;i++){
+   const item=cloneImmutableValue(value[i],seen);
+   if(item===INVALID_SNAPSHOT)return INVALID_SNAPSHOT;
+   copy.push(item);
+  }
+  seen.delete(value);
+  return Object.freeze(copy);
+ }
+ const proto=Object.getPrototypeOf(value);
+ if(proto!==Object.prototype&&proto!==null)return INVALID_SNAPSHOT;
+ seen.add(value);
+ const copy={};
+ for(const key of Object.keys(value)){
+  const item=cloneImmutableValue(value[key],seen);
+  if(item===INVALID_SNAPSHOT)return INVALID_SNAPSHOT;
+  Object.defineProperty(copy,key,{value:item,enumerable:true,writable:false,configurable:false});
+ }
+ seen.delete(value);
+ return Object.freeze(copy);
+}
+
+function snapshotControlParams(params){
+ if(!isPlainObject(params))return INVALID_SNAPSHOT;
+ return cloneImmutableValue(params,new Set());
+}
+
 export function evaluateCapability({provider,route=ROUTES.HOME_ASSISTANT,capability,device={}}={}){
  const providerEntry=CAPABILITY_MATRIX[provider];
  if(!providerEntry){
@@ -337,12 +372,27 @@ export function evaluateCapability({provider,route=ROUTES.HOME_ASSISTANT,capabil
  });
 }
 
+function getRetryAfterMs(err){
+ if(!err||typeof err!=='object')return 0;
+ if(Number.isFinite(err.retryAfterMs)&&err.retryAfterMs>0)return Math.ceil(err.retryAfterMs);
+ const rawSeconds=err.retryAfter??err.headers?.['retry-after'];
+ const seconds=Number(rawSeconds);
+ if(Number.isFinite(seconds)&&seconds>0)return Math.ceil(seconds*1000);
+ return 0;
+}
+
+function isThrottledError(err){
+ if(!err||typeof err!=='object')return false;
+ return Number(err.status??err.statusCode)===429||getRetryAfterMs(err)>0;
+}
+
 function isRetryableError(err){
  if(!err||typeof err!=='object')return false;
+ const status=Number(err.status??err.statusCode);
+ if(status===401||status===403||status===429||getRetryAfterMs(err)>0)return false;
  if(err.retryable===true)return true;
  if(err.retryable===false)return false;
- const status=Number(err.status||err.statusCode);
- if(status===408||status===429||(status>=500&&status<=599))return true;
+ if(status===408||(status>=500&&status<=599))return true;
  return err.name==='AbortError'||err.code==='ETIMEDOUT'||err.code==='ECONNRESET'||err.code==='PROVIDER_TIMEOUT';
 }
 
@@ -397,6 +447,7 @@ export function createBlinkRingHub({
    async queryEvents(){return disabledResponse();},
    async requestMedia(){return disabledResponse();},
    async controlDevice(){return disabledResponse();},
+   async reconcileControlRequest(){return disabledResponse();},
    async prepareMediaForAi(){return disabledResponse();}
   });
  }
@@ -428,6 +479,9 @@ export function createBlinkRingHub({
  const minPollIntervalMs=Number.isSafeInteger(retryPolicy.minPollIntervalMs)&&retryPolicy.minPollIntervalMs>=0?retryPolicy.minPollIntervalMs:30_000;
 
  const statusCache=new Map();
+ const eventsCache=new Map();
+ const mediaCache=new Map();
+ const readCooldowns=new Map();
  const inFlightReads=new Map();
  const seenEvents=new Map();
  const controlLedger=new Map();
@@ -446,7 +500,7 @@ export function createBlinkRingHub({
 
  function pruneMap(map,nowMs){
   for(const [key,record] of map.entries()){
-   if(record.expiresAt<=nowMs)map.delete(key);
+   if(!record.uncertain&&record.expiresAt<=nowMs)map.delete(key);
   }
  }
 
@@ -504,6 +558,46 @@ export function createBlinkRingHub({
   return {ok:true,member,device,route,eligibility};
  }
 
+ function getActiveReadCooldown(deviceKey,nowMs){
+  const entry=readCooldowns.get(deviceKey);
+  if(!entry)return null;
+  if(entry.until<=nowMs){
+   readCooldowns.delete(deviceKey);
+   return null;
+  }
+  return entry;
+ }
+
+ function recordReadFailure(deviceKey,nowMs,err){
+  const throttled=isThrottledError(err);
+  const retryAfterMs=Math.max(minPollIntervalMs,getRetryAfterMs(err));
+  if(retryAfterMs>0){
+   const until=nowMs+retryAfterMs;
+   const existing=readCooldowns.get(deviceKey);
+   readCooldowns.set(deviceKey,{
+    until:existing?Math.max(existing.until,until):until,
+    throttled:throttled||Boolean(existing?.throttled)
+   });
+  }
+  return {
+   code:throttled?'provider_throttled':'provider_unavailable',
+   retryAfterMs
+  };
+ }
+
+ function cooldownFailure({member,device,route,action,room,deviceId,cooldown,nowMs}){
+  const retryAfterMs=Math.max(1,cooldown.until-nowMs);
+  const code=cooldown.throttled?'provider_throttled':'provider_unavailable';
+  emitAudit({actorId:member.id,provider:device.provider,route,action,outcome:'error',code,room,deviceId,attempts:0,retryAfterMs});
+  return {
+   ok:false,
+   code,
+   attempts:0,
+   retryAfterMs,
+   error:cooldown.throttled?'Provider read throttled; wait before polling again':'Provider device in failure cooldown; wait before polling again'
+  };
+ }
+
  async function callProviderWithRetry(adapter,method,args){
   let attempts=0,lastErr;
   while(attempts<maxAttempts){
@@ -529,8 +623,12 @@ export function createBlinkRingHub({
    return {ok:false,code:'provider_unavailable',error:'Provider adapter unavailable'};
   }
   const nowMs=now();
-  const cacheKey=`${device.provider}:${deviceId}`;
-  const cached=statusCache.get(cacheKey);
+  const deviceKey=`${device.provider}:${deviceId}`;
+  const cooldown=getActiveReadCooldown(deviceKey,nowMs);
+  if(cooldown){
+   return cooldownFailure({member,device,route,action:CAPABILITIES.STATUS_READ,room,deviceId,cooldown,nowMs});
+  }
+  const cached=statusCache.get(deviceKey);
   if(cached&&minPollIntervalMs>0&&(nowMs-cached.fetchedAt)<minPollIntervalMs){
    const freshness=evaluateFreshness(cached.observedAt,nowMs,staleLimits[device.provider]);
    if(rejectStale&&freshness.stale){
@@ -552,29 +650,43 @@ export function createBlinkRingHub({
    });
   }
 
-  let pending=inFlightReads.get(cacheKey);
+  const readKey=`status:${deviceKey}`;
+  let pending=inFlightReads.get(readKey);
   if(!pending){
-   pending=callProviderWithRetry(adapter,'getStatus',{deviceId,device}).finally(()=>{
-    inFlightReads.delete(cacheKey);
+   pending=(async ()=>{
+    const outcome=await callProviderWithRetry(adapter,'getStatus',{deviceId,device});
+    const fetchedAt=now();
+    if(!outcome.ok||!isPlainObject(outcome.data)){
+     const failure=recordReadFailure(deviceKey,fetchedAt,outcome.error);
+     return {ok:false,attempts:outcome.attempts,...failure};
+    }
+    const raw=outcome.data;
+    const observedAt=Number.isFinite(raw.observedAt)?raw.observedAt:NaN;
+    const safeStatus=Object.freeze({
+     online:Boolean(raw.online),
+     armed:typeof raw.armed==='boolean'?raw.armed:null,
+     batteryPercent:Number.isFinite(raw.batteryPercent)?raw.batteryPercent:null,
+     wifiRssi:Number.isFinite(raw.wifiRssi)?raw.wifiRssi:null
+    });
+    statusCache.set(deviceKey,{fetchedAt,observedAt,status:safeStatus});
+    return {ok:true,attempts:outcome.attempts,fetchedAt,observedAt,status:safeStatus};
+   })().finally(()=>{
+    inFlightReads.delete(readKey);
    });
-   inFlightReads.set(cacheKey,pending);
+   inFlightReads.set(readKey,pending);
   }
   const outcome=await pending;
-  if(!outcome.ok||!isPlainObject(outcome.data)){
-   emitAudit({actorId:member.id,provider:device.provider,route,action:CAPABILITIES.STATUS_READ,outcome:'error',code:'provider_unavailable',room,deviceId,attempts:outcome.attempts});
-   return {ok:false,code:'provider_unavailable',attempts:outcome.attempts,error:'Unable to read device status from cloud provider'};
+  if(!outcome.ok){
+   emitAudit({actorId:member.id,provider:device.provider,route,action:CAPABILITIES.STATUS_READ,outcome:'error',code:outcome.code,room,deviceId,attempts:outcome.attempts,retryAfterMs:outcome.retryAfterMs});
+   return {
+    ok:false,
+    code:outcome.code,
+    attempts:outcome.attempts,
+    retryAfterMs:outcome.retryAfterMs,
+    error:outcome.code==='provider_throttled'?'Provider read throttled; wait before polling again':'Unable to read device status from cloud provider'
+   };
   }
-  const fetchedAt=now();
-  const raw=outcome.data;
-  const observedAt=Number.isFinite(raw.observedAt)?raw.observedAt:NaN;
-  const safeStatus=Object.freeze({
-   online:Boolean(raw.online),
-   armed:typeof raw.armed==='boolean'?raw.armed:null,
-   batteryPercent:Number.isFinite(raw.batteryPercent)?raw.batteryPercent:null,
-   wifiRssi:Number.isFinite(raw.wifiRssi)?raw.wifiRssi:null
-  });
-  statusCache.set(cacheKey,{fetchedAt,observedAt,status:safeStatus});
-  const freshness=evaluateFreshness(observedAt,fetchedAt,staleLimits[device.provider]);
+  const freshness=evaluateFreshness(outcome.observedAt,outcome.fetchedAt,staleLimits[device.provider]);
   if(rejectStale&&freshness.stale){
    emitAudit({actorId:member.id,provider:device.provider,route,action:CAPABILITIES.STATUS_READ,outcome:'denied',code:'stale_data',room,deviceId,attempts:outcome.attempts,stale:true});
    return {ok:false,code:'stale_data',attempts:outcome.attempts,error:'Polled device status is stale',freshness};
@@ -590,7 +702,7 @@ export function createBlinkRingHub({
    cached:false,
    attempts:outcome.attempts,
    ...freshness,
-   status:safeStatus
+   status:outcome.status
   });
  }
 
@@ -603,35 +715,81 @@ export function createBlinkRingHub({
    emitAudit({actorId:member.id,provider:device.provider,route,action:CAPABILITIES.EVENTS_READ,outcome:'error',code:'provider_unavailable',room,deviceId});
    return {ok:false,code:'provider_unavailable',error:'Provider event adapter unavailable'};
   }
-  const outcome=await callProviderWithRetry(adapter,'getEvents',{deviceId,device});
-  if(!outcome.ok||!Array.isArray(outcome.data)){
-   emitAudit({actorId:member.id,provider:device.provider,route,action:CAPABILITIES.EVENTS_READ,outcome:'error',code:'provider_unavailable',room,deviceId,attempts:outcome.attempts});
-   return {ok:false,code:'provider_unavailable',attempts:outcome.attempts,error:'Unable to read device events from cloud provider'};
-  }
   const nowMs=now();
-  pruneMap(seenEvents,nowMs);
-  const freshEvents=[];
-  let deduplicatedCount=0;
-  for(const item of outcome.data){
-   if(!isPlainObject(item)||typeof item.type!=='string'||!Number.isFinite(item.occurredAt))continue;
-   if(device.provider===PROVIDERS.RING&&item.entityDomain&&item.entityDomain!=='event')continue;
-   const dedupeKey=validId(item.eventId)
-    ?`${device.provider}:${deviceId}:id:${item.eventId}`
-    :`${device.provider}:${deviceId}:${item.type}:${item.occurredAt}`;
-   if(seenEvents.has(dedupeKey)){
-    deduplicatedCount++;
-    continue;
-   }
-   seenEvents.set(dedupeKey,{expiresAt:nowMs+dedupeTtlMs});
-   const freshness=evaluateFreshness(item.occurredAt,nowMs,staleLimits[device.provider]);
-   freshEvents.push(Object.freeze({
-    eventId:validId(item.eventId)?item.eventId:null,
-    type:sanitizeString(item.type),
-    entityDomain:device.provider===PROVIDERS.RING?'event':(typeof item.entityDomain==='string'?sanitizeString(item.entityDomain):null),
-    ...freshness
-   }));
+  const deviceKey=`${device.provider}:${deviceId}`;
+  const cooldown=getActiveReadCooldown(deviceKey,nowMs);
+  if(cooldown){
+   return cooldownFailure({member,device,route,action:CAPABILITIES.EVENTS_READ,room,deviceId,cooldown,nowMs});
   }
-  emitAudit({actorId:member.id,provider:device.provider,route,action:CAPABILITIES.EVENTS_READ,outcome:'allowed',room,deviceId,attempts:outcome.attempts,eventCount:freshEvents.length,deduplicatedCount});
+  const cached=eventsCache.get(deviceKey);
+  if(cached&&minPollIntervalMs>0&&(nowMs-cached.fetchedAt)<minPollIntervalMs){
+   emitAudit({actorId:member.id,provider:device.provider,route,action:CAPABILITIES.EVENTS_READ,outcome:'allowed',room,deviceId,cached:true,attempts:0,eventCount:0,deduplicatedCount:cached.observedCount});
+   return Object.freeze({
+    ok:true,
+    provider:device.provider,
+    route,
+    deviceId,
+    cloudDependent:true,
+    polled:true,
+    cached:true,
+    attempts:0,
+    events:Object.freeze([]),
+    deduplicatedCount:cached.observedCount
+   });
+  }
+
+  const readKey=`events:${deviceKey}`;
+  let pending=inFlightReads.get(readKey);
+  if(!pending){
+   pending=(async ()=>{
+    const outcome=await callProviderWithRetry(adapter,'getEvents',{deviceId,device});
+    const fetchedAt=now();
+    if(!outcome.ok||!Array.isArray(outcome.data)){
+     const failure=recordReadFailure(deviceKey,fetchedAt,outcome.error);
+     return {ok:false,attempts:outcome.attempts,...failure};
+    }
+    pruneMap(seenEvents,fetchedAt);
+    const freshEvents=[];
+    let deduplicatedCount=0;
+    for(const item of outcome.data){
+     if(!isPlainObject(item)||typeof item.type!=='string'||!Number.isFinite(item.occurredAt))continue;
+     if(device.provider===PROVIDERS.RING&&item.entityDomain&&item.entityDomain!=='event')continue;
+     const dedupeKey=validId(item.eventId)
+      ?`${device.provider}:${deviceId}:id:${item.eventId}`
+      :`${device.provider}:${deviceId}:${item.type}:${item.occurredAt}`;
+     if(seenEvents.has(dedupeKey)){
+      deduplicatedCount++;
+      continue;
+     }
+     seenEvents.set(dedupeKey,{expiresAt:fetchedAt+dedupeTtlMs});
+     const freshness=evaluateFreshness(item.occurredAt,fetchedAt,staleLimits[device.provider]);
+     freshEvents.push(Object.freeze({
+      eventId:validId(item.eventId)?item.eventId:null,
+      type:sanitizeString(item.type),
+      entityDomain:device.provider===PROVIDERS.RING?'event':(typeof item.entityDomain==='string'?sanitizeString(item.entityDomain):null),
+      ...freshness
+     }));
+    }
+    const frozenEvents=Object.freeze(freshEvents);
+    eventsCache.set(deviceKey,{fetchedAt,observedCount:frozenEvents.length+deduplicatedCount});
+    return {ok:true,attempts:outcome.attempts,events:frozenEvents,deduplicatedCount};
+   })().finally(()=>{
+    inFlightReads.delete(readKey);
+   });
+   inFlightReads.set(readKey,pending);
+  }
+  const outcome=await pending;
+  if(!outcome.ok){
+   emitAudit({actorId:member.id,provider:device.provider,route,action:CAPABILITIES.EVENTS_READ,outcome:'error',code:outcome.code,room,deviceId,attempts:outcome.attempts,retryAfterMs:outcome.retryAfterMs});
+   return {
+    ok:false,
+    code:outcome.code,
+    attempts:outcome.attempts,
+    retryAfterMs:outcome.retryAfterMs,
+    error:outcome.code==='provider_throttled'?'Provider read throttled; wait before polling again':'Unable to read device events from cloud provider'
+   };
+  }
+  emitAudit({actorId:member.id,provider:device.provider,route,action:CAPABILITIES.EVENTS_READ,outcome:'allowed',room,deviceId,cached:false,attempts:outcome.attempts,eventCount:outcome.events.length,deduplicatedCount:outcome.deduplicatedCount});
   return Object.freeze({
    ok:true,
    provider:device.provider,
@@ -639,9 +797,10 @@ export function createBlinkRingHub({
    deviceId,
    cloudDependent:true,
    polled:true,
+   cached:false,
    attempts:outcome.attempts,
-   events:Object.freeze(freshEvents),
-   deduplicatedCount
+   events:outcome.events,
+   deduplicatedCount:outcome.deduplicatedCount
   });
  }
 
@@ -658,24 +817,78 @@ export function createBlinkRingHub({
    emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'error',code:'provider_unavailable',room,deviceId});
    return {ok:false,code:'provider_unavailable',error:'Provider media adapter unavailable'};
   }
-  const outcome=await callProviderWithRetry(adapter,'getMedia',{deviceId,device,capability});
-  if(!outcome.ok||!isPlainObject(outcome.data)||!validId(outcome.data.mediaId)){
-   emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'error',code:'provider_unavailable',room,deviceId,attempts:outcome.attempts});
-   return {ok:false,code:'provider_unavailable',attempts:outcome.attempts,error:'Unable to retrieve private camera media'};
-  }
   const nowMs=now();
-  const freshness=evaluateFreshness(outcome.data.capturedAt,nowMs,staleLimits[device.provider]);
-  emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'allowed',room,deviceId,attempts:outcome.attempts,aiShareable:false});
+  const deviceKey=`${device.provider}:${deviceId}`;
+  const cooldown=getActiveReadCooldown(deviceKey,nowMs);
+  if(cooldown){
+   return cooldownFailure({member,device,route,action:capability,room,deviceId,cooldown,nowMs});
+  }
+  const mediaKey=`${deviceKey}:${capability}`;
+  const cached=mediaCache.get(mediaKey);
+  if(cached&&minPollIntervalMs>0&&(nowMs-cached.fetchedAt)<minPollIntervalMs){
+   const freshness=evaluateFreshness(cached.capturedAt,nowMs,staleLimits[device.provider]);
+   emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'allowed',room,deviceId,cached:true,attempts:0,aiShareable:false});
+   return Object.freeze({
+    ok:true,
+    provider:device.provider,
+    route,
+    deviceId,
+    capability,
+    mediaId:cached.mediaId,
+    contentType:cached.contentType,
+    privateOnly:true,
+    aiShareable:false,
+    cached:true,
+    attempts:0,
+    ...freshness
+   });
+  }
+
+  const readKey=`media:${mediaKey}`;
+  let pending=inFlightReads.get(readKey);
+  if(!pending){
+   pending=(async ()=>{
+    const outcome=await callProviderWithRetry(adapter,'getMedia',{deviceId,device,capability});
+    const fetchedAt=now();
+    if(!outcome.ok||!isPlainObject(outcome.data)||!validId(outcome.data.mediaId)){
+     const failure=recordReadFailure(deviceKey,fetchedAt,outcome.error);
+     return {ok:false,attempts:outcome.attempts,...failure};
+    }
+    const mediaId=outcome.data.mediaId;
+    const contentType=typeof outcome.data.contentType==='string'?sanitizeString(outcome.data.contentType):'application/octet-stream';
+    const capturedAt=outcome.data.capturedAt;
+    mediaCache.set(mediaKey,{fetchedAt,capturedAt,mediaId,contentType});
+    return {ok:true,attempts:outcome.attempts,fetchedAt,capturedAt,mediaId,contentType};
+   })().finally(()=>{
+    inFlightReads.delete(readKey);
+   });
+   inFlightReads.set(readKey,pending);
+  }
+  const outcome=await pending;
+  if(!outcome.ok){
+   emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'error',code:outcome.code,room,deviceId,attempts:outcome.attempts,retryAfterMs:outcome.retryAfterMs});
+   return {
+    ok:false,
+    code:outcome.code,
+    attempts:outcome.attempts,
+    retryAfterMs:outcome.retryAfterMs,
+    error:outcome.code==='provider_throttled'?'Provider read throttled; wait before polling again':'Unable to retrieve private camera media'
+   };
+  }
+  const freshness=evaluateFreshness(outcome.capturedAt,outcome.fetchedAt,staleLimits[device.provider]);
+  emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'allowed',room,deviceId,cached:false,attempts:outcome.attempts,aiShareable:false});
   return Object.freeze({
    ok:true,
    provider:device.provider,
    route,
    deviceId,
    capability,
-   mediaId:outcome.data.mediaId,
-   contentType:typeof outcome.data.contentType==='string'?sanitizeString(outcome.data.contentType):'application/octet-stream',
+   mediaId:outcome.mediaId,
+   contentType:outcome.contentType,
    privateOnly:true,
    aiShareable:false,
+   cached:false,
+   attempts:outcome.attempts,
    ...freshness
   });
  }
@@ -685,10 +898,16 @@ export function createBlinkRingHub({
    emitAudit({action:capability||'unknown',outcome:'denied',code:'invalid_capability',room:ROOMS.has(room)?room:'invalid',deviceId:validId(deviceId)?deviceId:'invalid'});
    return {ok:false,code:'invalid_capability',error:'Not a control capability'};
   }
-  if(!validId(requestId)||!isPlainObject(params)){
+  const frozenParams=snapshotControlParams(params);
+  if(!validId(requestId)||frozenParams===INVALID_SNAPSHOT){
    emitAudit({action:capability,outcome:'denied',code:'invalid_request',room:ROOMS.has(room)?room:'invalid',deviceId:validId(deviceId)?deviceId:'invalid'});
-   return {ok:false,code:'invalid_request',error:'Valid requestId and params are required for device control'};
+   return {ok:false,code:'invalid_request',error:'Valid requestId and JSON-safe params are required for device control'};
   }
+  const approvalSnapshot=isPlainObject(approval)?Object.freeze({
+   approvalId:approval.approvalId,
+   expiresAt:approval.expiresAt,
+   confirmation:approval.confirmation
+  }):null;
   const auth=await authorizeRequest({subject,room,deviceId,capability});
   if(!auth.ok)return auth;
   const {member,device,route}=auth;
@@ -696,7 +915,7 @@ export function createBlinkRingHub({
    emitAudit({actorId:member.id,role:member.role,provider:device.provider,route,action:capability,outcome:'denied',code:'authorization_denied',room,deviceId,requestId});
    return {ok:false,code:'authorization_denied',error:'Only an owner can execute device control'};
   }
-  const fingerprint=stableSerialize({actorId:member.id,room,deviceId,capability,params});
+  const fingerprint=stableSerialize({actorId:member.id,room,deviceId,capability,params:frozenParams});
   const nowMs=now();
   pruneMap(controlLedger,nowMs);
 
@@ -720,22 +939,22 @@ export function createBlinkRingHub({
    return Object.freeze({...shared,deduplicated:true});
   }
 
-  if(!verifyControlApproval||!isPlainObject(approval)||!validId(approval.approvalId)||!Number.isSafeInteger(approval.expiresAt)||approval.expiresAt<=nowMs){
+  if(!verifyControlApproval||!approvalSnapshot||!validId(approvalSnapshot.approvalId)||!Number.isSafeInteger(approvalSnapshot.expiresAt)||approvalSnapshot.expiresAt<=nowMs){
    emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'denied',code:'approval_required',room,deviceId,requestId});
    return {ok:false,code:'approval_required',error:'Explicit non-expired owner approval is required for device control'};
   }
 
   const approvalContext=Object.freeze({
-   approvalId:approval.approvalId,
+   approvalId:approvalSnapshot.approvalId,
    actorId:member.id,
    room,
    deviceId,
    provider:device.provider,
    capability,
-   params:Object.freeze({...params}),
+   params:frozenParams,
    requestId,
-   expiresAt:approval.expiresAt,
-   confirmation:approval.confirmation
+   expiresAt:approvalSnapshot.expiresAt,
+   confirmation:approvalSnapshot.confirmation
   });
 
   // Register in-flight claim synchronously before awaiting approval/provider to
@@ -751,13 +970,17 @@ export function createBlinkRingHub({
     emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'denied',code:'approval_denied',room,deviceId,requestId});
     return Object.freeze({ok:false,code:'approval_denied',error:'Control approval verification failed'});
    }
+   if(approvalSnapshot.expiresAt<=now()){
+    emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'denied',code:'approval_expired',room,deviceId,requestId});
+    return Object.freeze({ok:false,code:'approval_expired',error:'Control approval expired before execution'});
+   }
    const adapter=providers[device.provider];
    if(!adapter||typeof adapter.control!=='function'){
     emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'error',code:'provider_unavailable',room,deviceId,requestId});
     return Object.freeze({ok:false,code:'provider_unavailable',error:'Provider control adapter unavailable'});
    }
    try{
-    const providerResult=await adapter.control({deviceId,device,capability,params,requestId});
+    const providerResult=await adapter.control({deviceId,device,capability,params:frozenParams,requestId});
     const result=Object.freeze({
      ok:true,
      provider:device.provider,
@@ -768,7 +991,18 @@ export function createBlinkRingHub({
      deduplicated:false,
      state:typeof providerResult?.state==='string'?sanitizeString(providerResult.state):'executed'
     });
-    controlLedger.set(requestId,{fingerprint,result,expiresAt:now()+dedupeTtlMs});
+    controlLedger.set(requestId,{
+     fingerprint,
+     room,
+     deviceId,
+     provider:device.provider,
+     route,
+     capability,
+     approvalExpiresAt:approvalSnapshot.expiresAt,
+     uncertain:false,
+     result,
+     expiresAt:Math.max(approvalSnapshot.expiresAt,now()+dedupeTtlMs)
+    });
     emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'executed',room,deviceId,requestId});
     return result;
    }catch{
@@ -779,7 +1013,18 @@ export function createBlinkRingHub({
      deduplicated:false,
      error:'Control action outcome is uncertain; verify device state before retrying'
     });
-    controlLedger.set(requestId,{fingerprint,result:uncertain,expiresAt:now()+dedupeTtlMs});
+    controlLedger.set(requestId,{
+     fingerprint,
+     room,
+     deviceId,
+     provider:device.provider,
+     route,
+     capability,
+     approvalExpiresAt:approvalSnapshot.expiresAt,
+     uncertain:true,
+     result:uncertain,
+     expiresAt:Infinity
+    });
     emitAudit({actorId:member.id,provider:device.provider,route,action:capability,outcome:'uncertain',code:'control_uncertain',room,deviceId,requestId});
     return uncertain;
    }
@@ -791,11 +1036,76 @@ export function createBlinkRingHub({
   return execPromise;
  }
 
+ async function reconcileControlRequest({subject,room,deviceId,requestId,verifiedState}={}){
+  if(!validId(subject)||!ROOMS.has(room)||!validId(deviceId)||!validId(requestId)||typeof verifiedState!=='string'||!verifiedState.trim()||verifiedState.length>120){
+   emitAudit({action:'control.reconcile',outcome:'denied',code:'invalid_request',room:ROOMS.has(room)?room:'invalid',deviceId:validId(deviceId)?deviceId:'invalid'});
+   return {ok:false,code:'invalid_request',error:'Valid subject, room, deviceId, requestId, and verifiedState are required'};
+  }
+  let member;
+  try{
+   member=await resolveMember(subject);
+  }catch{
+   emitAudit({action:'control.reconcile',outcome:'denied',code:'authorization_unavailable',room,deviceId,requestId});
+   return {ok:false,code:'authorization_unavailable',error:'Member verification unavailable'};
+  }
+  if(!member||!validId(member.id)||!allowRoom(member,room)||member.role!=='owner'){
+   emitAudit({actorId:member&&validId(member.id)?member.id:undefined,role:member?.role,action:'control.reconcile',outcome:'denied',code:'authorization_denied',room,deviceId,requestId});
+   return {ok:false,code:'authorization_denied',error:'Only an owner can reconcile uncertain device control outcomes'};
+  }
+  let device;
+  try{
+   device=await resolveDevice(deviceId);
+  }catch{
+   emitAudit({actorId:member.id,role:member.role,action:'control.reconcile',outcome:'denied',code:'device_unavailable',room,deviceId,requestId});
+   return {ok:false,code:'device_unavailable',error:'Device registry unavailable'};
+  }
+  if(!isPlainObject(device)||device.id!==deviceId||device.room!==room){
+   emitAudit({actorId:member.id,role:member.role,action:'control.reconcile',outcome:'denied',code:'authorization_denied',room,deviceId,requestId});
+   return {ok:false,code:'authorization_denied',error:'Device not available in this room'};
+  }
+  const existing=controlLedger.get(requestId);
+  if(!existing||!existing.uncertain||existing.deviceId!==deviceId||existing.room!==room){
+   emitAudit({actorId:member.id,provider:device.provider,action:'control.reconcile',outcome:'denied',code:'reconcile_not_found',room,deviceId,requestId});
+   return {ok:false,code:'reconcile_not_found',error:'No uncertain control request found for this device and requestId'};
+  }
+  const nowMs=now();
+  const reconciledResult=Object.freeze({
+   ok:true,
+   provider:existing.provider,
+   route:existing.route,
+   deviceId,
+   capability:existing.capability,
+   requestId,
+   deduplicated:false,
+   reconciled:true,
+   state:sanitizeString(verifiedState.trim())
+  });
+  controlLedger.set(requestId,{
+   ...existing,
+   uncertain:false,
+   result:reconciledResult,
+   expiresAt:Math.max(existing.approvalExpiresAt,nowMs+dedupeTtlMs)
+  });
+  emitAudit({actorId:member.id,provider:existing.provider,route:existing.route,action:'control.reconcile',outcome:'reconciled',room,deviceId,requestId});
+  return reconciledResult;
+ }
+
  async function prepareMediaForAi({subject,room,deviceId,capability,mediaId,purpose,aiProvider,consent}={}){
   if(!MEDIA_CAPABILITIES.has(capability)||!validId(mediaId)||!validId(aiProvider)||typeof purpose!=='string'||!purpose.trim()||purpose.length>120){
    emitAudit({action:'ai.media.share',outcome:'denied',code:'invalid_request',room:ROOMS.has(room)?room:'invalid',deviceId:validId(deviceId)?deviceId:'invalid'});
    return {ok:false,code:'invalid_request',error:'Invalid AI media consent request'};
   }
+  const trimmedPurpose=purpose.trim();
+  const consentSnapshot=isPlainObject(consent)?Object.freeze({
+   consentId:consent.consentId,
+   deviceId:consent.deviceId,
+   mediaId:consent.mediaId,
+   purpose:consent.purpose,
+   aiProvider:consent.aiProvider,
+   singleUse:consent.singleUse,
+   expiresAt:consent.expiresAt,
+   confirmation:consent.confirmation
+  }):null;
   const auth=await authorizeRequest({subject,room,deviceId,capability});
   if(!auth.ok)return auth;
   const {member,device,route}=auth;
@@ -806,39 +1116,39 @@ export function createBlinkRingHub({
   const nowMs=now();
   pruneMap(usedAiConsents,nowMs);
   if(
-   !isPlainObject(consent)||
-   !validId(consent.consentId)||
-   consent.deviceId!==deviceId||
-   consent.mediaId!==mediaId||
-   consent.purpose!==purpose.trim()||
-   consent.aiProvider!==aiProvider||
-   consent.singleUse!==true||
-   !Number.isSafeInteger(consent.expiresAt)||
-   consent.expiresAt<=nowMs
+   !consentSnapshot||
+   !validId(consentSnapshot.consentId)||
+   consentSnapshot.deviceId!==deviceId||
+   consentSnapshot.mediaId!==mediaId||
+   consentSnapshot.purpose!==trimmedPurpose||
+   consentSnapshot.aiProvider!==aiProvider||
+   consentSnapshot.singleUse!==true||
+   !Number.isSafeInteger(consentSnapshot.expiresAt)||
+   consentSnapshot.expiresAt<=nowMs
   ){
    emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'denied',code:'ai_media_consent_required',room,deviceId,aiProvider});
    return {ok:false,code:'ai_media_consent_required',error:'Valid single-use per-item consent is required before sending camera media to AI'};
   }
-  if(usedAiConsents.has(consent.consentId)){
+  if(usedAiConsents.has(consentSnapshot.consentId)){
    emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'denied',code:'consent_replayed',room,deviceId,aiProvider});
    return {ok:false,code:'consent_replayed',error:'Per-use AI media consent cannot be reused'};
   }
   // Reserve consentId synchronously before awaiting verifier to prevent concurrent replay.
-  usedAiConsents.set(consent.consentId,{expiresAt:Math.max(consent.expiresAt,nowMs+dedupeTtlMs)});
+  usedAiConsents.set(consentSnapshot.consentId,{expiresAt:Math.max(consentSnapshot.expiresAt,nowMs+dedupeTtlMs)});
   let consented=false;
   try{
    consented=await verifyAiMediaConsent(Object.freeze({
-    consentId:consent.consentId,
+    consentId:consentSnapshot.consentId,
     actorId:member.id,
     room,
     deviceId,
     provider:device.provider,
     capability,
     mediaId,
-    purpose:purpose.trim(),
+    purpose:trimmedPurpose,
     aiProvider,
-    expiresAt:consent.expiresAt,
-    confirmation:consent.confirmation
+    expiresAt:consentSnapshot.expiresAt,
+    confirmation:consentSnapshot.confirmation
    }))===true;
   }catch{
    consented=false;
@@ -846,6 +1156,10 @@ export function createBlinkRingHub({
   if(!consented){
    emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'denied',code:'ai_media_consent_denied',room,deviceId,aiProvider});
    return {ok:false,code:'ai_media_consent_denied',error:'Per-use AI media consent verification failed'};
+  }
+  if(consentSnapshot.expiresAt<=now()){
+   emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'denied',code:'consent_expired',room,deviceId,aiProvider});
+   return {ok:false,code:'consent_expired',error:'Per-use AI media consent expired before authorization completed'};
   }
   emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'allowed',room,deviceId,aiProvider});
   return Object.freeze({
@@ -856,8 +1170,8 @@ export function createBlinkRingHub({
    capability,
    mediaId,
    aiProvider,
-   purpose:purpose.trim(),
-   consentId:consent.consentId,
+   purpose:trimmedPurpose,
+   consentId:consentSnapshot.consentId,
    singleUseConsumed:true
   });
  }
@@ -870,6 +1184,7 @@ export function createBlinkRingHub({
   queryEvents,
   requestMedia,
   controlDevice,
+  reconcileControlRequest,
   prepareMediaForAi
  });
 }
