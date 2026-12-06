@@ -1,0 +1,839 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+ AMCREST_CAPABILITIES,
+ AMCREST_ROOMS,
+ AMCREST_STREAM_PROTOCOLS,
+ AMCREST_TRANSPORTS,
+ allowCameraRoom,
+ createAmcrestLocalHub,
+ validateLocalEndpoint
+} from '../src/home-hub/amcrest.js';
+
+const BASE_TIME = 1_764_000_000_000;
+
+function baseDevices() {
+ return [
+  {
+   id: 'front-porch',
+   label: 'Front Porch',
+   room: 'family',
+   transport: 'home-assistant',
+   endpoint: 'http://homeassistant.local:8123/api/amcrest/front-porch',
+   model: 'IP8M-T2599EW',
+   firmware: 'V2.800.00AC000.0.R',
+   capabilities: [
+    AMCREST_CAPABILITIES.STATUS,
+    AMCREST_CAPABILITIES.EVENTS,
+    AMCREST_CAPABILITIES.SNAPSHOT,
+    AMCREST_CAPABILITIES.LIVE_STREAM
+   ],
+   streamProtocols: ['rtsp', 'onvif'],
+   mjpegSupported: false
+  },
+  {
+   id: 'garage-onvif',
+   label: 'Garage ONVIF',
+   room: 'parents',
+   transport: 'onvif',
+   endpoint: 'http://192.168.1.42:80/onvif/device_service',
+   model: 'IP4M-1041W',
+   firmware: 'V2.620.00AC001.0.R',
+   capabilities: [
+    AMCREST_CAPABILITIES.STATUS,
+    AMCREST_CAPABILITIES.EVENTS,
+    AMCREST_CAPABILITIES.LIVE_STREAM
+   ],
+   streamProtocols: ['mjpeg'],
+   mjpegSupported: true
+  },
+  {
+   id: 'driveway-rtsp',
+   label: 'Driveway RTSP',
+   room: 'owner',
+   transport: 'rtsp',
+   endpoint: 'rtsp://10.0.0.55:554/cam/realmonitor',
+   capabilities: [AMCREST_CAPABILITIES.STATUS, AMCREST_CAPABILITIES.LIVE_STREAM],
+   streamProtocols: []
+  }
+ ];
+}
+
+function createFixture(overrides = {}) {
+ let clock = BASE_TIME;
+ const audits = [];
+ const approvedDevices = new Set(['front-porch', 'garage-onvif', 'driveway-rtsp']);
+ const memberSessions = new Map([
+  ['owner-sess', { id: 'owner-1', role: 'owner' }],
+  ['parent-sess', { id: 'parent-1', role: 'parent' }],
+  ['child-sess', { id: 'child-1', role: 'child' }]
+ ]);
+ const grants = new Set([
+  'owner-1:front-porch:status',
+  'owner-1:front-porch:events',
+  'owner-1:front-porch:snapshot',
+  'owner-1:front-porch:live_stream',
+  'owner-1:garage-onvif:status',
+  'owner-1:garage-onvif:events',
+  'owner-1:garage-onvif:snapshot',
+  'owner-1:garage-onvif:live_stream',
+  'owner-1:driveway-rtsp:status',
+  'owner-1:driveway-rtsp:live_stream',
+  'parent-1:front-porch:status',
+  'parent-1:front-porch:events',
+  'parent-1:garage-onvif:status',
+  'parent-1:garage-onvif:live_stream',
+  'child-1:front-porch:status',
+  'child-1:front-porch:events'
+ ]);
+ const calls = { status: 0, events: 0, snapshot: 0, stream: 0 };
+ const transport = {
+  async getStatus(ctx) {
+   calls.status++;
+   return { online: true, model: ctx.model, firmware: ctx.firmware, observedAt: clock };
+  },
+  async getEvents() {
+   calls.events++;
+   return [
+    { eventId: 'evt-1', type: 'motion_detected', occurredAt: clock - 5000, zone: 'porch' }
+   ];
+  },
+  async captureSnapshot() {
+   calls.snapshot++;
+   return {
+    mediaId: 'snap-1',
+    contentType: 'image/jpeg',
+    byteLength: 24576,
+    capturedAt: clock,
+    localUrl: 'http://homeassistant.local:8123/local/snap-1.jpg'
+   };
+  },
+  async openLiveStream(_ctx, { protocol }) {
+   calls.stream++;
+   return {
+    streamId: 'stream-1',
+    expiresAt: clock + 30000,
+    localUrl: protocol === 'rtsp'
+     ? 'rtsp://192.168.1.40:554/cam/realmonitor'
+     : 'http://192.168.1.42:80/onvif/stream'
+   };
+  },
+  ...overrides.transport
+ };
+ const hub = createAmcrestLocalHub({
+  enabled: true,
+  devices: overrides.devices ?? baseDevices(),
+  resolveMember: overrides.resolveMember ?? (async s => memberSessions.get(s) ?? null),
+  authorizeAccess: overrides.authorizeAccess ?? (async ({ member, deviceId, capability }) =>
+   grants.has(`${member.id}:${deviceId}:${capability}`)),
+  verifyDeviceApproval: overrides.verifyDeviceApproval ?? (async ({ deviceId }) =>
+   approvedDevices.has(deviceId)),
+  transport,
+  verifyAiMediaConsent: overrides.verifyAiMediaConsent,
+  audit: overrides.audit ?? (entry => { audits.push(entry); }),
+  now: overrides.now ?? (() => clock),
+  sleep: overrides.sleep ?? (async () => {}),
+  maxRetries: overrides.maxRetries ?? 2,
+  retryDelayMs: overrides.retryDelayMs ?? 1,
+  timeoutMs: overrides.timeoutMs ?? 100,
+  maxEventAgeMs: overrides.maxEventAgeMs ?? 60_000,
+  maxStatusAgeMs: overrides.maxStatusAgeMs ?? 60_000,
+  maxFutureSkewMs: overrides.maxFutureSkewMs ?? 5_000,
+  dedupeWindowMs: overrides.dedupeWindowMs ?? 30_000,
+  maxAiConsentTtlMs: overrides.maxAiConsentTtlMs ?? 60_000
+ });
+ return {
+  hub,
+  audits,
+  calls,
+  approvedDevices,
+  grants,
+  advance(ms) { clock += ms; },
+  now() { return clock; }
+ };
+}
+
+test('default-off hub makes no resolver, transport, or audit calls and rejects invalid config', async () => {
+ const bomb = () => { throw Error('must not be invoked when disabled'); };
+ const hub = createAmcrestLocalHub({
+  resolveMember: bomb,
+  authorizeAccess: bomb,
+  verifyDeviceApproval: bomb,
+  transport: { getStatus: bomb, getEvents: bomb, captureSnapshot: bomb, openLiveStream: bomb },
+  audit: bomb
+ });
+ assert.equal(hub.enabled, false);
+ assert.deepEqual(Object.values(hub.capabilities).sort(), ['events', 'live_stream', 'snapshot', 'status']);
+ for (const res of [
+  await hub.listDevices('owner-sess'),
+  await hub.getDeviceStatus('owner-sess', 'front-porch'),
+  await hub.getEvents('owner-sess', 'front-porch'),
+  await hub.captureSnapshot('owner-sess', 'front-porch'),
+  await hub.openLiveStream('owner-sess', 'front-porch'),
+  await hub.authorizeAiMediaExport('owner-sess', { deviceId: 'front-porch', capability: 'snapshot' })
+ ]) {
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'integration_disabled');
+ }
+
+ assert.throws(() => createAmcrestLocalHub({ enabled: 'true' }), /Invalid Amcrest hub configuration/);
+ assert.throws(() => createAmcrestLocalHub({ enabled: true }), /Invalid Amcrest hub configuration/);
+ assert.throws(() => createAmcrestLocalHub({
+  enabled: true,
+  devices: [baseDevices()[0], baseDevices()[0]],
+  resolveMember: () => null,
+  authorizeAccess: () => false,
+  verifyDeviceApproval: () => false,
+  transport: {}
+ }), /Duplicate Amcrest device id/);
+
+ const invalidDevices = [
+  null,
+  { ...baseDevices()[0], id: 'bad id!' },
+  { ...baseDevices()[0], label: '   ' },
+  { ...baseDevices()[0], room: 'public' },
+  { ...baseDevices()[0], transport: 'cloud-relay' },
+  { ...baseDevices()[0], endpoint: 'https://cloud.amcrest.example/cam' },
+  { ...baseDevices()[0], capabilities: [] },
+  { ...baseDevices()[0], capabilities: ['status', 'status'] },
+  { ...baseDevices()[0], mjpegSupported: 'yes' },
+  { ...baseDevices()[0], streamProtocols: 'rtsp' },
+  { ...baseDevices()[0], streamProtocols: ['webrtc'] },
+  { ...baseDevices()[0], streamProtocols: ['mjpeg'], mjpegSupported: false },
+  { ...baseDevices()[0], model: '' },
+  { ...baseDevices()[0], firmware: 'x'.repeat(65) }
+ ];
+ for (const device of invalidDevices) {
+  assert.throws(() => createAmcrestLocalHub({
+   enabled: true,
+   devices: [device],
+   resolveMember: () => null,
+   authorizeAccess: () => false,
+   verifyDeviceApproval: () => false,
+   transport: {}
+  }));
+ }
+});
+
+test('validateLocalEndpoint accepts local-only camera endpoints and rejects public, cloud, credentialed, or malformed URLs', () => {
+ assert.deepEqual(AMCREST_TRANSPORTS, ['home-assistant', 'onvif', 'rtsp', 'http-local']);
+ assert.deepEqual(AMCREST_STREAM_PROTOCOLS, ['rtsp', 'onvif', 'mjpeg']);
+ assert.deepEqual(AMCREST_ROOMS, ['family', 'parents', 'owner']);
+
+ const validCases = [
+  ['http://127.0.0.1:8123/api', 'home-assistant'],
+  ['https://10.0.0.25/onvif/device_service', 'onvif'],
+  ['http://172.16.0.10/cgi-bin/snapshot.cgi', 'http-local'],
+  ['http://172.31.255.254/api', 'http-local'],
+  ['http://192.168.1.40:80', 'onvif'],
+  ['http://169.254.10.20/api', 'http-local'],
+  ['http://localhost:8123', 'home-assistant'],
+  ['http://homeassistant.local:8123', 'home-assistant'],
+  ['https://camera-01.lan/onvif', 'onvif'],
+  ['http://nvr.home.arpa:8080', 'http-local'],
+  ['http://[::1]:8123', 'home-assistant'],
+  ['http://[fd00:1234::10]:8080', 'http-local'],
+  ['http://[fe80::1]:8080', 'onvif'],
+  ['rtsp://192.168.1.40:554/cam/realmonitor', 'rtsp'],
+  ['rtsps://front-cam.local:322/stream1', 'rtsp']
+ ];
+ for (const [url, transport] of validCases) {
+  const res = validateLocalEndpoint(url, transport);
+  assert.equal(res.ok, true, `expected local endpoint to pass: ${url}`);
+ }
+
+ const invalidCases = [
+  ['', 'http-local', 'invalid_url'],
+  [' http://192.168.1.10 ', 'http-local', 'invalid_url'],
+  ['not-a-url', 'http-local', 'invalid_url'],
+  ['http://192.168.1.10', 'cloud', 'invalid_transport'],
+  ['rtsp://192.168.1.10:554/stream', 'http-local', 'invalid_protocol'],
+  ['http://192.168.1.10/stream', 'rtsp', 'invalid_protocol'],
+  ['http://admin:secret@192.168.1.10', 'http-local', 'credentials_not_allowed'],
+  ['rtsp://admin:secret@192.168.1.10:554/cam', 'rtsp', 'credentials_not_allowed'],
+  ['http://192.168.1.10/api?token=abc', 'http-local', 'query_or_hash_not_allowed'],
+  ['http://192.168.1.10/api#frag', 'http-local', 'query_or_hash_not_allowed'],
+  ['https://8.8.8.8/api', 'http-local', 'non_local_host'],
+  ['http://172.15.0.1/api', 'http-local', 'non_local_host'],
+  ['http://172.32.0.1/api', 'http-local', 'non_local_host'],
+  ['http://100.64.0.1/api', 'http-local', 'non_local_host'],
+  ['http://0.0.0.0/api', 'http-local', 'non_local_host'],
+  ['http://224.0.0.1/api', 'http-local', 'non_local_host'],
+  ['https://amcrestcloud.com/stream', 'home-assistant', 'non_local_host'],
+  ['https://family-hub.workers.dev/cam', 'home-assistant', 'non_local_host'],
+  ['http://localhost./api', 'http-local', 'non_local_host'],
+  ['http://[2001:db8::1]/api', 'http-local', 'non_local_host'],
+  ['http://[::ffff:8.8.8.8]/api', 'http-local', 'non_local_host'],
+  ['rtsp://[::ffff:192.168.1.40]/stream', 'rtsp', 'non_local_host'],
+  ['rtsp://192.168.1.300/stream', 'rtsp', 'non_local_host'],
+  ['rtsp://010.0.0.1/stream', 'rtsp', 'non_local_host']
+ ];
+ for (const [url, transport, reason] of invalidCases) {
+  const res = validateLocalEndpoint(url, transport);
+  assert.equal(res.ok, false, `expected non-local/invalid endpoint to fail: ${url}`);
+  assert.equal(res.reason, reason, `wrong reason for ${url}`);
+ }
+});
+
+test('room, per-member capability, and owner device approval enforce default-deny isolation', async () => {
+ assert.equal(allowCameraRoom(null, 'family'), false);
+ assert.equal(allowCameraRoom({ id: 'child-1', role: 'child' }, 'family'), true);
+ assert.equal(allowCameraRoom({ id: 'child-1', role: 'child' }, 'parents'), false);
+ assert.equal(allowCameraRoom({ id: 'parent-1', role: 'parent' }, 'parents'), true);
+ assert.equal(allowCameraRoom({ id: 'parent-1', role: 'parent' }, 'owner'), false);
+ assert.equal(allowCameraRoom({ id: 'owner-1', role: 'owner' }, 'owner'), true);
+ assert.equal(allowCameraRoom({ id: 'owner-1', role: 'owner' }, 'other'), false);
+
+ // Even if authorizeAccess mistakenly returns true for everything, room policy still blocks child/parent escalation.
+ const f = createFixture({
+  authorizeAccess: async ({ member, deviceId, capability }) => {
+   if (member.id === 'child-1' && deviceId === 'front-porch' && capability === 'snapshot') return false;
+   return true;
+  }
+ });
+
+ assert.equal((await f.hub.listDevices('unknown-sess')).code, 'unauthorized_member');
+ assert.equal((await f.hub.getDeviceStatus('unknown-sess', 'front-porch')).code, 'unauthorized_member');
+ assert.equal((await f.hub.getDeviceStatus('owner-sess', 'bad id')).code, 'invalid_device');
+ assert.equal((await f.hub.getDeviceStatus('owner-sess', 'missing-cam')).code, 'device_not_found');
+
+ const childList = await f.hub.listDevices('child-sess');
+ assert.equal(childList.ok, true);
+ assert.deepEqual(childList.devices.map(d => d.id), ['front-porch']);
+ // Verify no raw endpoint URL, host, or credentials leak in listDevices output.
+ assert.equal(JSON.stringify(childList).includes('homeassistant.local'), false);
+ assert.equal(JSON.stringify(childList).includes('192.168'), false);
+ assert.equal(childList.devices[0].localOnly, true);
+
+ // Child denied parents-room and owner-room cameras despite permissive authorizeAccess.
+ assert.equal((await f.hub.getDeviceStatus('child-sess', 'garage-onvif')).code, 'room_denied');
+ assert.equal((await f.hub.getDeviceStatus('parent-sess', 'driveway-rtsp')).code, 'room_denied');
+ // Child denied snapshot capability on family camera.
+ assert.equal((await f.hub.captureSnapshot('child-sess', 'front-porch')).code, 'capability_denied');
+ assert.equal(f.calls.snapshot, 0);
+
+ // Revoking owner approval immediately hides device and blocks access.
+ f.approvedDevices.delete('front-porch');
+ assert.equal((await f.hub.getDeviceStatus('owner-sess', 'front-porch')).code, 'device_unapproved');
+ assert.deepEqual((await f.hub.listDevices('child-sess')).devices, []);
+ assert.equal(f.calls.status, 0);
+
+ // Throwing resolvers fail closed.
+ const throwingHub = createFixture({
+  resolveMember: async () => { throw Error('auth backend down'); }
+ }).hub;
+ assert.equal((await throwingHub.getDeviceStatus('owner-sess', 'front-porch')).code, 'unauthorized_member');
+
+ const throwingAuthz = createFixture({
+  authorizeAccess: async () => { throw Error('policy error'); },
+  verifyDeviceApproval: async () => { throw Error('approval error'); }
+ }).hub;
+ assert.equal((await throwingAuthz.getDeviceStatus('owner-sess', 'front-porch')).code, 'capability_denied');
+ assert.deepEqual((await throwingAuthz.listDevices('owner-sess')).devices, []);
+
+ const throwingApproval = createFixture({
+  authorizeAccess: async () => true,
+  verifyDeviceApproval: async () => { throw Error('approval error'); }
+ }).hub;
+ assert.equal((await throwingApproval.getDeviceStatus('owner-sess', 'front-porch')).code, 'device_unapproved');
+ assert.deepEqual((await throwingApproval.listDevices('owner-sess')).devices, []);
+});
+
+test('distinguishes capabilities, enforces MJPEG deprecation vs RTSP/ONVIF, and rejects unsupported features', async () => {
+ const f = createFixture();
+ // garage-onvif does not support snapshot.
+ const noSnap = await f.hub.captureSnapshot('owner-sess', 'garage-onvif');
+ assert.equal(noSnap.ok, false);
+ assert.equal(noSnap.code, 'unsupported_capability');
+ assert.equal(f.calls.snapshot, 0);
+
+ // front-porch has mjpegSupported: false -> default selects rtsp, onvif allowed, mjpeg rejected.
+ const rtsp = await f.hub.openLiveStream('owner-sess', 'front-porch');
+ assert.equal(rtsp.ok, true);
+ assert.equal(rtsp.protocol, 'rtsp');
+ assert.equal(rtsp.localOnly, true);
+ assert.equal(rtsp.aiTransferPermitted, false);
+ assert.equal(JSON.stringify(rtsp).includes('192.168.1.40'), false);
+
+ const onvif = await f.hub.openLiveStream('owner-sess', 'front-porch', { protocol: 'onvif' });
+ assert.equal(onvif.ok, true);
+ assert.equal(onvif.protocol, 'onvif');
+
+ const mjpegDenied = await f.hub.openLiveStream('owner-sess', 'front-porch', { protocol: 'mjpeg' });
+ assert.equal(mjpegDenied.ok, false);
+ assert.equal(mjpegDenied.code, 'unsupported_protocol');
+ assert.match(mjpegDenied.error, /RTSP or ONVIF/);
+
+ // garage-onvif explicitly declares mjpegSupported: true -> selects mjpeg.
+ const mjpegOk = await f.hub.openLiveStream('owner-sess', 'garage-onvif');
+ assert.equal(mjpegOk.ok, true);
+ assert.equal(mjpegOk.protocol, 'mjpeg');
+
+ // driveway-rtsp declares empty streamProtocols -> fails cleanly with unsupported_protocol.
+ const noProto = await f.hub.openLiveStream('owner-sess', 'driveway-rtsp');
+ assert.equal(noProto.ok, false);
+ assert.equal(noProto.code, 'unsupported_protocol');
+
+ // Invalid protocol input rejected.
+ assert.equal((await f.hub.openLiveStream('owner-sess', 'front-porch', { protocol: 'webrtc' })).code, 'invalid_request');
+
+ // Missing transport handlers return unsupported_feature.
+ const emptyTransport = createFixture({
+  transport: {
+   getStatus: undefined,
+   getEvents: undefined,
+   captureSnapshot: undefined,
+   openLiveStream: undefined
+  }
+ });
+ assert.equal((await emptyTransport.hub.getDeviceStatus('owner-sess', 'front-porch')).code, 'unsupported_feature');
+ assert.equal((await emptyTransport.hub.getEvents('owner-sess', 'front-porch')).code, 'unsupported_feature');
+ assert.equal((await emptyTransport.hub.captureSnapshot('owner-sess', 'front-porch')).code, 'unsupported_feature');
+ assert.equal((await emptyTransport.hub.openLiveStream('owner-sess', 'front-porch')).code, 'unsupported_feature');
+
+ // Transport returning unsupported_feature error maps cleanly.
+ const unsupportedErr = createFixture({
+  transport: {
+   async getEvents() {
+    const err = Error('not implemented on model');
+    err.code = 'unsupported_feature';
+    throw err;
+   }
+  }
+ });
+ assert.equal((await unsupportedErr.hub.getEvents('owner-sess', 'front-porch')).code, 'unsupported_feature');
+});
+
+test('handles offline/unavailable devices, transient retries, timeouts, cancellation, and invalid responses', async () => {
+ // Explicit offline state does not retry.
+ let statusCalls = 0;
+ const offlineFixture = createFixture({
+  transport: {
+   async getStatus() {
+    statusCalls++;
+    return { online: false, observedAt: BASE_TIME };
+   }
+  }
+ });
+ const offlineRes = await offlineFixture.hub.getDeviceStatus('owner-sess', 'front-porch');
+ assert.equal(offlineRes.ok, false);
+ assert.equal(offlineRes.code, 'device_offline');
+ assert.equal(offlineRes.online, false);
+ assert.equal(statusCalls, 1);
+
+ // Transient retry succeeds on third attempt.
+ let transientAttempts = 0;
+ const retryFixture = createFixture({
+  maxRetries: 2,
+  transport: {
+   async getStatus() {
+    transientAttempts++;
+    if (transientAttempts < 3) {
+     const err = Error('temporary reset');
+     err.code = 'ECONNRESET';
+     throw err;
+    }
+    return { online: true, observedAt: BASE_TIME };
+   }
+  }
+ });
+ const recovered = await retryFixture.hub.getDeviceStatus('owner-sess', 'front-porch');
+ assert.equal(recovered.ok, true);
+ assert.equal(recovered.attempts, 3);
+
+ // Exhausted retries report device_unavailable.
+ const downFixture = createFixture({
+  maxRetries: 1,
+  transport: {
+   async getStatus() {
+    const err = Error('host unreachable');
+    err.code = 'EHOSTUNREACH';
+    throw err;
+   }
+  }
+ });
+ const unavailable = await downFixture.hub.getDeviceStatus('owner-sess', 'front-porch');
+ assert.equal(unavailable.ok, false);
+ assert.equal(unavailable.code, 'device_unavailable');
+ assert.equal(unavailable.attempts, 2);
+
+ // Timeout triggers bounded retry and returns device_timeout.
+ const timeoutFixture = createFixture({
+  maxRetries: 1,
+  timeoutMs: 50,
+  transport: {
+   async getStatus(_ctx, { signal }) {
+    return new Promise((_resolve, reject) => {
+     signal.addEventListener('abort', () => reject(Object.assign(Error('aborted'), { name: 'AbortError' })), { once: true });
+    });
+   }
+  }
+ });
+ const timedOut = await timeoutFixture.hub.getDeviceStatus('owner-sess', 'front-porch');
+ assert.equal(timedOut.ok, false);
+ assert.equal(timedOut.code, 'device_timeout');
+ assert.equal(timedOut.attempts, 2);
+
+ // Caller cancellation aborts immediately (both pre-aborted and mid-flight) without retry.
+ const ac = new AbortController();
+ ac.abort();
+ const aborted = await retryFixture.hub.getDeviceStatus('owner-sess', 'front-porch', { signal: ac.signal });
+ assert.equal(aborted.ok, false);
+ assert.equal(aborted.code, 'aborted');
+
+ const midAbort = new AbortController();
+ const midAbortFixture = createFixture({
+  maxRetries: 2,
+  timeoutMs: 500,
+  transport: {
+   async captureSnapshot(_ctx, { signal }) {
+    setTimeout(() => midAbort.abort(), 10);
+    return new Promise((_resolve, reject) => {
+     signal.addEventListener('abort', () => reject(Object.assign(Error('cancelled'), { name: 'AbortError' })), { once: true });
+    });
+   }
+  }
+ });
+ const snapAborted = await midAbortFixture.hub.captureSnapshot('owner-sess', 'front-porch', { signal: midAbort.signal });
+ assert.equal(snapAborted.ok, false);
+ assert.equal(snapAborted.code, 'aborted');
+ assert.equal(snapAborted.attempts, 1);
+
+ // Custom retryable error recovers on snapshot capture.
+ let snapAttempts = 0;
+ const snapRetryFixture = createFixture({
+  maxRetries: 1,
+  transport: {
+   async captureSnapshot() {
+    snapAttempts++;
+    if (snapAttempts === 1) throw Object.assign(Error('busy'), { retryable: true });
+    return { mediaId: 'snap-recovered', contentType: 'image/png', byteLength: 512 };
+   }
+  }
+ });
+ const snapRecovered = await snapRetryFixture.hub.captureSnapshot('owner-sess', 'front-porch', { requestId: 'snap-req-1' });
+ assert.equal(snapRecovered.ok, true);
+ assert.equal(snapRecovered.attempts, 2);
+ const snapDeduped = await snapRetryFixture.hub.captureSnapshot('owner-sess', 'front-porch', { requestId: 'snap-req-1' });
+ assert.equal(snapDeduped.ok, true);
+ assert.equal(snapDeduped.deduplicated, true);
+ assert.equal(snapAttempts, 2);
+
+ // Unexpected transport error does not leak internal details.
+ const genericErr = createFixture({
+  transport: {
+   async openLiveStream() {
+    throw Error('rtsp://admin:hunter2@192.168.1.40 failed');
+   }
+  }
+ });
+ const streamErr = await genericErr.hub.openLiveStream('owner-sess', 'front-porch');
+ assert.equal(streamErr.ok, false);
+ assert.equal(streamErr.code, 'transport_error');
+ assert.equal(streamErr.error.includes('hunter2'), false);
+ assert.equal(streamErr.error.includes('192.168'), false);
+
+ // Runtime non-local URL returned by snapshot or live stream transport is rejected.
+ const badSnapUrl = createFixture({
+  transport: {
+   async captureSnapshot() {
+    return { mediaId: 's1', contentType: 'image/jpeg', byteLength: 1024, url: 'https://evil.example/snap.jpg' };
+   },
+   async openLiveStream() {
+    return { streamId: 'st1', localUrl: 'rtsp://8.8.8.8:554/stream' };
+   }
+  }
+ });
+ assert.equal((await badSnapUrl.hub.captureSnapshot('owner-sess', 'front-porch')).code, 'non_local_endpoint');
+ assert.equal((await badSnapUrl.hub.openLiveStream('owner-sess', 'front-porch')).code, 'non_local_endpoint');
+
+ // Malformed transport payloads fail closed.
+ const badPayloads = createFixture({
+  transport: {
+   async getStatus() { return { online: 'yes' }; },
+   async getEvents() { return 'not-an-array'; },
+   async captureSnapshot() { return { mediaId: 's1', contentType: 'text/html', byteLength: 100 }; },
+   async openLiveStream() { return { streamId: 'bad id!' }; }
+  }
+ });
+ assert.equal((await badPayloads.hub.getDeviceStatus('owner-sess', 'front-porch')).code, 'invalid_transport_response');
+ assert.equal((await badPayloads.hub.getEvents('owner-sess', 'front-porch')).code, 'invalid_transport_response');
+ assert.equal((await badPayloads.hub.captureSnapshot('owner-sess', 'front-porch')).code, 'invalid_transport_response');
+ assert.equal((await badPayloads.hub.openLiveStream('owner-sess', 'front-porch')).code, 'invalid_transport_response');
+
+ // Future-skewed status timestamp rejected; stale status flagged.
+ const skewedStatus = createFixture({
+  transport: {
+   async getStatus() { return { online: true, observedAt: BASE_TIME + 999_999 }; }
+  }
+ });
+ assert.equal((await skewedStatus.hub.getDeviceStatus('owner-sess', 'front-porch')).code, 'invalid_timestamp');
+
+ const staleStatus = createFixture({
+  maxStatusAgeMs: 10_000,
+  transport: {
+   async getStatus() { return { online: true, observedAt: BASE_TIME - 20_000 }; }
+  }
+ });
+ const staleRes = await staleStatus.hub.getDeviceStatus('owner-sess', 'front-porch');
+ assert.equal(staleRes.ok, true);
+ assert.equal(staleRes.stale, true);
+ assert.equal(staleRes.freshness, 'stale');
+});
+
+test('detects stale events, drops malformed/future events, and deduplicates events and concurrent requests', async () => {
+ let eventBatch = [
+  { eventId: 'e-fresh-1', type: 'motion_detected', occurredAt: BASE_TIME - 5_000, zone: 'porch' },
+  { eventId: 'e-fresh-1', type: 'motion_detected', occurredAt: BASE_TIME - 5_000, zone: 'porch' },
+  { type: 'person_detected', occurredAt: BASE_TIME - 2_000, zone: 'walkway' },
+  { type: 'person_detected', occurredAt: BASE_TIME - 2_000, zone: 'walkway' },
+  { eventId: 'e-stale-1', type: 'motion_detected', occurredAt: BASE_TIME - 120_000, zone: 'porch' },
+  { eventId: 'e-future', type: 'motion_detected', occurredAt: BASE_TIME + 30_000 },
+  { eventId: 'e-bad', type: 'INVALID TYPE!', occurredAt: BASE_TIME - 1_000 }
+ ];
+ const f = createFixture({
+  transport: {
+   async getEvents() { return eventBatch; }
+  }
+ });
+
+ // Invalid query parameters rejected.
+ assert.equal((await f.hub.getEvents('owner-sess', 'front-porch', { limit: 0 })).code, 'invalid_request');
+ assert.equal((await f.hub.getEvents('owner-sess', 'front-porch', { since: -1 })).code, 'invalid_request');
+ assert.equal((await f.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'bad id!' })).code, 'invalid_request');
+
+ // Owner poll: fresh sorted newest-first, duplicates removed, stale excluded from active events, malformed dropped.
+ const first = await f.hub.getEvents('owner-sess', 'front-porch');
+ assert.equal(first.ok, true);
+ assert.equal(first.events.length, 2);
+ assert.equal(first.events[0].type, 'person_detected');
+ assert.equal(first.events[1].eventId, 'e-fresh-1');
+ assert.equal(first.staleCount, 1);
+ assert.equal(first.deduplicatedCount, 2);
+ assert.equal(first.droppedCount, 2);
+ assert.equal(first.stale, false);
+ assert.equal(first.staleEvents, undefined);
+
+ // Immediate re-poll by same member deduplicates all previously seen events within dedupeWindowMs.
+ const second = await f.hub.getEvents('owner-sess', 'front-porch');
+ assert.equal(second.ok, true);
+ assert.equal(second.events.length, 0);
+ assert.equal(second.deduplicatedCount, 5);
+
+ // Another authorized member polling the same camera still receives fresh events (no cross-member suppression)
+ // and `since` filters out events older than the requested cutoff.
+ const parentPoll = await f.hub.getEvents('parent-sess', 'front-porch', { includeStale: true, since: BASE_TIME - 10_000, requestId: 'evt-req-1' });
+ assert.equal(parentPoll.ok, true);
+ assert.equal(parentPoll.events.length, 2);
+ assert.equal(parentPoll.staleEvents.length, 0);
+ assert.equal(parentPoll.staleCount, 0);
+ const parentDedup = await f.hub.getEvents('parent-sess', 'front-porch', { includeStale: true, since: BASE_TIME - 10_000, requestId: 'evt-req-1' });
+ assert.equal(parentDedup.ok, true);
+ assert.equal(parentDedup.deduplicated, true);
+
+ // Stale-only batch flags stale: true after dedupe window expires.
+ f.advance(35_000);
+ eventBatch = [{ eventId: 'e-stale-only', type: 'motion_detected', occurredAt: f.now() - 120_000 }];
+ const staleOnly = await f.hub.getEvents('owner-sess', 'front-porch', { includeStale: true });
+ assert.equal(staleOnly.ok, true);
+ assert.equal(staleOnly.events.length, 0);
+ assert.equal(staleOnly.staleCount, 1);
+ assert.equal(staleOnly.stale, true);
+ assert.equal(staleOnly.staleEvents.length, 1);
+
+ // Concurrent in-flight request deduplication coalesces to one transport call.
+ let slowCalls = 0;
+ const concurrentFixture = createFixture({
+  transport: {
+   async getStatus() {
+    slowCalls++;
+    await new Promise(resolve => setTimeout(resolve, 15));
+    return { online: true, observedAt: BASE_TIME };
+   }
+  }
+ });
+ const [r1, r2] = await Promise.all([
+  concurrentFixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-1' }),
+  concurrentFixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-1' })
+ ]);
+ assert.equal(slowCalls, 1);
+ assert.equal(r1.ok, true);
+ assert.equal(r2.ok, true);
+ assert.equal(r2.deduplicated, true);
+
+ // Subsequent call within dedupeWindowMs uses cache, but revoking approval still denies before cache hit!
+ const r3 = await concurrentFixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-1' });
+ assert.equal(r3.ok, true);
+ assert.equal(r3.deduplicated, true);
+ assert.equal(slowCalls, 1);
+
+ concurrentFixture.approvedDevices.delete('front-porch');
+ const deniedAfterRevoke = await concurrentFixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-1' });
+ assert.equal(deniedAfterRevoke.ok, false);
+ assert.equal(deniedAfterRevoke.code, 'device_unapproved');
+
+ // After dedupeWindowMs expires, re-approved request fetches fresh.
+ concurrentFixture.approvedDevices.add('front-porch');
+ concurrentFixture.advance(35_000);
+ const r4 = await concurrentFixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-1' });
+ assert.equal(r4.ok, true);
+ assert.equal(r4.deduplicated, undefined);
+ assert.equal(slowCalls, 2);
+});
+
+test('keeps media local by default and enforces single-use per-use consent for AI media export', async () => {
+ // Default fixture has no verifyAiMediaConsent configured -> AI export always blocked.
+ const defaultFix = createFixture();
+ const snap = await defaultFix.hub.captureSnapshot('owner-sess', 'front-porch');
+ assert.equal(snap.ok, true);
+ assert.equal(snap.localOnly, true);
+ assert.equal(snap.aiTransferPermitted, false);
+ assert.equal(JSON.stringify(snap).includes('homeassistant.local'), false);
+
+ // Trying to export directly from captureSnapshot or openLiveStream is blocked before transport.
+ const snapAi = await defaultFix.hub.captureSnapshot('owner-sess', 'front-porch', { exportToAi: true });
+ assert.equal(snapAi.ok, false);
+ assert.equal(snapAi.code, 'ai_media_consent_required');
+ assert.equal(defaultFix.calls.snapshot, 1);
+
+ const streamAi = await defaultFix.hub.openLiveStream('owner-sess', 'front-porch', { exportToAi: true });
+ assert.equal(streamAi.ok, false);
+ assert.equal(streamAi.code, 'ai_media_consent_required');
+ assert.equal(defaultFix.calls.stream, 0);
+
+ assert.equal((await defaultFix.hub.captureSnapshot('owner-sess', 'front-porch', { exportToAi: 'yes' })).code, 'invalid_request');
+
+ // authorizeAiMediaExport denied when verifier not configured.
+ const noVerifier = await defaultFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-1',
+  purpose: 'Check package delivery',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'signed'
+ });
+ assert.equal(noVerifier.ok, false);
+ assert.equal(noVerifier.code, 'ai_media_consent_required');
+
+ // Configured per-use consent verifier.
+ const verifiedCalls = [];
+ const consentFix = createFixture({
+  verifyAiMediaConsent: async (session, details, confirmation) => {
+   verifiedCalls.push({ session, details });
+   return confirmation === `approve:${details.consentId}:${details.mediaId}`;
+  }
+ });
+
+ // Non-media capability and standing consent are forbidden.
+ assert.equal((await consentFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.STATUS
+ })).code, 'invalid_media_capability');
+
+ assert.equal((await consentFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  standing: true
+ })).code, 'standing_consent_forbidden');
+
+ // Invalid/expired/overlong consent requests denied.
+ for (const bad of [
+  { consentId: 'bad id!', mediaId: 'snap-1', provider: 'ai', purpose: 'check', expiresAt: BASE_TIME + 1000, confirmation: 'x' },
+  { consentId: 'c1', mediaId: 'snap-1', provider: 'ai', purpose: '   ', expiresAt: BASE_TIME + 1000, confirmation: 'x' },
+  { consentId: 'c2', mediaId: 'snap-1', provider: 'ai', purpose: 'check', expiresAt: BASE_TIME, confirmation: 'x' },
+  { consentId: 'c3', mediaId: 'snap-1', provider: 'ai', purpose: 'check', expiresAt: BASE_TIME + 999_999, confirmation: 'x' },
+  { consentId: 'c4', mediaId: 'snap-1', provider: 'ai', purpose: 'check', expiresAt: BASE_TIME + 1000, confirmation: null }
+ ]) {
+  const res = await consentFix.hub.authorizeAiMediaExport('owner-sess', {
+   deviceId: 'front-porch',
+   capability: AMCREST_CAPABILITIES.SNAPSHOT,
+   ...bad
+  });
+  assert.equal(res.code, 'invalid_consent_request');
+ }
+
+ // Wrong confirmation denied and burns consentId.
+ const wrongConfirm = await consentFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-bad',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'wrong'
+ });
+ assert.equal(wrongConfirm.code, 'ai_media_consent_denied');
+
+ // Concurrent replay of the same consentId succeeds AT MOST ONCE.
+ const consentReq = {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-once',
+  purpose: 'Check delivery once',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'approve:consent-once:snap-1'
+ };
+ const [c1, c2] = await Promise.all([
+  consentFix.hub.authorizeAiMediaExport('owner-sess', consentReq),
+  consentFix.hub.authorizeAiMediaExport('owner-sess', consentReq)
+ ]);
+ const approvedCount = [c1, c2].filter(r => r.ok === true).length;
+ const replayedCount = [c1, c2].filter(r => r.code === 'consent_replayed').length;
+ assert.equal(approvedCount, 1);
+ assert.equal(replayedCount, 1);
+
+ // Throwing consent verifier fails closed.
+ const throwingConsent = createFixture({
+  verifyAiMediaConsent: async () => { throw Error('verifier down'); }
+ });
+ const failRes = await throwingConsent.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-throw',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'sig'
+ });
+ assert.equal(failRes.code, 'ai_media_consent_denied');
+});
+
+test('auditing is privacy-preserving and fail-safe when audit sink fails synchronously or asynchronously', async () => {
+ const f = createFixture();
+ await f.hub.getDeviceStatus('owner-sess', 'front-porch');
+ await f.hub.captureSnapshot('child-sess', 'front-porch');
+ await f.hub.captureSnapshot('owner-sess', 'front-porch', { exportToAi: true });
+
+ assert.equal(f.audits.length, 3);
+ assert.deepEqual(f.audits.map(a => `${a.action}:${a.outcome}:${a.code}`), [
+  'device.status:allowed:ok',
+  'device.snapshot:denied:capability_denied',
+  'device.snapshot:denied:ai_media_consent_required'
+ ]);
+ // Ensure zero URLs, IP addresses, or secrets appear in audit logs.
+ const serializedAudits = JSON.stringify(f.audits);
+ assert.equal(serializedAudits.includes('homeassistant.local'), false);
+ assert.equal(serializedAudits.includes('192.168'), false);
+ assert.equal(serializedAudits.includes('rtsp://'), false);
+
+ // Sync throw and async rejection in audit sink never fail or repeat camera calls.
+ const syncThrowAudit = createFixture({
+  audit() { throw Error('telemetry sink error'); }
+ });
+ const ok1 = await syncThrowAudit.hub.getDeviceStatus('owner-sess', 'front-porch');
+ assert.equal(ok1.ok, true);
+ assert.equal(syncThrowAudit.calls.status, 1);
+
+ const asyncRejectAudit = createFixture({
+  async audit() { throw Error('async telemetry sink error'); }
+ });
+ const ok2 = await asyncRejectAudit.hub.getDeviceStatus('owner-sess', 'front-porch');
+ assert.equal(ok2.ok, true);
+ assert.equal(asyncRejectAudit.calls.status, 1);
+});
