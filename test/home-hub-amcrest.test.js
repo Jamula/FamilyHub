@@ -201,7 +201,10 @@ test('default-off hub makes no resolver, transport, or audit calls and rejects i
   { ...baseDevices()[0], streamProtocols: ['webrtc'] },
   { ...baseDevices()[0], streamProtocols: ['mjpeg'], mjpegSupported: false },
   { ...baseDevices()[0], model: '' },
-  { ...baseDevices()[0], firmware: 'x'.repeat(65) }
+  { ...baseDevices()[0], model: 'http://192.168.1.40/cam' },
+  { ...baseDevices()[0], firmware: 'x'.repeat(65) },
+  { ...baseDevices()[0], firmware: '192.168.1.40' },
+  { ...baseDevices()[0], firmware: 'homeassistant.local' }
  ];
  for (const device of invalidDevices) {
   assert.throws(() => createAmcrestLocalHub({
@@ -614,11 +617,28 @@ test('detects stale events, drops malformed/future events, and deduplicates even
  assert.equal(first.stale, false);
  assert.equal(first.staleEvents, undefined);
 
- // Immediate re-poll by same member deduplicates all previously seen events within dedupeWindowMs.
+ // Immediate re-poll with includeStale: false deduplicates delivered fresh events without suppressing undelivered stale ones.
  const second = await f.hub.getEvents('owner-sess', 'front-porch');
  assert.equal(second.ok, true);
  assert.equal(second.events.length, 0);
- assert.equal(second.deduplicatedCount, 5);
+ assert.equal(second.deduplicatedCount, 4);
+ assert.equal(second.staleCount, 1);
+ assert.equal(second.stale, true);
+
+ // Immediate follow-up with includeStale: true returns the undelivered stale event, then marks it seen.
+ const staleFollowup = await f.hub.getEvents('owner-sess', 'front-porch', { includeStale: true });
+ assert.equal(staleFollowup.ok, true);
+ assert.equal(staleFollowup.events.length, 0);
+ assert.equal(staleFollowup.staleCount, 1);
+ assert.equal(staleFollowup.stale, true);
+ assert.deepEqual(staleFollowup.staleEvents.map(e => e.eventId), ['e-stale-1']);
+ assert.equal(staleFollowup.deduplicatedCount, 4);
+
+ const staleFollowupRepeat = await f.hub.getEvents('owner-sess', 'front-porch', { includeStale: true });
+ assert.equal(staleFollowupRepeat.ok, true);
+ assert.equal(staleFollowupRepeat.staleEvents.length, 0);
+ assert.equal(staleFollowupRepeat.staleCount, 0);
+ assert.equal(staleFollowupRepeat.deduplicatedCount, 5);
 
  // Another authorized member polling the same camera still receives fresh events (no cross-member suppression)
  // and `since` filters out events older than the requested cutoff.
@@ -836,4 +856,680 @@ test('auditing is privacy-preserving and fail-safe when audit sink fails synchro
  const ok2 = await asyncRejectAudit.hub.getDeviceStatus('owner-sess', 'front-porch');
  assert.equal(ok2.ok, true);
  assert.equal(asyncRejectAudit.calls.status, 1);
+});
+
+test('retains unexpired consent IDs on replay-storage overflow and fails closed until expired entries clear', async () => {
+ let verifierCalls = 0;
+ const f = createFixture({
+  verifyAiMediaConsent: async (_session, details, confirmation) => {
+   verifierCalls++;
+   return confirmation === `approve:${details.consentId}:${details.mediaId}`;
+  }
+ });
+
+ const originalReq = {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-0',
+  purpose: 'Check package delivery',
+  expiresAt: BASE_TIME + 60_000,
+  confirmation: 'approve:consent-0:snap-1'
+ };
+ const first = await f.hub.authorizeAiMediaExport('owner-sess', originalReq);
+ assert.equal(first.ok, true);
+ assert.equal(first.approved, true);
+ assert.equal(verifierCalls, 1);
+
+ // 1,023 distinct denied confirmations fill remaining capacity (total 1,024 unexpired IDs).
+ for (let i = 1; i <= 1023; i++) {
+  const denied = await f.hub.authorizeAiMediaExport('owner-sess', {
+   deviceId: 'front-porch',
+   capability: AMCREST_CAPABILITIES.SNAPSHOT,
+   mediaId: 'snap-1',
+   provider: 'synthetic-ai',
+   consentId: `deny-${i}`,
+   purpose: 'Check porch',
+   expiresAt: BASE_TIME + 30_000,
+   confirmation: 'wrong'
+  });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.code, 'ai_media_consent_denied');
+ }
+ assert.equal(verifierCalls, 1024);
+
+ // The 1,024th distinct denied attempt and any new valid attempt fail closed without calling the verifier.
+ const overflowDenied = await f.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'deny-1024',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'wrong'
+ });
+ assert.equal(overflowDenied.ok, false);
+ assert.equal(overflowDenied.code, 'consent_capacity_exceeded');
+
+ const overflowValid = await f.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-overflow',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'approve:consent-overflow:snap-1'
+ });
+ assert.equal(overflowValid.ok, false);
+ assert.equal(overflowValid.code, 'consent_capacity_exceeded');
+ assert.equal(verifierCalls, 1024);
+ assert.equal(f.audits.at(-1).code, 'consent_capacity_exceeded');
+
+ // Original unexpired consent ID was never evicted and still fails as replayed.
+ const replayWhileFull = await f.hub.authorizeAiMediaExport('owner-sess', originalReq);
+ assert.equal(replayWhileFull.ok, false);
+ assert.equal(replayWhileFull.code, 'consent_replayed');
+ assert.equal(verifierCalls, 1024);
+
+ // Advancing past the denied consents' expiry reclaims their slots while retaining unexpired consent-0.
+ f.advance(30_000);
+ const replayAfterPartialExpiry = await f.hub.authorizeAiMediaExport('owner-sess', originalReq);
+ assert.equal(replayAfterPartialExpiry.ok, false);
+ assert.equal(replayAfterPartialExpiry.code, 'consent_replayed');
+ assert.equal(verifierCalls, 1024);
+
+ const afterReclaim = await f.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-after-reclaim',
+  purpose: 'Check porch after expiry',
+  expiresAt: f.now() + 30_000,
+  confirmation: 'approve:consent-after-reclaim:snap-1'
+ });
+ assert.equal(afterReclaim.ok, true);
+ assert.equal(afterReclaim.approved, true);
+ assert.equal(verifierCalls, 1025);
+});
+
+test('rechecks consent expiry after verification completes and keeps late-expiring consent IDs burned', async () => {
+ let verifierCalls = 0;
+ let concurrentReplayResult = null;
+ let f;
+ f = createFixture({
+  verifyAiMediaConsent: async (_session, details, confirmation) => {
+   verifierCalls++;
+   f.advance(5_000);
+   concurrentReplayResult = await f.hub.authorizeAiMediaExport('owner-sess', {
+    deviceId: 'front-porch',
+    capability: AMCREST_CAPABILITIES.SNAPSHOT,
+    mediaId: 'snap-1',
+    provider: 'synthetic-ai',
+    consentId: details.consentId,
+    purpose: 'Retry during slow verification',
+    expiresAt: f.now() + 30_000,
+    confirmation
+   });
+   return confirmation === `approve:${details.consentId}:${details.mediaId}`;
+  }
+ });
+
+ const late = await f.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-late',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 5_000,
+  confirmation: 'approve:consent-late:snap-1'
+ });
+ assert.equal(late.ok, false);
+ assert.equal(late.code, 'consent_expired');
+ assert.equal(concurrentReplayResult.ok, false);
+ assert.equal(concurrentReplayResult.code, 'consent_replayed');
+ assert.equal(verifierCalls, 1);
+ assert.equal(f.audits.at(-1).code, 'consent_expired');
+
+ const replayAfterLate = await f.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-late',
+  purpose: 'Retry after late expiry',
+  expiresAt: f.now() + 30_000,
+  confirmation: 'approve:consent-late:snap-1'
+ });
+ assert.equal(replayAfterLate.ok, false);
+ assert.equal(replayAfterLate.code, 'consent_replayed');
+ assert.equal(verifierCalls, 1);
+
+ const replayOriginal = await f.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-late',
+  purpose: 'Retry original timestamp',
+  expiresAt: BASE_TIME + 5_000,
+  confirmation: 'approve:consent-late:snap-1'
+ });
+ assert.equal(replayOriginal.ok, false);
+ assert.equal(replayOriginal.code, 'invalid_consent_request');
+ assert.equal(verifierCalls, 1);
+});
+
+test('rechecks authorization before retry attempts and stops immediately when revoked or aborted during backoff', async () => {
+ let statusCalls = 0;
+ let onSleep = null;
+ const approvalFixture = createFixture({
+  maxRetries: 2,
+  retryDelayMs: 1,
+  sleep: async () => {
+   if (onSleep) onSleep();
+  },
+  transport: {
+   async getStatus() {
+    statusCalls++;
+    const err = Error('temporary reset');
+    err.code = 'ECONNRESET';
+    throw err;
+   }
+  }
+ });
+ onSleep = () => approvalFixture.approvedDevices.delete('front-porch');
+ const unapproved = await approvalFixture.hub.getDeviceStatus('owner-sess', 'front-porch');
+ assert.equal(unapproved.ok, false);
+ assert.equal(unapproved.code, 'device_unapproved');
+ assert.equal(statusCalls, 1);
+ assert.deepEqual(
+  approvalFixture.audits.map(a => `${a.action}:${a.outcome}:${a.code}`),
+  ['device.status:denied:device_unapproved']
+ );
+
+ let eventCalls = 0;
+ let onEventSleep = null;
+ const capFixture = createFixture({
+  maxRetries: 2,
+  retryDelayMs: 1,
+  sleep: async () => {
+   if (onEventSleep) onEventSleep();
+  },
+  transport: {
+   async getEvents() {
+    eventCalls++;
+    const err = Error('temporary reset');
+    err.code = 'ECONNRESET';
+    throw err;
+   }
+  }
+ });
+ onEventSleep = () => capFixture.grants.delete('parent-1:front-porch:events');
+ const capDenied = await capFixture.hub.getEvents('parent-sess', 'front-porch');
+ assert.equal(capDenied.ok, false);
+ assert.equal(capDenied.code, 'capability_denied');
+ assert.equal(eventCalls, 1);
+
+ let roomCalls = 0;
+ let currentRole = 'parent';
+ const roomFixture = createFixture({
+  maxRetries: 2,
+  retryDelayMs: 1,
+  resolveMember: async () => ({ id: 'parent-1', role: currentRole }),
+  sleep: async () => { currentRole = 'child'; },
+  transport: {
+   async getStatus() {
+    roomCalls++;
+    const err = Error('temporary reset');
+    err.code = 'ECONNRESET';
+    throw err;
+   }
+  }
+ });
+ const roomDenied = await roomFixture.hub.getDeviceStatus('parent-sess', 'garage-onvif');
+ assert.equal(roomDenied.ok, false);
+ assert.equal(roomDenied.code, 'room_denied');
+ assert.equal(roomCalls, 1);
+
+ let snapCalls = 0;
+ let sessionActive = true;
+ const snapFixture = createFixture({
+  maxRetries: 2,
+  retryDelayMs: 1,
+  resolveMember: async () => (sessionActive ? { id: 'owner-1', role: 'owner' } : null),
+  sleep: async () => { sessionActive = false; },
+  transport: {
+   async captureSnapshot() {
+    snapCalls++;
+    const err = Error('temporary reset');
+    err.code = 'ECONNRESET';
+    throw err;
+   }
+  }
+ });
+ const snapDenied = await snapFixture.hub.captureSnapshot('owner-sess', 'front-porch');
+ assert.equal(snapDenied.ok, false);
+ assert.equal(snapDenied.code, 'unauthorized_member');
+ assert.equal(snapCalls, 1);
+
+ let abortBackoffCalls = 0;
+ let approveChecks = 0;
+ const backoffAc = new AbortController();
+ const abortBackoffFixture = createFixture({
+  maxRetries: 2,
+  retryDelayMs: 5000,
+  verifyDeviceApproval: async () => {
+   approveChecks++;
+   return true;
+  },
+  sleep: () => new Promise(() => {
+   queueMicrotask(() => backoffAc.abort());
+  }),
+  transport: {
+   async getStatus() {
+    abortBackoffCalls++;
+    const err = Error('temporary reset');
+    err.code = 'ECONNRESET';
+    throw err;
+   }
+  }
+ });
+ const abortedDuringBackoff = await abortBackoffFixture.hub.getDeviceStatus('owner-sess', 'front-porch', { signal: backoffAc.signal });
+ assert.equal(abortedDuringBackoff.ok, false);
+ assert.equal(abortedDuringBackoff.code, 'aborted');
+ assert.equal(abortedDuringBackoff.attempts, 1);
+ assert.equal(abortBackoffCalls, 1);
+ assert.equal(approveChecks, 1);
+});
+
+test('deduplicated requests enforce per-caller AbortSignal on cache hits and coalesced in-flight waits', async () => {
+ const cacheFixture = createFixture();
+ const warm = await cacheFixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-cache-abort' });
+ assert.equal(warm.ok, true);
+ assert.equal(cacheFixture.calls.status, 1);
+
+ const preAborted = new AbortController();
+ preAborted.abort();
+ const cachedAbort = await cacheFixture.hub.getDeviceStatus('owner-sess', 'front-porch', {
+  requestId: 'req-cache-abort',
+  signal: preAborted.signal
+ });
+ assert.equal(cachedAbort.ok, false);
+ assert.equal(cachedAbort.code, 'aborted');
+ assert.equal(cachedAbort.deduplicated, undefined);
+ assert.equal(cacheFixture.calls.status, 1);
+ assert.equal(cacheFixture.audits.at(-1).code, 'aborted');
+
+ const stillCached = await cacheFixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-cache-abort' });
+ assert.equal(stillCached.ok, true);
+ assert.equal(stillCached.deduplicated, true);
+ assert.equal(cacheFixture.calls.status, 1);
+
+ function createDeferredTransportFixture() {
+  let pending = null;
+  let calls = 0;
+  let onStarted = null;
+  const fixture = createFixture({
+   timeoutMs: 5000,
+   transport: {
+    getStatus(_ctx, { signal }) {
+     calls++;
+     return new Promise((resolve, reject) => {
+      pending = { resolve, reject, signal };
+      signal.addEventListener('abort', () => reject(Object.assign(Error('aborted'), { name: 'AbortError' })), { once: true });
+      if (onStarted) {
+       const cb = onStarted;
+       onStarted = null;
+       cb(pending);
+      }
+     });
+    }
+   }
+  });
+  return {
+   fixture,
+   getCalls: () => calls,
+   waitForStart: () => (pending ? Promise.resolve(pending) : new Promise(resolve => { onStarted = resolve; })),
+   clearPending: () => { pending = null; }
+  };
+ }
+
+ {
+  const d = createDeferredTransportFixture();
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const p1 = d.fixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-second-cancel', signal: ac1.signal });
+  const p2 = d.fixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-second-cancel', signal: ac2.signal });
+  const inflight = await d.waitForStart();
+
+  ac2.abort();
+  const r2 = await p2;
+  assert.equal(r2.ok, false);
+  assert.equal(r2.code, 'aborted');
+  assert.equal(r2.deduplicated, undefined);
+  assert.equal(inflight.signal.aborted, false);
+
+  inflight.resolve({ online: true, observedAt: BASE_TIME });
+  const r1 = await p1;
+  assert.equal(r1.ok, true);
+  assert.equal(r1.deduplicated, undefined);
+  assert.equal(d.getCalls(), 1);
+ }
+
+ {
+  const d = createDeferredTransportFixture();
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const p1 = d.fixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-first-cancel', signal: ac1.signal });
+  const p2 = d.fixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-first-cancel', signal: ac2.signal });
+  const inflight = await d.waitForStart();
+
+  ac1.abort();
+  const r1 = await p1;
+  assert.equal(r1.ok, false);
+  assert.equal(r1.code, 'aborted');
+  assert.equal(r1.deduplicated, undefined);
+  assert.equal(inflight.signal.aborted, false);
+
+  inflight.resolve({ online: true, observedAt: BASE_TIME });
+  const r2 = await p2;
+  assert.equal(r2.ok, true);
+  assert.equal(r2.deduplicated, true);
+  assert.equal(d.getCalls(), 1);
+
+  const cachedAfter = await d.fixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-first-cancel' });
+  assert.equal(cachedAfter.ok, true);
+  assert.equal(cachedAfter.deduplicated, true);
+  assert.equal(d.getCalls(), 1);
+ }
+
+ {
+  const d = createDeferredTransportFixture();
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const p1 = d.fixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-both-cancel', signal: ac1.signal });
+  const p2 = d.fixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-both-cancel', signal: ac2.signal });
+  const inflight = await d.waitForStart();
+
+  ac1.abort();
+  const r1 = await p1;
+  assert.equal(r1.ok, false);
+  assert.equal(r1.code, 'aborted');
+  assert.equal(inflight.signal.aborted, false);
+
+  ac2.abort();
+  const r2 = await p2;
+  assert.equal(r2.ok, false);
+  assert.equal(r2.code, 'aborted');
+  assert.equal(inflight.signal.aborted, true);
+
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(
+   d.fixture.audits.map(a => `${a.action}:${a.outcome}:${a.code}`),
+   ['device.status:error:aborted', 'device.status:error:aborted']
+  );
+
+  d.clearPending();
+  const p3 = d.fixture.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'req-both-cancel' });
+  const freshInflight = await d.waitForStart();
+  freshInflight.resolve({ online: true, observedAt: BASE_TIME });
+  const r3 = await p3;
+  assert.equal(r3.ok, true);
+  assert.equal(r3.deduplicated, undefined);
+  assert.equal(d.getCalls(), 2);
+ }
+});
+
+test('persists event deduplication only for delivered events across limit slicing and within-batch duplicates', async () => {
+ const batch = [
+  { eventId: 'evt-4', type: 'motion_detected', occurredAt: BASE_TIME - 1_000, zone: 'porch' },
+  { eventId: 'evt-4', type: 'motion_detected', occurredAt: BASE_TIME - 1_000, zone: 'porch' },
+  { eventId: 'evt-3', type: 'person_detected', occurredAt: BASE_TIME - 2_000, zone: 'walkway' },
+  { eventId: 'evt-2', type: 'motion_detected', occurredAt: BASE_TIME - 3_000, zone: 'porch' },
+  { eventId: 'evt-2', type: 'motion_detected', occurredAt: BASE_TIME - 3_000, zone: 'porch' },
+  { eventId: 'evt-1', type: 'motion_detected', occurredAt: BASE_TIME - 4_000, zone: 'porch' },
+  { eventId: 'stale-2', type: 'motion_detected', occurredAt: BASE_TIME - 120_000, zone: 'porch' },
+  { eventId: 'stale-2', type: 'motion_detected', occurredAt: BASE_TIME - 120_000, zone: 'porch' },
+  { eventId: 'stale-1', type: 'motion_detected', occurredAt: BASE_TIME - 130_000, zone: 'porch' }
+ ];
+ const f = createFixture({
+  transport: {
+   async getEvents() { return batch; }
+  }
+ });
+
+ const p1 = await f.hub.getEvents('owner-sess', 'front-porch', { limit: 2, includeStale: false });
+ assert.equal(p1.ok, true);
+ assert.deepEqual(p1.events.map(e => e.eventId), ['evt-4', 'evt-3']);
+ assert.equal(p1.staleEvents, undefined);
+ assert.equal(p1.staleCount, 2);
+ assert.equal(p1.deduplicatedCount, 3);
+
+ const p2 = await f.hub.getEvents('owner-sess', 'front-porch', { limit: 2, includeStale: true });
+ assert.equal(p2.ok, true);
+ assert.deepEqual(p2.events.map(e => e.eventId), ['evt-2', 'evt-1']);
+ assert.deepEqual(p2.staleEvents.map(e => e.eventId), ['stale-2', 'stale-1']);
+ assert.equal(p2.staleCount, 2);
+ assert.equal(p2.deduplicatedCount, 5);
+
+ const p3 = await f.hub.getEvents('owner-sess', 'front-porch', { limit: 2, includeStale: true });
+ assert.equal(p3.ok, true);
+ assert.equal(p3.events.length, 0);
+ assert.equal(p3.staleEvents.length, 0);
+ assert.equal(p3.staleCount, 0);
+ assert.equal(p3.deduplicatedCount, 9);
+});
+
+test('sanitizes transport-provided model, firmware, zone, and eventId metadata against endpoint and credential leakage', async () => {
+ const statusPayloads = [
+  { online: true, model: 'http://192.168.1.40/cam', firmware: 'rtsp://admin:hunter2@192.168.1.40:554/stream', observedAt: BASE_TIME },
+  { online: true, model: 'localhost', firmware: '192.168.1.40', observedAt: BASE_TIME },
+  { online: true, model: 'admin:secret@cam.local', firmware: 'homeassistant.local', observedAt: BASE_TIME },
+  { online: true, model: '  IP8M-T2599EW  ', firmware: '  V2.800.00AC000.0.R  ', observedAt: BASE_TIME }
+ ];
+ let statusIdx = 0;
+ const f = createFixture({
+  transport: {
+   async getStatus() {
+    return statusPayloads[statusIdx++];
+   },
+   async getEvents() {
+    return [
+     { type: 'motion_detected', occurredAt: BASE_TIME - 1_000, zone: 'http://192.168.1.40/cam' },
+     { eventId: 'http://192.168.1.40/evt', type: 'person_detected', occurredAt: BASE_TIME - 2_000, zone: 'admin:hunter2@10.0.0.5' },
+     { eventId: 'localhost', type: 'motion_detected', occurredAt: BASE_TIME - 3_000, zone: '192.168.1.40' },
+     { eventId: 'evt-safe-1', type: 'motion_detected', occurredAt: BASE_TIME - 4_000, zone: 'homeassistant.local' },
+     { type: 'motion_detected', occurredAt: BASE_TIME - 5_000, zone: '  front_porch  ' }
+    ];
+   }
+  }
+ });
+
+ for (let i = 0; i < 3; i++) {
+  const statusRes = await f.hub.getDeviceStatus('owner-sess', 'front-porch');
+  assert.equal(statusRes.ok, true);
+  assert.equal(statusRes.model, 'IP8M-T2599EW');
+  assert.equal(statusRes.firmware, 'V2.800.00AC000.0.R');
+  const serialized = JSON.stringify(statusRes);
+  for (const forbidden of ['192.168', 'http://', 'rtsp://', 'hunter2', 'secret', 'homeassistant.local', 'localhost']) {
+   assert.equal(serialized.includes(forbidden), false, `status leaked ${forbidden}`);
+  }
+ }
+
+ const trimmedStatus = await f.hub.getDeviceStatus('owner-sess', 'front-porch');
+ assert.equal(trimmedStatus.ok, true);
+ assert.equal(trimmedStatus.model, 'IP8M-T2599EW');
+ assert.equal(trimmedStatus.firmware, 'V2.800.00AC000.0.R');
+
+ const eventsRes = await f.hub.getEvents('owner-sess', 'front-porch');
+ assert.equal(eventsRes.ok, true);
+ assert.deepEqual(eventsRes.events.map(e => ({ eventId: e.eventId, zone: e.zone })), [
+  { eventId: `motion_detected:${BASE_TIME - 1_000}:default`, zone: 'default' },
+  { eventId: `person_detected:${BASE_TIME - 2_000}:default`, zone: 'default' },
+  { eventId: `motion_detected:${BASE_TIME - 3_000}:default`, zone: 'default' },
+  { eventId: 'evt-safe-1', zone: 'default' },
+  { eventId: `motion_detected:${BASE_TIME - 5_000}:front_porch`, zone: 'front_porch' }
+ ]);
+ const serializedEvents = JSON.stringify(eventsRes);
+ for (const forbidden of ['192.168', '10.0.0.5', 'http://', 'hunter2', 'homeassistant.local', 'localhost']) {
+  assert.equal(serializedEvents.includes(forbidden), false, `events leaked ${forbidden}`);
+ }
+});
+
+test('validates snapshot and live stream media URLs independently of control transport', async () => {
+ let snapUrl = 'http://10.0.0.55:8080/snapshots/frame-1.jpg';
+ const rtspSnapFix = createFixture({
+  devices: [
+   {
+    id: 'rtsp-bridge-cam',
+    label: 'RTSP Bridge Cam',
+    room: 'owner',
+    transport: 'rtsp',
+    endpoint: 'rtsp://10.0.0.55:554/cam/realmonitor',
+    capabilities: [AMCREST_CAPABILITIES.STATUS, AMCREST_CAPABILITIES.SNAPSHOT, AMCREST_CAPABILITIES.LIVE_STREAM],
+    streamProtocols: ['mjpeg'],
+    mjpegSupported: true
+   }
+  ],
+  authorizeAccess: async () => true,
+  verifyDeviceApproval: async () => true,
+  transport: {
+   async captureSnapshot() {
+    return {
+     mediaId: 'snap-rtsp-1',
+     contentType: 'image/jpeg',
+     byteLength: 16384,
+     capturedAt: BASE_TIME,
+     localUrl: snapUrl
+    };
+   },
+   async openLiveStream() {
+    return {
+     streamId: 'mjpeg-1',
+     expiresAt: BASE_TIME + 30_000,
+     localUrl: 'http://10.0.0.55:8080/mjpeg/stream'
+    };
+   }
+  }
+ });
+
+ const snapOk = await rtspSnapFix.hub.captureSnapshot('owner-sess', 'rtsp-bridge-cam');
+ assert.equal(snapOk.ok, true);
+ assert.equal(snapOk.localOnly, true);
+ assert.equal(snapOk.aiTransferPermitted, false);
+ assert.equal(JSON.stringify(snapOk).includes('10.0.0.55'), false);
+
+ for (const badUrl of [
+  'https://evil.example/snap.jpg',
+  'http://admin:secret@10.0.0.55:8080/snapshots/frame-1.jpg',
+  'rtsp://10.0.0.55:554/cam/realmonitor'
+ ]) {
+  snapUrl = badUrl;
+  const rejected = await rtspSnapFix.hub.captureSnapshot('owner-sess', 'rtsp-bridge-cam');
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.code, 'non_local_endpoint');
+ }
+
+ const mjpegOnRtsp = await rtspSnapFix.hub.openLiveStream('owner-sess', 'rtsp-bridge-cam', { protocol: 'mjpeg' });
+ assert.equal(mjpegOnRtsp.ok, true);
+ assert.equal(mjpegOnRtsp.protocol, 'mjpeg');
+ assert.equal(JSON.stringify(mjpegOnRtsp).includes('10.0.0.55'), false);
+
+ let onvifStreamUrl = 'rtsp://192.168.1.42:554/cam/realmonitor';
+ const onvifFix = createFixture({
+  devices: [
+   {
+    id: 'patio-onvif',
+    label: 'Patio ONVIF',
+    room: 'parents',
+    transport: 'onvif',
+    endpoint: 'http://192.168.1.42:80/onvif/device_service',
+    capabilities: [AMCREST_CAPABILITIES.STATUS, AMCREST_CAPABILITIES.LIVE_STREAM],
+    streamProtocols: ['onvif'],
+    mjpegSupported: false
+   }
+  ],
+  authorizeAccess: async () => true,
+  verifyDeviceApproval: async () => true,
+  transport: {
+   async openLiveStream() {
+    return {
+     streamId: 'onvif-rtsp-1',
+     expiresAt: BASE_TIME + 30_000,
+     localUrl: onvifStreamUrl
+    };
+   }
+  }
+ });
+
+ const onvifRtsp = await onvifFix.hub.openLiveStream('owner-sess', 'patio-onvif', { protocol: 'onvif' });
+ assert.equal(onvifRtsp.ok, true);
+ assert.equal(onvifRtsp.protocol, 'onvif');
+ assert.equal(onvifRtsp.localOnly, true);
+ assert.equal(JSON.stringify(onvifRtsp).includes('192.168.1.42'), false);
+ assert.equal(JSON.stringify(onvifRtsp).includes('rtsp://'), false);
+ assert.equal(JSON.stringify(onvifFix.audits).includes('192.168.1.42'), false);
+
+ for (const badStreamUrl of [
+  'rtsp://8.8.8.8:554/cam/realmonitor',
+  'rtsp://admin:secret@192.168.1.42:554/cam/realmonitor',
+  'https://evil.example/onvif/stream'
+ ]) {
+  onvifStreamUrl = badStreamUrl;
+  const rejected = await onvifFix.hub.openLiveStream('owner-sess', 'patio-onvif', { protocol: 'onvif' });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.code, 'non_local_endpoint');
+ }
+});
+
+test('openLiveStream rejects supplied expired or invalid expiresAt and defaults only when omitted', async () => {
+ let nextPayload = { streamId: 'stream-default' };
+ const f = createFixture({
+  transport: {
+   async openLiveStream() {
+    return nextPayload;
+   }
+  }
+ });
+
+ const defaulted = await f.hub.openLiveStream('owner-sess', 'front-porch');
+ assert.equal(defaulted.ok, true);
+ assert.equal(defaulted.expiresAt, BASE_TIME + 60_000);
+
+ nextPayload = { streamId: 'stream-valid', expiresAt: BASE_TIME + 15_000 };
+ const explicit = await f.hub.openLiveStream('owner-sess', 'front-porch');
+ assert.equal(explicit.ok, true);
+ assert.equal(explicit.expiresAt, BASE_TIME + 15_000);
+
+ for (const expired of [BASE_TIME, BASE_TIME - 1000]) {
+  nextPayload = { streamId: 'stream-dead', expiresAt: expired };
+  const res = await f.hub.openLiveStream('owner-sess', 'front-porch');
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'stream_expired');
+ }
+
+ for (const invalid of ['soon', null, Number.NaN, BASE_TIME + 10.5]) {
+  nextPayload = { streamId: 'stream-bad-exp', expiresAt: invalid };
+  const res = await f.hub.openLiveStream('owner-sess', 'front-porch');
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'invalid_transport_response');
+ }
+
+ assert.deepEqual(
+  f.audits.slice(-6).map(a => `${a.action}:${a.outcome}:${a.code}`),
+  [
+   'device.live_stream:error:stream_expired',
+   'device.live_stream:error:stream_expired',
+   'device.live_stream:error:invalid_transport_response',
+   'device.live_stream:error:invalid_transport_response',
+   'device.live_stream:error:invalid_transport_response',
+   'device.live_stream:error:invalid_transport_response'
+  ]
+ );
 });

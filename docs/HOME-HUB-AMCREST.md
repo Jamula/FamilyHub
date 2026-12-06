@@ -47,7 +47,7 @@ Every operation resolves and enforces, in order:
   - Raw camera URLs, IP addresses, ports, and credentials are **never** returned in caller responses or emitted to audit logs.
 - **No automatic AI media access:**
   - `captureSnapshot` and `openLiveStream` always keep media local (`localOnly: true`, `aiTransferPermitted: false`) and immediately reject `exportToAi: true` with `ai_media_consent_required`.
-  - `authorizeAiMediaExport` is disabled unless an explicit `verifyAiMediaConsent` host callback is configured. It forbids standing consent (`standing_consent_forbidden`), requires bounded short-lived per-use details (`consentId`, `mediaId`, `provider`, `purpose`, `expiresAt <= now + maxAiConsentTtlMs`), and burns `consentId` atomically before verification to prevent sequential or concurrent replay (`consent_replayed`).
+  - `authorizeAiMediaExport` is disabled unless an explicit `verifyAiMediaConsent` host callback is configured. It forbids standing consent (`standing_consent_forbidden`), requires bounded short-lived per-use details (`consentId`, `mediaId`, `provider`, `purpose`, `expiresAt <= now + maxAiConsentTtlMs`), burns `consentId` atomically before verification to prevent sequential or concurrent replay (`consent_replayed`), retains unexpired spent IDs without eviction while failing closed (`consent_capacity_exceeded`) if replay storage is full, and rechecks `expiresAt` after verification (`consent_expired`) while keeping late-expiring IDs burned.
 
 ## Setup prerequisites (not yet executed)
 

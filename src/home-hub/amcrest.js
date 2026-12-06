@@ -36,6 +36,11 @@ const VALID_ROOMS = new Set(AMCREST_ROOMS);
 const VALID_ROLES = new Set(['owner', 'parent', 'child']);
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const EVENT_TYPE_PATTERN = /^[a-z0-9_:-]{1,48}$/;
+const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$/;
+const FIRMWARE_PATTERN = /^(?=.{1,64}$)[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$/;
+const ZONE_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
+const EMBEDDED_IPV4_PATTERN = /(?:^|[^0-9])(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?:\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)){3}(?:[^0-9]|$)/;
+const HOST_LIKE_PATTERN = /(?:^|[^a-z0-9])localhost(?:$|[^a-z0-9])|\.[a-z]{2,}(?:$|[^a-z0-9])/i;
 const LOCAL_DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.(?:local|lan|home\.arpa)$/;
 const IPV4_PATTERN = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/;
 const MAX_SEEN_EVENTS_PER_DEVICE = 256;
@@ -49,6 +54,16 @@ function isPlainObject(value) {
 
 function isSafeIntInRange(value, min, max) {
  return Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+function isSafeMetadata(value, pattern) {
+ if (typeof value !== 'string') return false;
+ const trimmed = value.trim();
+ return pattern.test(trimmed) && !EMBEDDED_IPV4_PATTERN.test(trimmed) && !HOST_LIKE_PATTERN.test(trimmed);
+}
+
+function sanitizeMetadata(value, pattern, fallback) {
+ return isSafeMetadata(value, pattern) ? value.trim() : fallback;
 }
 
 function isLocalHost(hostname) {
@@ -108,6 +123,13 @@ export function validateLocalEndpoint(rawUrl, transport) {
   protocol: parsed.protocol,
   hostname: parsed.hostname
  });
+}
+
+function validateStreamEndpoint(rawUrl, protocol) {
+ if (protocol === 'rtsp') return validateLocalEndpoint(rawUrl, 'rtsp');
+ if (protocol === 'mjpeg') return validateLocalEndpoint(rawUrl, 'http-local');
+ const rtspCheck = validateLocalEndpoint(rawUrl, 'rtsp');
+ return rtspCheck.ok ? rtspCheck : validateLocalEndpoint(rawUrl, 'http-local');
 }
 
 export function allowCameraRoom(member, room) {
@@ -174,8 +196,7 @@ function normalizeDevice(raw) {
  }
  const model = raw.model === undefined ? 'unknown' : raw.model;
  const firmware = raw.firmware === undefined ? 'unknown' : raw.firmware;
- if (typeof model !== 'string' || model.trim().length === 0 || model.length > 64 ||
-     typeof firmware !== 'string' || firmware.trim().length === 0 || firmware.length > 64) {
+ if (!isSafeMetadata(model, MODEL_PATTERN) || !isSafeMetadata(firmware, FIRMWARE_PATTERN)) {
   throw Error(`Invalid model or firmware metadata for ${raw.id}`);
  }
  return Object.freeze({
@@ -220,13 +241,6 @@ function trimMap(map, maxSize) {
  while (map.size > maxSize) {
   const oldestKey = map.keys().next().value;
   map.delete(oldestKey);
- }
-}
-
-function trimSet(set, maxSize) {
- while (set.size > maxSize) {
-  const oldest = set.values().next().value;
-  set.delete(oldest);
  }
 }
 
@@ -353,7 +367,7 @@ export function createAmcrestLocalHub({
  const seenEventsByDevice = new Map();
  const requestCache = new Map();
  const inFlightRequests = new Map();
- const usedConsentIds = new Set();
+ const usedConsentIds = new Map();
 
  function currentTime() {
   const t = now();
@@ -448,10 +462,91 @@ export function createAmcrestLocalHub({
   return { ok: true, member, device };
  }
 
- async function executeWithRetry(fn, { allowRetry, signal }) {
+ function abortedResponse({ action, member, device, capability, requestId }) {
+  emitAudit({
+   action,
+   outcome: 'error',
+   code: 'aborted',
+   memberId: member.id,
+   memberRole: member.role,
+   deviceId: device.id,
+   room: device.room,
+   capability,
+   requestId
+  });
+  return Object.freeze({
+   ok: false,
+   code: 'aborted',
+   error: 'Camera request was cancelled',
+   deviceId: device.id,
+   room: device.room,
+   capability,
+   attempts: 0
+  });
+ }
+
+ function transportErrorResponse(err, { action, member, device, capability, requestId, suppressAudit }) {
+  const classified = classifyTransportError(err);
+  if (!suppressAudit) {
+   emitAudit({
+    action,
+    outcome: classified.outcome,
+    code: classified.code,
+    memberId: member.id,
+    memberRole: member.role,
+    deviceId: device.id,
+    room: device.room,
+    capability,
+    requestId
+   });
+  }
+  return Object.freeze({
+   ok: false,
+   code: classified.code,
+   error: classified.error,
+   deviceId: device.id,
+   room: device.room,
+   capability,
+   attempts: err.attempts ?? 1
+  });
+ }
+
+ async function sleepBackoff(ms, signal) {
+  if (!signal) {
+   await sleep(ms);
+   return;
+  }
+  let onAbort;
+  try {
+   await Promise.race([
+    sleep(ms),
+    new Promise(resolve => {
+     onAbort = resolve;
+     signal.addEventListener('abort', onAbort, { once: true });
+    })
+   ]);
+  } finally {
+   signal.removeEventListener('abort', onAbort);
+  }
+ }
+
+ async function executeWithRetry(fn, { allowRetry, signal, reauthorize }) {
   let attempts = 0;
   const maxAttempts = allowRetry ? maxRetries + 1 : 1;
   for (;;) {
+   if (attempts > 0) {
+    if (retryDelayMs > 0) await sleepBackoff(retryDelayMs, signal);
+    if (signal?.aborted) {
+     const err = Error('Aborted');
+     err.code = 'aborted';
+     err.attempts = attempts;
+     throw err;
+    }
+    const auth = await reauthorize();
+    if (!auth.ok) {
+     return { denied: auth.response, attempts };
+    }
+   }
    attempts++;
    try {
     const value = await runWithTimeout(fn, timeoutMs, signal);
@@ -461,35 +556,77 @@ export function createAmcrestLocalHub({
      err.attempts = attempts;
      throw err;
     }
-    if (retryDelayMs > 0) await sleep(retryDelayMs);
    }
   }
  }
 
- async function withRequestDedup(cacheKey, work) {
-  if (!cacheKey) return { result: await work(), deduplicated: false };
+ function releaseInFlight(cacheKey, entry) {
+  if (inFlightRequests.get(cacheKey) === entry) {
+   inFlightRequests.delete(cacheKey);
+  }
+ }
+
+ async function withRequestDedup(cacheKey, { session, signal, opMeta }, work) {
+  if (!cacheKey) return { result: await work(signal, () => session, () => false), deduplicated: false };
+  if (signal?.aborted) {
+   return { result: abortedResponse(opMeta), deduplicated: false };
+  }
   const nowMs = currentTime();
   const cached = requestCache.get(cacheKey);
   if (cached && cached.expiresAt > nowMs) {
    return { result: cached.value, deduplicated: true };
   }
   if (cached) requestCache.delete(cacheKey);
-  const active = inFlightRequests.get(cacheKey);
-  if (active) {
-   const result = await active;
-   return { result, deduplicated: true };
+  let entry = inFlightRequests.get(cacheKey);
+  const deduplicated = entry !== undefined;
+  if (!entry) {
+   const controller = new AbortController();
+   const waiters = new Set();
+   const created = { controller, waiters, promise: null };
+   created.promise = Promise.resolve()
+    .then(() => work(controller.signal, () => waiters.values().next().value?.session, () => controller.signal.aborted))
+    .then(result => {
+     if (result.ok && !controller.signal.aborted) {
+      requestCache.set(cacheKey, { value: result, expiresAt: currentTime() + dedupeWindowMs });
+      trimMap(requestCache, MAX_REQUEST_CACHE);
+     }
+     return result;
+    })
+    .finally(() => {
+     releaseInFlight(cacheKey, created);
+    });
+   inFlightRequests.set(cacheKey, created);
+   entry = created;
   }
-  const promise = Promise.resolve().then(work);
-  inFlightRequests.set(cacheKey, promise);
-  try {
-   const result = await promise;
-   if (result.ok) {
-    requestCache.set(cacheKey, { value: result, expiresAt: currentTime() + dedupeWindowMs });
-    trimMap(requestCache, MAX_REQUEST_CACHE);
+  const waiter = { session };
+  entry.waiters.add(waiter);
+  if (!signal) {
+   try {
+    return { result: await entry.promise, deduplicated };
+   } finally {
+    entry.waiters.delete(waiter);
    }
-   return { result, deduplicated: false };
+  }
+  let onAbort;
+  const abortPromise = new Promise(resolve => {
+   onAbort = () => {
+    entry.waiters.delete(waiter);
+    if (entry.waiters.size === 0) {
+     releaseInFlight(cacheKey, entry);
+     entry.controller.abort();
+    }
+    resolve({ result: abortedResponse(opMeta), deduplicated: false });
+   };
+   signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+   return await Promise.race([
+    entry.promise.then(result => ({ result, deduplicated })),
+    abortPromise
+   ]);
   } finally {
-   inFlightRequests.delete(cacheKey);
+   signal.removeEventListener('abort', onAbort);
+   entry.waiters.delete(waiter);
   }
  }
 
@@ -549,12 +686,18 @@ export function createAmcrestLocalHub({
     return Object.freeze({ ok: false, code: 'unsupported_feature', error: 'Status transport is not supported' });
    }
    const cacheKey = reqId ? `status:${member.id}:${device.id}:${reqId}` : null;
-   const { result, deduplicated } = await withRequestDedup(cacheKey, async () => {
+   const opMeta = { action: 'device.status', member, device, capability: AMCREST_CAPABILITIES.STATUS, requestId: reqId };
+   const { result, deduplicated } = await withRequestDedup(cacheKey, { session, signal, opMeta }, async (workSignal, getSession, isSharedAborted) => {
     try {
-     const { value, attempts } = await executeWithRetry(
+     const { value, attempts, denied } = await executeWithRetry(
       abortSignal => transport.getStatus(transportContext(device), { signal: abortSignal }),
-      { allowRetry: true, signal }
+      {
+       allowRetry: true,
+       signal: workSignal,
+       reauthorize: () => checkAuthorized('device.status', getSession(), device.id, AMCREST_CAPABILITIES.STATUS, reqId)
+      }
      );
+     if (denied) return denied;
      if (!isPlainObject(value) || typeof value.online !== 'boolean') {
       emitAudit({ action: 'device.status', outcome: 'error', code: 'invalid_transport_response', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.STATUS, requestId: reqId });
       return Object.freeze({ ok: false, code: 'invalid_transport_response', error: 'Invalid camera status response', attempts });
@@ -591,8 +734,8 @@ export function createAmcrestLocalHub({
       room: device.room,
       capability: AMCREST_CAPABILITIES.STATUS,
       transport: device.transport,
-      model: typeof value.model === 'string' && value.model.trim() ? value.model.trim().slice(0, 64) : device.model,
-      firmware: typeof value.firmware === 'string' && value.firmware.trim() ? value.firmware.trim().slice(0, 64) : device.firmware,
+      model: sanitizeMetadata(value.model, MODEL_PATTERN, device.model),
+      firmware: sanitizeMetadata(value.firmware, FIRMWARE_PATTERN, device.firmware),
       online: true,
       observedAt,
       stale,
@@ -601,17 +744,7 @@ export function createAmcrestLocalHub({
       attempts
      });
     } catch (err) {
-     const classified = classifyTransportError(err);
-     emitAudit({ action: 'device.status', outcome: classified.outcome, code: classified.code, memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.STATUS, requestId: reqId });
-     return Object.freeze({
-      ok: false,
-      code: classified.code,
-      error: classified.error,
-      deviceId: device.id,
-      room: device.room,
-      capability: AMCREST_CAPABILITIES.STATUS,
-      attempts: err.attempts ?? 1
-     });
+     return transportErrorResponse(err, { ...opMeta, suppressAudit: isSharedAborted() });
     }
    });
    return deduplicated ? Object.freeze({ ...result, deduplicated: true }) : result;
@@ -631,12 +764,18 @@ export function createAmcrestLocalHub({
     return Object.freeze({ ok: false, code: 'unsupported_feature', error: 'Events transport is not supported' });
    }
    const cacheKey = reqId ? `events:${member.id}:${device.id}:${reqId}` : null;
-   const { result, deduplicated } = await withRequestDedup(cacheKey, async () => {
+   const opMeta = { action: 'device.events', member, device, capability: AMCREST_CAPABILITIES.EVENTS, requestId: reqId };
+   const { result, deduplicated } = await withRequestDedup(cacheKey, { session, signal, opMeta }, async (workSignal, getSession, isSharedAborted) => {
     try {
-     const { value, attempts } = await executeWithRetry(
+     const { value, attempts, denied } = await executeWithRetry(
       abortSignal => transport.getEvents(transportContext(device), { since, limit, signal: abortSignal }),
-      { allowRetry: true, signal }
+      {
+       allowRetry: true,
+       signal: workSignal,
+       reauthorize: () => checkAuthorized('device.events', getSession(), device.id, AMCREST_CAPABILITIES.EVENTS, reqId)
+      }
      );
+     if (denied) return denied;
      if (!Array.isArray(value)) {
       emitAudit({ action: 'device.events', outcome: 'error', code: 'invalid_transport_response', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.EVENTS, requestId: reqId });
       return Object.freeze({ ok: false, code: 'invalid_transport_response', error: 'Invalid camera events response', attempts });
@@ -651,6 +790,7 @@ export function createAmcrestLocalHub({
      for (const [key, exp] of seenMap) {
       if (exp <= nowMs) seenMap.delete(key);
      }
+     const batchSeen = new Set();
      const freshEvents = [];
      const staleEvents = [];
      let deduplicatedCount = 0;
@@ -667,16 +807,13 @@ export function createAmcrestLocalHub({
       if (since !== undefined && item.occurredAt < since) {
        continue;
       }
-      const zone = typeof item.zone === 'string' && item.zone.trim().length > 0 ? item.zone.trim().slice(0, 48) : 'default';
-      const eventId = typeof item.eventId === 'string' && ID_PATTERN.test(item.eventId)
-       ? item.eventId
-       : `${item.type}:${item.occurredAt}:${zone}`;
-      if (seenMap.has(eventId)) {
+      const zone = sanitizeMetadata(item.zone, ZONE_PATTERN, 'default');
+      const eventId = sanitizeMetadata(item.eventId, ID_PATTERN, `${item.type}:${item.occurredAt}:${zone}`);
+      if (seenMap.has(eventId) || batchSeen.has(eventId)) {
        deduplicatedCount++;
        continue;
       }
-      seenMap.set(eventId, nowMs + dedupeWindowMs);
-      trimMap(seenMap, MAX_SEEN_EVENTS_PER_DEVICE);
+      batchSeen.add(eventId);
       const stale = (nowMs - item.occurredAt) > maxEventAgeMs;
       const sanitized = Object.freeze({
        eventId,
@@ -695,6 +832,15 @@ export function createAmcrestLocalHub({
      }
      freshEvents.sort((a, b) => b.occurredAt - a.occurredAt);
      staleEvents.sort((a, b) => b.occurredAt - a.occurredAt);
+     const deliveredEvents = freshEvents.slice(0, limit);
+     const deliveredStaleEvents = includeStale ? staleEvents.slice(0, limit) : [];
+     for (const evt of deliveredEvents) {
+      seenMap.set(evt.eventId, nowMs + dedupeWindowMs);
+     }
+     for (const evt of deliveredStaleEvents) {
+      seenMap.set(evt.eventId, nowMs + dedupeWindowMs);
+     }
+     trimMap(seenMap, MAX_SEEN_EVENTS_PER_DEVICE);
      emitAudit({ action: 'device.events', outcome: 'allowed', code: 'ok', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.EVENTS, requestId: reqId });
      return Object.freeze({
       ok: true,
@@ -702,27 +848,17 @@ export function createAmcrestLocalHub({
       room: device.room,
       capability: AMCREST_CAPABILITIES.EVENTS,
       observedAt: nowMs,
-      events: Object.freeze(freshEvents.slice(0, limit)),
-      ...(includeStale ? { staleEvents: Object.freeze(staleEvents.slice(0, limit)) } : {}),
+      events: Object.freeze(deliveredEvents),
+      ...(includeStale ? { staleEvents: Object.freeze(deliveredStaleEvents) } : {}),
       staleCount,
       deduplicatedCount,
       droppedCount,
-      stale: freshEvents.length === 0 && staleCount > 0,
+      stale: deliveredEvents.length === 0 && staleCount > 0,
       localOnly: true,
       attempts
      });
     } catch (err) {
-     const classified = classifyTransportError(err);
-     emitAudit({ action: 'device.events', outcome: classified.outcome, code: classified.code, memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.EVENTS, requestId: reqId });
-     return Object.freeze({
-      ok: false,
-      code: classified.code,
-      error: classified.error,
-      deviceId: device.id,
-      room: device.room,
-      capability: AMCREST_CAPABILITIES.EVENTS,
-      attempts: err.attempts ?? 1
-     });
+     return transportErrorResponse(err, { ...opMeta, suppressAudit: isSharedAborted() });
     }
    });
    return deduplicated ? Object.freeze({ ...result, deduplicated: true }) : result;
@@ -749,12 +885,18 @@ export function createAmcrestLocalHub({
     return Object.freeze({ ok: false, code: 'unsupported_feature', error: 'Snapshot capture is not supported' });
    }
    const cacheKey = reqId ? `snapshot:${member.id}:${device.id}:${reqId}` : null;
-   const { result, deduplicated } = await withRequestDedup(cacheKey, async () => {
+   const opMeta = { action: 'device.snapshot', member, device, capability: AMCREST_CAPABILITIES.SNAPSHOT, requestId: reqId };
+   const { result, deduplicated } = await withRequestDedup(cacheKey, { session, signal, opMeta }, async (workSignal, getSession, isSharedAborted) => {
     try {
-     const { value, attempts } = await executeWithRetry(
+     const { value, attempts, denied } = await executeWithRetry(
       abortSignal => transport.captureSnapshot(transportContext(device), { signal: abortSignal }),
-      { allowRetry: true, signal }
+      {
+       allowRetry: true,
+       signal: workSignal,
+       reauthorize: () => checkAuthorized('device.snapshot', getSession(), device.id, AMCREST_CAPABILITIES.SNAPSHOT, reqId)
+      }
      );
+     if (denied) return denied;
      if (!isPlainObject(value) ||
          typeof value.mediaId !== 'string' || !ID_PATTERN.test(value.mediaId) ||
          (value.contentType !== 'image/jpeg' && value.contentType !== 'image/png') ||
@@ -764,7 +906,7 @@ export function createAmcrestLocalHub({
      }
      const candidateUrl = value.localUrl ?? value.url;
      if (candidateUrl !== undefined) {
-      const check = validateLocalEndpoint(candidateUrl, device.transport);
+      const check = validateLocalEndpoint(candidateUrl, 'http-local');
       if (!check.ok) {
        emitAudit({ action: 'device.snapshot', outcome: 'denied', code: 'non_local_endpoint', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.SNAPSHOT, requestId: reqId });
        return Object.freeze({ ok: false, code: 'non_local_endpoint', error: 'Rejected non-local camera snapshot endpoint', attempts });
@@ -786,17 +928,7 @@ export function createAmcrestLocalHub({
       attempts
      });
     } catch (err) {
-     const classified = classifyTransportError(err);
-     emitAudit({ action: 'device.snapshot', outcome: classified.outcome, code: classified.code, memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.SNAPSHOT, requestId: reqId });
-     return Object.freeze({
-      ok: false,
-      code: classified.code,
-      error: classified.error,
-      deviceId: device.id,
-      room: device.room,
-      capability: AMCREST_CAPABILITIES.SNAPSHOT,
-      attempts: err.attempts ?? 1
-     });
+     return transportErrorResponse(err, { ...opMeta, suppressAudit: isSharedAborted() });
     }
    });
    return deduplicated ? Object.freeze({ ...result, deduplicated: true }) : result;
@@ -847,15 +979,25 @@ export function createAmcrestLocalHub({
     }
     const candidateUrl = value.localUrl ?? value.url;
     if (candidateUrl !== undefined) {
-     const urlTransport = selectedProtocol === 'rtsp' ? 'rtsp' : device.transport;
-     const check = validateLocalEndpoint(candidateUrl, urlTransport);
+     const check = validateStreamEndpoint(candidateUrl, selectedProtocol);
      if (!check.ok) {
       emitAudit({ action: 'device.live_stream', outcome: 'denied', code: 'non_local_endpoint', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.LIVE_STREAM });
       return Object.freeze({ ok: false, code: 'non_local_endpoint', error: 'Rejected non-local camera stream endpoint' });
      }
     }
     const nowMs = currentTime();
-    const expiresAt = Number.isSafeInteger(value.expiresAt) && value.expiresAt > nowMs ? value.expiresAt : nowMs + 60000;
+    let expiresAt = nowMs + 60000;
+    if (value.expiresAt !== undefined) {
+     if (!Number.isSafeInteger(value.expiresAt)) {
+      emitAudit({ action: 'device.live_stream', outcome: 'error', code: 'invalid_transport_response', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.LIVE_STREAM });
+      return Object.freeze({ ok: false, code: 'invalid_transport_response', error: 'Invalid live stream expiration' });
+     }
+     if (value.expiresAt <= nowMs) {
+      emitAudit({ action: 'device.live_stream', outcome: 'error', code: 'stream_expired', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.LIVE_STREAM });
+      return Object.freeze({ ok: false, code: 'stream_expired', error: 'Live stream session is already expired' });
+     }
+     expiresAt = value.expiresAt;
+    }
     emitAudit({ action: 'device.live_stream', outcome: 'allowed', code: 'ok', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.LIVE_STREAM });
     return Object.freeze({
      ok: true,
@@ -918,12 +1060,18 @@ export function createAmcrestLocalHub({
     emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'invalid_consent_request', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability });
     return Object.freeze({ ok: false, code: 'invalid_consent_request', error: 'Explicit bounded per-use consent details are required' });
    }
+   for (const [id, exp] of usedConsentIds) {
+    if (exp <= nowMs) usedConsentIds.delete(id);
+   }
    if (usedConsentIds.has(consentId)) {
     emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'consent_replayed', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability });
     return Object.freeze({ ok: false, code: 'consent_replayed', error: 'Per-use AI media consent has already been used' });
    }
-   usedConsentIds.add(consentId);
-   trimSet(usedConsentIds, MAX_USED_CONSENTS);
+   if (usedConsentIds.size >= MAX_USED_CONSENTS) {
+    emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'consent_capacity_exceeded', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability });
+    return Object.freeze({ ok: false, code: 'consent_capacity_exceeded', error: 'AI media consent replay protection capacity is exhausted' });
+   }
+   usedConsentIds.set(consentId, Infinity);
    const details = Object.freeze({
     consentId,
     memberId: member.id,
@@ -935,15 +1083,26 @@ export function createAmcrestLocalHub({
     purpose: purpose.trim(),
     expiresAt
    });
+   let retentionUntil = expiresAt;
    let verified = false;
    try {
-    verified = (await verifyAiMediaConsent(session, details, confirmation)) === true;
-   } catch {
-    verified = false;
-   }
-   if (!verified) {
-    emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'ai_media_consent_denied', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability });
-    return Object.freeze({ ok: false, code: 'ai_media_consent_denied', error: 'Explicit per-use AI media consent was denied' });
+    try {
+     verified = (await verifyAiMediaConsent(session, details, confirmation)) === true;
+    } catch {
+     verified = false;
+    }
+    if (!verified) {
+     emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'ai_media_consent_denied', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability });
+     return Object.freeze({ ok: false, code: 'ai_media_consent_denied', error: 'Explicit per-use AI media consent was denied' });
+    }
+    const verifiedAt = currentTime();
+    if (verifiedAt >= expiresAt) {
+     retentionUntil = verifiedAt + maxAiConsentTtlMs;
+     emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'consent_expired', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability });
+     return Object.freeze({ ok: false, code: 'consent_expired', error: 'Per-use AI media consent expired before verification completed' });
+    }
+   } finally {
+    usedConsentIds.set(consentId, retentionUntil);
    }
    emitAudit({ action: 'media.ai_export', outcome: 'allowed', code: 'ok', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability });
    return Object.freeze({
