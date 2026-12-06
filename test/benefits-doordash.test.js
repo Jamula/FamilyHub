@@ -48,8 +48,7 @@ test('default-disabled adapter never invokes authorization, providers, or store'
     directProvider: { fetchAccountSnapshot() { throw new Error('direct must not run'); } },
     receiptProvider: { fetchReceipts() { throw new Error('receipt must not run'); } },
     store: {
-      getManualEntry() { throw new Error('store must not run'); },
-      saveManualEntry() { throw new Error('store must not run'); },
+      putManualEntryIfAbsent() { throw new Error('store must not run'); },
       listManualEntries() { throw new Error('store must not run'); }
     }
   });
@@ -76,6 +75,11 @@ test('configuration validation rejects invalid adapter options', () => {
   assert.throws(() => createDoorDashBenefitsAdapter({ enabled: true, authorize: allowOwner, directProvider: {} }), /Invalid DoorDash/);
   assert.throws(() => createDoorDashBenefitsAdapter({ enabled: true, authorize: allowOwner, receiptProvider: {} }), /Invalid DoorDash/);
   assert.throws(() => createDoorDashBenefitsAdapter({ enabled: true, authorize: allowOwner, store: {} }), /Invalid DoorDash/);
+  assert.throws(() => createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    store: { getManualEntry() {}, saveManualEntry() {}, listManualEntries() {} }
+  }), /Invalid DoorDash/);
 });
 
 test('authorization is fail-closed across all adapter operations', async () => {
@@ -424,10 +428,13 @@ test('expiration boundaries enforce [startsAt, expiresAt) strictly and handle up
     }
   ];
 
-  // Before window starts -> upcoming
+  // Before window starts -> upcoming (future order-last-ms must not redeem it)
   const upcoming = await adapter.syncAndReconcile(OWNER, { entitlements: singleEntitlements });
   assert.equal(upcoming.entitlements[0].windowState, 'upcoming');
   assert.equal(upcoming.entitlements[0].redemptionsUsed, 0);
+  assert.equal(upcoming.entitlements[1].windowState, 'upcoming');
+  assert.equal(upcoming.entitlements[1].redemptionsUsed, 0);
+  assert.notEqual(upcoming.entitlements[1].status, BENEFIT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
 
   // At exact expiresAt, with receipt sync BEFORE expiresAt -> expired, receipt does NOT cover expiry -> unverified
   currentTime = OCT_END;
@@ -457,15 +464,16 @@ test('manual fallback supports confirm_unused, freshness decay, idempotent retri
   let saveCalls = 0;
   const backing = new Map();
   const asyncStore = {
-    async getManualEntry(key) {
+    async putManualEntryIfAbsent(entry) {
       await new Promise(r => setTimeout(r, 5));
-      return backing.get(key) || null;
-    },
-    async saveManualEntry(entry) {
-      await new Promise(r => setTimeout(r, 5));
+      const existing = backing.get(entry.idempotencyKey);
+      if (existing) {
+        return { created: false, existing };
+      }
       saveCalls++;
       backing.set(entry.idempotencyKey, entry);
-      return entry;
+      await new Promise(r => setTimeout(r, 5));
+      return { created: true, entry };
     },
     async listManualEntries(accountIds) {
       const allowed = new Set(accountIds);
@@ -621,8 +629,7 @@ test('provider failures, timeouts, malformed responses, and store failures degra
     authorize: allowOwner,
     now: () => OCT_MID,
     store: {
-      async getManualEntry() { throw new Error('d1 offline'); },
-      async saveManualEntry() { throw new Error('d1 offline'); },
+      async putManualEntryIfAbsent() { throw new Error('d1 offline'); },
       async listManualEntries() { throw new Error('d1 offline'); }
     }
   });
@@ -824,4 +831,808 @@ test('prevents double-counting across overlapping entitlements and merges multi-
   assert.equal(unclaimed.redemptionsUsed, 0);
   assert.equal(unclaimed.redemptionsRemaining, 1);
   assert.equal(unclaimed.status, BENEFIT_EVIDENCE_STATUS.LIKELY_UNUSED);
+});
+
+test('composite order keys with colons never collide across separate accounts', async () => {
+  const sameTime = Date.parse('2026-10-07T12:00:00.000Z');
+  const adapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => OCT_MID,
+    receiptProvider: {
+      async fetchReceipts() {
+        return {
+          syncedAt: OCT_MID - 1000,
+          receipts: [
+            {
+              orderId: 'c',
+              accountId: 'a::b',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: sameTime,
+              promoAppliedCents: 1000,
+              cardChargeCents: 200
+            },
+            {
+              orderId: 'b::c',
+              accountId: 'a',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: sameTime,
+              promoAppliedCents: 800,
+              cardChargeCents: 450
+            }
+          ]
+        };
+      }
+    }
+  });
+
+  const res = await adapter.syncAndReconcile(OWNER, {
+    entitlements: [
+      {
+        id: 'ent-ab',
+        accountId: 'a::b',
+        category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+        perOrderLimitCents: 1000,
+        maxRedemptions: 1,
+        startsAt: OCT_START,
+        expiresAt: OCT_END
+      },
+      {
+        id: 'ent-a',
+        accountId: 'a',
+        category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+        perOrderLimitCents: 1000,
+        maxRedemptions: 1,
+        startsAt: OCT_START,
+        expiresAt: OCT_END
+      }
+    ],
+    cardTransactions: [
+      { id: 'tx-ab', accountId: 'a::b', amountCents: 200, postedAt: sameTime + 3_600_000 },
+      { id: 'tx-a', accountId: 'a', amountCents: 450, postedAt: sameTime + 3_600_000 }
+    ]
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.cardReconciliation.matchedCount, 2);
+  const entAb = res.entitlements.find(e => e.entitlementId === 'ent-ab');
+  const entA = res.entitlements.find(e => e.entitlementId === 'ent-a');
+  assert.equal(entAb.status, BENEFIT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+  assert.equal(entAb.redemptions[0].orderId, 'c');
+  assert.equal(entAb.redemptions[0].cardTransactionId, 'tx-ab');
+  assert.equal(entA.status, BENEFIT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+  assert.equal(entA.redemptions[0].orderId, 'b::c');
+  assert.equal(entA.redemptions[0].cardTransactionId, 'tx-a');
+});
+
+test('card reconciliation is input-order independent and preserves maximum one-to-one matches', async () => {
+  // Case 1: Equal-charge orders on Oct 5 and Oct 10 with reversed transactions [Oct 11, Oct 6].
+  const adapter1 = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => OCT_MID,
+    receiptProvider: {
+      async fetchReceipts() {
+        return {
+          syncedAt: OCT_MID - 1000,
+          receipts: [
+            {
+              orderId: 'order-oct-5',
+              accountId: 'acct-consumer',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: Date.parse('2026-10-05T12:00:00.000Z'),
+              promoAppliedCents: 1000,
+              cardChargeCents: 1240
+            },
+            {
+              orderId: 'order-oct-10',
+              accountId: 'acct-consumer',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: Date.parse('2026-10-10T12:00:00.000Z'),
+              promoAppliedCents: 1000,
+              cardChargeCents: 1240
+            }
+          ]
+        };
+      }
+    }
+  });
+
+  const txOct6 = { id: 'tx-oct-6', accountId: 'acct-consumer', amountCents: 1240, postedAt: Date.parse('2026-10-06T12:00:00.000Z') };
+  const txOct11 = { id: 'tx-oct-11', accountId: 'acct-consumer', amountCents: 1240, postedAt: Date.parse('2026-10-11T12:00:00.000Z') };
+  const nonRestOnly = [sampleEntitlements()[1]];
+
+  const reversedRes = await adapter1.syncAndReconcile(OWNER, {
+    entitlements: nonRestOnly,
+    cardTransactions: [txOct11, txOct6]
+  });
+  const forwardRes = await adapter1.syncAndReconcile(OWNER, {
+    entitlements: nonRestOnly,
+    cardTransactions: [txOct6, txOct11]
+  });
+
+  for (const res of [reversedRes, forwardRes]) {
+    assert.equal(res.cardReconciliation.matchedCount, 2);
+    assert.equal(res.cardReconciliation.unmatchedTransactions.length, 0);
+    assert.equal(res.entitlements[0].redemptions[0].cardTransactionId, 'tx-oct-6');
+    assert.equal(res.entitlements[0].redemptions[1].cardTransactionId, 'tx-oct-11');
+  }
+
+  // Case 2: Mixed generic (accountId: null) and account-specific charges at identical timestamps
+  // require augmenting-path reassignment; an extra competing order remains awaiting_card_settlement.
+  const oct5 = Date.parse('2026-10-05T12:00:00.000Z');
+  const oct6 = Date.parse('2026-10-06T10:00:00.000Z');
+  const adapter2 = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => OCT_MID,
+    receiptProvider: {
+      async fetchReceipts() {
+        return {
+          syncedAt: OCT_MID - 1000,
+          receipts: [
+            {
+              orderId: 'order-a-1',
+              accountId: 'acct-a',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: oct5,
+              promoAppliedCents: 1000,
+              cardChargeCents: 1240
+            },
+            {
+              orderId: 'order-b-1',
+              accountId: 'acct-b',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: oct5,
+              promoAppliedCents: 1000,
+              cardChargeCents: 1240
+            },
+            {
+              orderId: 'order-b-2',
+              accountId: 'acct-b',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: oct5,
+              promoAppliedCents: 1000,
+              cardChargeCents: 1240
+            }
+          ]
+        };
+      }
+    }
+  });
+
+  const multiRes = await adapter2.syncAndReconcile(OWNER, {
+    entitlements: [
+      {
+        id: 'ent-acct-a',
+        accountId: 'acct-a',
+        category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+        perOrderLimitCents: 1000,
+        maxRedemptions: 1,
+        startsAt: OCT_START,
+        expiresAt: OCT_END
+      },
+      {
+        id: 'ent-acct-b',
+        accountId: 'acct-b',
+        category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+        perOrderLimitCents: 1000,
+        maxRedemptions: 2,
+        startsAt: OCT_START,
+        expiresAt: OCT_END
+      }
+    ],
+    cardTransactions: [
+      { id: 'tx-b-acct-a', accountId: 'acct-a', amountCents: 1240, postedAt: oct6 },
+      { id: 'tx-a-generic', amountCents: 1240, postedAt: oct6 },
+      { id: 'tx-c-unmatched', accountId: 'acct-b', amountCents: 9999, postedAt: oct6 }
+    ]
+  });
+
+  assert.equal(multiRes.cardReconciliation.matchedCount, 2);
+  assert.equal(multiRes.cardReconciliation.unmatchedTransactions.length, 1);
+  assert.equal(multiRes.cardReconciliation.unmatchedTransactions[0].id, 'tx-c-unmatched');
+  const entA = multiRes.entitlements.find(e => e.entitlementId === 'ent-acct-a');
+  const entB = multiRes.entitlements.find(e => e.entitlementId === 'ent-acct-b');
+  assert.equal(entA.redemptions[0].cardTransactionId, 'tx-b-acct-a');
+  assert.equal(entB.redemptions[0].cardTransactionId, 'tx-a-generic');
+  assert.equal(entB.redemptions[1].reconciliationState, 'awaiting_card_settlement');
+  assert.equal(entB.redemptions[1].cardTransactionId, null);
+});
+
+test('caps applied promo value by order subtotal as well as per-order limit and tracks forfeited remainder', async () => {
+  const adapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => OCT_MID,
+    receiptProvider: {
+      async fetchReceipts() {
+        return {
+          syncedAt: OCT_MID - 1000,
+          receipts: [
+            {
+              orderId: 'subtotal-cap-1',
+              accountId: 'acct-consumer',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: Date.parse('2026-10-05T12:00:00.000Z'),
+              promoAppliedCents: 1000,
+              subtotalCents: 650,
+              cardChargeCents: 0
+            },
+            {
+              orderId: 'subtotal-and-limit-cap-2',
+              accountId: 'acct-consumer',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: Date.parse('2026-10-08T12:00:00.000Z'),
+              promoAppliedCents: 1500,
+              subtotalCents: 650,
+              cardChargeCents: 175
+            }
+          ]
+        };
+      }
+    }
+  });
+
+  const res = await adapter.syncAndReconcile(OWNER, {
+    entitlements: [sampleEntitlements()[1]],
+    cardTransactions: [
+      { id: 'tx-tax-tip', accountId: 'acct-consumer', amountCents: 175, postedAt: Date.parse('2026-10-09T10:00:00.000Z') }
+    ]
+  });
+
+  assert.equal(res.ok, true);
+  const nonRest = res.entitlements[0];
+  assert.equal(nonRest.status, BENEFIT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+  assert.equal(nonRest.redemptionsUsed, 2);
+  assert.equal(nonRest.redeemedValueCents, 1300);
+
+  const first = nonRest.redemptions[0];
+  assert.equal(first.subtotalCents, 650);
+  assert.equal(first.appliedValueCents, 650);
+  assert.equal(first.cappedByPerOrderLimit, false);
+  assert.equal(first.cappedBySubtotal, true);
+  assert.equal(first.unutilizedPerOrderCents, 350);
+
+  const second = nonRest.redemptions[1];
+  assert.equal(second.subtotalCents, 650);
+  assert.equal(second.appliedValueCents, 650);
+  assert.equal(second.cappedByPerOrderLimit, true);
+  assert.equal(second.cappedBySubtotal, true);
+  assert.equal(second.unutilizedPerOrderCents, 350);
+  assert.equal(second.cardTransactionId, 'tx-tax-tip');
+});
+
+test('atomic store contract enforces cross-instance idempotency, conflict rejection, and malformed response fail-closed', async () => {
+  const backing = new Map();
+  let insertCount = 0;
+  const sharedStore = {
+    async putManualEntryIfAbsent(entry) {
+      await new Promise(r => setTimeout(r, 5));
+      const existing = backing.get(entry.idempotencyKey);
+      if (existing) return { created: false, existing };
+      insertCount++;
+      backing.set(entry.idempotencyKey, entry);
+      await new Promise(r => setTimeout(r, 5));
+      return { created: true, entry };
+    },
+    async listManualEntries(accountIds) {
+      const allowed = new Set(accountIds);
+      return [...backing.values()].filter(e => allowed.has(e.accountId));
+    }
+  };
+
+  const adapterA = createDoorDashBenefitsAdapter({ enabled: true, authorize: allowOwner, store: sharedStore, now: () => OCT_MID });
+  const adapterB = createDoorDashBenefitsAdapter({ enabled: true, authorize: allowOwner, store: sharedStore, now: () => OCT_MID });
+
+  const basePayload = {
+    kind: 'confirm_unused',
+    idempotencyKey: 'cross-instance-dup',
+    entitlementId: 'dashpass-2026-10-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.RESTAURANT,
+    attestedAt: OCT_MID
+  };
+
+  const [dupA, dupB] = await Promise.all([
+    adapterA.recordManualFallback(OWNER, basePayload),
+    adapterB.recordManualFallback(OWNER, basePayload)
+  ]);
+  assert.equal(insertCount, 1);
+  assert.equal([dupA, dupB].filter(r => r.ok && !r.deduplicated).length, 1);
+  assert.equal([dupA, dupB].filter(r => r.ok && r.deduplicated).length, 1);
+
+  const [conflictA, conflictB] = await Promise.all([
+    adapterA.recordManualFallback(OWNER, { ...basePayload, idempotencyKey: 'cross-instance-conflict', attestedAt: OCT_MID }),
+    adapterB.recordManualFallback(OWNER, { ...basePayload, idempotencyKey: 'cross-instance-conflict', attestedAt: OCT_MID + 1000 })
+  ]);
+  assert.equal(insertCount, 2);
+  assert.equal([conflictA, conflictB].filter(r => r.ok && !r.deduplicated).length, 1);
+  assert.equal([conflictA, conflictB].filter(r => !r.ok && r.status === 409).length, 1);
+
+  const defaultStoreAdapter = createDoorDashBenefitsAdapter({ enabled: true, authorize: allowOwner, now: () => OCT_MID });
+  const firstDefault = await defaultStoreAdapter.recordManualFallback(OWNER, basePayload);
+  const secondDefault = await defaultStoreAdapter.recordManualFallback(OWNER, basePayload);
+  assert.equal(firstDefault.ok && !firstDefault.deduplicated, true);
+  assert.equal(secondDefault.ok && secondDefault.deduplicated, true);
+
+  const malformedResponses = [
+    null,
+    { created: 'yes', entry: basePayload },
+    { created: true, entry: null },
+    { created: false, existing: { ...basePayload, idempotencyKey: 'wrong-key' } }
+  ];
+  for (const response of malformedResponses) {
+    const badStoreAdapter = createDoorDashBenefitsAdapter({
+      enabled: true,
+      authorize: allowOwner,
+      now: () => OCT_MID,
+      store: {
+        async putManualEntryIfAbsent() { return response; },
+        async listManualEntries() { return []; }
+      }
+    });
+    const res = await badStoreAdapter.recordManualFallback(OWNER, basePayload);
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 503);
+    assert.equal(res.error, 'Benefits store unavailable');
+  }
+});
+
+test('malformed provider batch discards all records regardless of item order', async () => {
+  const validDirect = {
+    orderId: 'valid-direct-1',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.RESTAURANT,
+    redeemedAt: OCT_START + 1000,
+    promoAppliedCents: 1500,
+    cardChargeCents: 0
+  };
+  const validReceipt = {
+    orderId: 'valid-receipt-1',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    redeemedAt: OCT_START + 2000,
+    promoAppliedCents: 1000,
+    cardChargeCents: 0
+  };
+  const malformed = { orderId: 'bad order!', accountId: 'acct-consumer' };
+
+  for (const [directBatch, receiptBatch] of [
+    [[validDirect, malformed], [validReceipt, malformed]],
+    [[malformed, validDirect], [malformed, validReceipt]]
+  ]) {
+    const adapter = createDoorDashBenefitsAdapter({
+      enabled: true,
+      authorize: allowOwner,
+      now: () => OCT_MID,
+      directProvider: {
+        async fetchAccountSnapshot() {
+          return { fetchedAt: OCT_MID, redemptions: directBatch };
+        }
+      },
+      receiptProvider: {
+        async fetchReceipts() {
+          return { syncedAt: OCT_MID, receipts: receiptBatch };
+        }
+      }
+    });
+
+    const res = await adapter.syncAndReconcile(OWNER, { entitlements: sampleEntitlements() });
+    assert.equal(res.ok, true);
+    assert.equal(res.capabilities.directAccountApi.state, 'error');
+    assert.equal(res.capabilities.receiptEvidence.state, 'error');
+    for (const item of res.entitlements) {
+      assert.equal(item.redemptionsUsed, 0);
+      assert.equal(item.status, BENEFIT_EVIDENCE_STATUS.UNVERIFIED);
+    }
+  }
+});
+
+test('future-dated redemptions after evaluatedAt are excluded from allocation and card reconciliation', async () => {
+  let currentTime = OCT_MID;
+  const adapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => currentTime,
+    directProvider: {
+      async fetchAccountSnapshot() {
+        return {
+          fetchedAt: currentTime,
+          redemptions: [
+            {
+              orderId: 'future-direct-order',
+              accountId: 'acct-consumer',
+              category: DOORDASH_PROMO_CATEGORIES.RESTAURANT,
+              redeemedAt: OCT_MID + 1,
+              promoAppliedCents: 1500,
+              cardChargeCents: 500
+            }
+          ]
+        };
+      }
+    },
+    receiptProvider: {
+      async fetchReceipts() {
+        return {
+          syncedAt: currentTime,
+          receipts: [
+            {
+              orderId: 'exact-now-receipt',
+              accountId: 'acct-consumer',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: OCT_MID,
+              promoAppliedCents: 1000,
+              cardChargeCents: 0
+            }
+          ]
+        };
+      }
+    }
+  });
+
+  await adapter.recordManualFallback(OWNER, {
+    kind: 'redemption',
+    idempotencyKey: 'future-manual-key',
+    entitlementId: 'dashpass-2026-10-non-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    orderId: 'future-manual-order',
+    redeemedAt: OCT_MID + 60_000,
+    promoAppliedCents: 1000,
+    cardChargeCents: 0
+  });
+
+  const atMid = await adapter.syncAndReconcile(OWNER, {
+    entitlements: sampleEntitlements(),
+    cardTransactions: [
+      { id: 'card-tx-future-match', accountId: 'acct-consumer', amountCents: 500, postedAt: OCT_MID }
+    ]
+  });
+  const restAtMid = atMid.entitlements.find(e => e.entitlementId === 'dashpass-2026-10-restaurant');
+  const nonRestAtMid = atMid.entitlements.find(e => e.entitlementId === 'dashpass-2026-10-non-restaurant');
+  assert.equal(restAtMid.redemptionsUsed, 0);
+  assert.equal(restAtMid.status, BENEFIT_EVIDENCE_STATUS.VERIFIED_UNUSED);
+  assert.equal(atMid.cardReconciliation.matchedCount, 0);
+  assert.equal(atMid.cardReconciliation.unmatchedTransactions.length, 1);
+  assert.equal(nonRestAtMid.redemptionsUsed, 1);
+  assert.equal(nonRestAtMid.redemptionsRemaining, 1);
+
+  currentTime = OCT_MID + 60_000;
+  const later = await adapter.syncAndReconcile(OWNER, {
+    entitlements: sampleEntitlements(),
+    cardTransactions: [
+      { id: 'card-tx-future-match', accountId: 'acct-consumer', amountCents: 500, postedAt: OCT_MID }
+    ]
+  });
+  const restLater = later.entitlements.find(e => e.entitlementId === 'dashpass-2026-10-restaurant');
+  const nonRestLater = later.entitlements.find(e => e.entitlementId === 'dashpass-2026-10-non-restaurant');
+  assert.equal(restLater.status, BENEFIT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+  assert.equal(later.cardReconciliation.matchedCount, 1);
+  assert.equal(nonRestLater.status, BENEFIT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+  assert.equal(nonRestLater.redemptionsUsed, 2);
+});
+
+test('manual confirm_unused honors remainingCount, reconciles subsequent redemptions, and flags conflicting counts', async () => {
+  let currentTime = OCT_MID;
+  let receipts = [];
+  let receiptSyncedAt = OCT_MID;
+
+  const adapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => currentTime,
+    freshnessWindowMs: 3_600_000,
+    receiptProvider: {
+      async fetchReceipts() {
+        return { syncedAt: receiptSyncedAt, receipts };
+      }
+    }
+  });
+
+  const twoUseEntitlement = [sampleEntitlements()[1]];
+
+  await adapter.recordManualFallback(OWNER, {
+    kind: 'confirm_unused',
+    idempotencyKey: 'attested-count-1',
+    entitlementId: 'dashpass-2026-10-non-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    attestedAt: OCT_MID - 20_000,
+    remainingCount: 1
+  });
+
+  const attestedRes = await adapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  const item1 = attestedRes.entitlements[0];
+  assert.equal(item1.status, BENEFIT_EVIDENCE_STATUS.VERIFIED_UNUSED);
+  assert.equal(item1.evidenceSource, EVIDENCE_SOURCES.MANUAL);
+  assert.equal(item1.redemptionsRemaining, 1);
+  assert.equal(item1.redemptionsUsed, 1);
+  assert.equal(item1.partiallyRedeemed, true);
+  assert.equal(item1.remainingValueCents, 1000);
+  assert.equal(item1.redeemedValueCents, 0);
+  assert.equal(attestedRes.totals.remainingValueCents, 1000);
+
+  receipts = [
+    {
+      orderId: 'after-attest-order-1',
+      accountId: 'acct-consumer',
+      category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+      redeemedAt: OCT_MID - 5_000,
+      promoAppliedCents: 1000,
+      cardChargeCents: 0
+    }
+  ];
+  const exhaustedRes = await adapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  const exhausted = exhaustedRes.entitlements[0];
+  assert.equal(exhausted.status, BENEFIT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+  assert.equal(exhausted.redemptionsRemaining, 0);
+  assert.equal(exhausted.redemptionsUsed, 2);
+  assert.equal(exhausted.remainingValueCents, 0);
+  assert.equal(exhausted.redeemedValueCents, 1000);
+
+  const threeUseAdapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => currentTime,
+    freshnessWindowMs: 3_600_000,
+    receiptProvider: {
+      async fetchReceipts() {
+        return {
+          syncedAt: OCT_MID,
+          receipts: [
+            {
+              orderId: 'three-use-order-1',
+              accountId: 'acct-consumer',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: OCT_MID - 5_000,
+              promoAppliedCents: 1000,
+              cardChargeCents: 200
+            }
+          ]
+        };
+      }
+    }
+  });
+  await threeUseAdapter.recordManualFallback(OWNER, {
+    kind: 'confirm_unused',
+    idempotencyKey: 'three-use-attest',
+    entitlementId: 'promo-three-use',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    attestedAt: OCT_MID - 20_000,
+    remainingCount: 2
+  });
+  const threeUseRes = await threeUseAdapter.syncAndReconcile(OWNER, {
+    entitlements: [{
+      id: 'promo-three-use',
+      accountId: 'acct-consumer',
+      category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+      perOrderLimitCents: 1000,
+      maxRedemptions: 3,
+      startsAt: OCT_START,
+      expiresAt: OCT_END
+    }]
+  });
+  assert.equal(threeUseRes.entitlements[0].redemptionsRemaining, 1);
+  assert.equal(threeUseRes.entitlements[0].redemptionsUsed, 2);
+  assert.equal(threeUseRes.entitlements[0].remainingValueCents, 1000);
+  assert.equal(threeUseRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.LIKELY_UNUSED);
+  assert.equal(threeUseRes.entitlements[0].evidenceSource, EVIDENCE_SOURCES.RECEIPT);
+
+  const conflictAdapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => currentTime,
+    freshnessWindowMs: 3_600_000,
+    receiptProvider: {
+      async fetchReceipts() {
+        return { syncedAt: receiptSyncedAt, receipts };
+      }
+    }
+  });
+  receipts = [];
+  await conflictAdapter.recordManualFallback(OWNER, {
+    kind: 'confirm_unused',
+    idempotencyKey: 'conflict-over-limit',
+    entitlementId: 'dashpass-2026-10-non-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    attestedAt: OCT_MID - 10_000,
+    remainingCount: 3
+  });
+  const overLimitRes = await conflictAdapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(overLimitRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.UNVERIFIED);
+  assert.equal(overLimitRes.entitlements[0].evidenceSource, EVIDENCE_SOURCES.MANUAL);
+  assert.equal(overLimitRes.entitlements[0].redemptionsRemaining, 2);
+  assert.match(overLimitRes.entitlements[0].reason, /conflicts/);
+
+  receipts = [
+    {
+      orderId: 'prior-order-1',
+      accountId: 'acct-consumer',
+      category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+      redeemedAt: OCT_MID - 15_000,
+      promoAppliedCents: 1000,
+      cardChargeCents: 0
+    }
+  ];
+  await conflictAdapter.recordManualFallback(OWNER, {
+    kind: 'confirm_unused',
+    idempotencyKey: 'conflict-with-recorded',
+    entitlementId: 'dashpass-2026-10-non-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    attestedAt: OCT_MID - 5_000,
+    remainingCount: 2
+  });
+  const recordedConflictRes = await conflictAdapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(recordedConflictRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.UNVERIFIED);
+  assert.equal(recordedConflictRes.entitlements[0].redemptionsRemaining, 1);
+
+  await conflictAdapter.recordManualFallback(OWNER, {
+    kind: 'confirm_unused',
+    idempotencyKey: 'conflict-resolved',
+    entitlementId: 'dashpass-2026-10-non-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    attestedAt: OCT_MID,
+    remainingCount: 1
+  });
+  const resolvedRes = await conflictAdapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(resolvedRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.VERIFIED_UNUSED);
+  assert.equal(resolvedRes.entitlements[0].redemptionsRemaining, 1);
+  assert.equal(resolvedRes.entitlements[0].remainingValueCents, 1000);
+});
+
+test('fresh or newer manual confirmation supersedes stale direct snapshot while newer fresh direct retains precedence', async () => {
+  let currentTime = OCT_MID;
+  let directFetchedAt = OCT_MID - 3 * 86_400_000;
+
+  const adapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => currentTime,
+    freshnessWindowMs: 3_600_000,
+    directProvider: {
+      async fetchAccountSnapshot() {
+        return {
+          fetchedAt: directFetchedAt,
+          confirmedAccountIds: ['acct-consumer'],
+          redemptions: []
+        };
+      }
+    }
+  });
+
+  const twoUseEntitlement = [sampleEntitlements()[1]];
+
+  await adapter.recordManualFallback(OWNER, {
+    kind: 'confirm_unused',
+    idempotencyKey: 'fresh-manual-1',
+    entitlementId: 'dashpass-2026-10-non-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    attestedAt: OCT_MID - 1_000,
+    remainingCount: 1
+  });
+  const supersededRes = await adapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(supersededRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.VERIFIED_UNUSED);
+  assert.equal(supersededRes.entitlements[0].evidenceSource, EVIDENCE_SOURCES.MANUAL);
+  assert.equal(supersededRes.entitlements[0].freshness.isFresh, true);
+  assert.equal(supersededRes.entitlements[0].redemptionsRemaining, 1);
+  assert.equal(supersededRes.entitlements[0].remainingValueCents, 1000);
+
+  directFetchedAt = OCT_MID - 60_000;
+  const newerManualRes = await adapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(newerManualRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.VERIFIED_UNUSED);
+  assert.equal(newerManualRes.entitlements[0].evidenceSource, EVIDENCE_SOURCES.MANUAL);
+  assert.equal(newerManualRes.entitlements[0].redemptionsRemaining, 1);
+
+  directFetchedAt = OCT_MID;
+  const newerDirectRes = await adapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(newerDirectRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.VERIFIED_UNUSED);
+  assert.equal(newerDirectRes.entitlements[0].evidenceSource, EVIDENCE_SOURCES.DIRECT_API);
+  assert.equal(newerDirectRes.entitlements[0].redemptionsRemaining, 2);
+
+  currentTime = OCT_MID + 3_600_000;
+  directFetchedAt = currentTime - 1_000;
+  const freshDirectStaleManual = await adapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(freshDirectStaleManual.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.VERIFIED_UNUSED);
+  assert.equal(freshDirectStaleManual.entitlements[0].evidenceSource, EVIDENCE_SOURCES.DIRECT_API);
+
+  currentTime = OCT_MID + 10_000_000;
+  directFetchedAt = OCT_MID - 500_000;
+  const bothStaleRes = await adapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(bothStaleRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.LIKELY_UNUSED);
+  assert.equal(bothStaleRes.entitlements[0].evidenceSource, EVIDENCE_SOURCES.MANUAL);
+
+  currentTime = OCT_END + 2_000;
+  directFetchedAt = OCT_END - 1_000;
+  await adapter.recordManualFallback(OWNER, {
+    kind: 'confirm_unused',
+    idempotencyKey: 'post-expiry-manual',
+    entitlementId: 'dashpass-2026-10-non-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    attestedAt: OCT_END + 1_000,
+    remainingCount: 1
+  });
+  const expiredRes = await adapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(expiredRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.VERIFIED_UNUSED);
+  assert.equal(expiredRes.entitlements[0].evidenceSource, EVIDENCE_SOURCES.MANUAL);
+  assert.equal(expiredRes.entitlements[0].expiredUnusedValueCents, 1000);
+});
+
+test('out-of-window and future-dated confirmations are ignored for unused status and never marked fresh', async () => {
+  let currentTime = OCT_START + 1_000;
+  let directFetchedAt = OCT_START - 1_000;
+  let receiptSyncedAt = OCT_START - 1_000;
+
+  const adapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => currentTime,
+    freshnessWindowMs: 3_600_000,
+    directProvider: {
+      async fetchAccountSnapshot() {
+        return {
+          fetchedAt: directFetchedAt,
+          confirmedAccountIds: ['acct-consumer'],
+          redemptions: []
+        };
+      }
+    },
+    receiptProvider: {
+      async fetchReceipts() {
+        return {
+          syncedAt: receiptSyncedAt,
+          syncedAccountIds: ['acct-consumer'],
+          receipts: []
+        };
+      }
+    }
+  });
+
+  const twoUseEntitlement = [sampleEntitlements()[1]];
+
+  const preWindowRes = await adapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(preWindowRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.UNVERIFIED);
+  assert.equal(preWindowRes.entitlements[0].evidenceSource, EVIDENCE_SOURCES.NONE);
+
+  currentTime = OCT_MID;
+  directFetchedAt = OCT_MID + 60_000;
+  receiptSyncedAt = OCT_MID + 60_000;
+  await adapter.recordManualFallback(OWNER, {
+    kind: 'confirm_unused',
+    idempotencyKey: 'future-manual-1',
+    entitlementId: 'dashpass-2026-10-non-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    attestedAt: OCT_MID + 60_000,
+    remainingCount: 1
+  });
+
+  const futureRes = await adapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(futureRes.capabilities.directAccountApi.isFresh, false);
+  assert.equal(futureRes.capabilities.receiptEvidence.isFresh, false);
+  assert.equal(futureRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.UNVERIFIED);
+  assert.equal(futureRes.entitlements[0].evidenceSource, EVIDENCE_SOURCES.NONE);
+  assert.equal(futureRes.entitlements[0].redemptionsRemaining, 2);
+  assert.equal(futureRes.entitlements[0].freshness.isFresh, false);
+
+  directFetchedAt = OCT_START - 1_000;
+  await adapter.recordManualFallback(OWNER, {
+    kind: 'confirm_unused',
+    idempotencyKey: 'in-window-manual-1',
+    entitlementId: 'dashpass-2026-10-non-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    attestedAt: OCT_MID - 1_000,
+    remainingCount: 1
+  });
+  const recoveredRes = await adapter.syncAndReconcile(OWNER, { entitlements: twoUseEntitlement });
+  assert.equal(recoveredRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.VERIFIED_UNUSED);
+  assert.equal(recoveredRes.entitlements[0].evidenceSource, EVIDENCE_SOURCES.MANUAL);
+  assert.equal(recoveredRes.entitlements[0].redemptionsRemaining, 1);
 });

@@ -51,12 +51,15 @@ cards) have specific rules that the adapter models explicitly:
    (excluding taxes, fees, and tip). Unused cents from a smaller order (for
    example, a $6.50 pickup order applying a $10 promo) forfeit the remainder of
    that single redemption unit rather than rolling over. An order showing a
-   higher promo discount than `perOrderLimitCents` is capped at the entitlement's
-   per-order limit and counts as one redemption unit, never two.
+   higher promo discount than `perOrderLimitCents` or `subtotalCents` is capped
+   at both the entitlement's per-order limit and the order subtotal (reporting
+   `cappedByPerOrderLimit`, `cappedBySubtotal`, and any forfeited remainder in
+   `unutilizedPerOrderCents`) and counts as one redemption unit, never two.
 3. **Expiration boundaries:** Entitlements are active over `[startsAt, expiresAt)`
    and expire strictly at `now >= expiresAt` (calendar month or quarter end,
-   no rollover). Redemptions occurring before `startsAt` or at/after `expiresAt`
-   do not count against that window.
+   no rollover). Redemptions occurring before `startsAt`, at/after `expiresAt`,
+   or after the evaluation timestamp (`evaluatedAt`) do not count against that
+   window.
 4. **Fully discounted ($0 card charge) orders:** When a DashPass promo (or
    promo plus DoorDash gift/account credit) covers the entire order total (common
    on pickup orders under $10), **no credit card transaction is posted**.
@@ -86,9 +89,12 @@ supports three explicit pathways behind a default-off (`enabled: false`) adapter
    accepted or stored.
 3. **Manual fallback (`recordManualFallback`):** Allows an authorized owner to
    record either a verified redemption (including `cardChargeCents: 0` for fully
-   discounted orders) or a timestamped `confirm_unused` attestation, guarded by
-   an idempotency key and concurrency lock so retries never duplicate records and
-   conflicting payloads return `409`.
+   discounted orders) or a timestamped `confirm_unused` attestation (with an
+   optional `remainingCount` validated against the entitlement limit and
+   reconciled with subsequent redemptions), guarded by an atomic
+   insert-if-absent store contract (`putManualEntryIfAbsent`) keyed by
+   `idempotencyKey` so retries across instances or Worker isolates never
+   duplicate records and conflicting payloads return `409`.
 
 ### Evidence & confidence labels
 
@@ -98,9 +104,9 @@ freshness (`checkedAt`, `ageMs`, `isFresh`, `freshnessWindowMs`, `source`):
 | Status | When assigned |
 |---|---|
 | `verified_redeemed` | All `maxRedemptions` units in the window are confirmed by direct API, authorized receipt, or owner manual redemption (including $0 card-charge orders). |
-| `verified_unused` | Remaining units exist and a **fresh** supported direct API snapshot or **fresh** owner `confirm_unused` attestation covers the current window (and covers `expiresAt` if expired). |
-| `likely_unused` | Remaining units exist and either a **fresh** authorized receipt sync (covering `expiresAt` if expired) found no full redemption while direct API is unavailable, or a direct/manual unused confirmation is stale. |
-| `unverified` | No direct API, fresh receipt sync, or manual confirmation exists — including when card transactions are absent or unmatched, or when providers fail/time out. |
+| `verified_unused` | Remaining units exist and a **fresh** supported direct API snapshot or **fresh** owner `confirm_unused` attestation with a timestamp in `[startsAt, now]` covers the current window (and covers `expiresAt` if expired). A fresh manual attestation supersedes a stale or pre-expiry direct snapshot, and the newer confirmation wins when both verify. |
+| `likely_unused` | Remaining units exist and either a **fresh** authorized receipt sync in `[startsAt, now]` (covering `expiresAt` if expired) found no full redemption while direct API is unavailable, or a direct/manual unused confirmation in `[startsAt, now]` is stale. |
+| `unverified` | No valid in-window direct API, fresh receipt sync, or manual confirmation exists — including absent/unmatched card transactions, provider failures/timeouts, pre-window or future-dated confirmations, or a manual `remainingCount` that conflicts with the entitlement limit or recorded redemptions. |
 
 Every entitlement summary sets `absentCardChargeInferred: false`. Unmatched
 card transactions are surfaced separately under `cardReconciliation.unmatchedTransactions`
@@ -113,10 +119,11 @@ with `status: unverified` and never alter promo counts.
   providers, or storage. `src/worker.js` does not import or mount it.
 - **Fail-closed authorization:** Every enabled method calls `await authorize(actor, action)`
   and requires strict boolean `true`; any falsy value or exception returns `403`.
-- **Resilient failure handling:** Direct or receipt provider errors/timeouts are
-  caught, bounded by `timeoutMs`, sanitized, and downgraded to `unverified` or
-  manual fallback rather than throwing raw upstream errors. Store failures return
-  `503` rather than silently dropping manual redemptions.
+- **Resilient failure handling:** Direct or receipt provider errors, timeouts,
+  and malformed batches are caught, bounded by `timeoutMs`, sanitized, and
+  downgraded without publishing partial batch records. Store failures or
+  malformed store responses return `503` rather than silently dropping manual
+  redemptions.
 - **Zero-dependency & `workerd`-compatible:** Uses only standard ECMAScript APIs.
 
 ## 5. Remaining live / manual prerequisites
