@@ -1,0 +1,1623 @@
+// Unmounted and off by default. Accepts provider-neutral normalized benefit,
+// reconciliation, and source-freshness records so it composes cleanly with
+// provider integrations (#107-#111) once reviewed and mounted. Creates no
+// routes, credentials, migrations, paid calls, or automatic purchases.
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_NOTE_LENGTH = 300;
+const MAX_ID_LENGTH = 160;
+const MAX_TEXT_LENGTH = 200;
+const RAW_CARD_NUMBER_PATTERN = /\b(?:\d[ -]?){12,18}\d\b/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const PROHIBITED_PURCHASE_ACTIONS = new Set(['purchase', 'order', 'checkout', 'auto_purchase', 'spend']);
+
+export const DEFAULT_FRESHNESS_MAX_AGE_MS = DAY_MS;
+
+export const BENEFIT_STATUSES = Object.freeze({
+ VERIFIED_REDEEMED: 'verified_redeemed',
+ VERIFIED_UNUSED: 'verified_unused',
+ LIKELY_UNUSED: 'likely_unused',
+ UNVERIFIED: 'unverified'
+});
+
+export const CONFIDENCE_LEVELS = Object.freeze({
+ HIGH: 'high',
+ MEDIUM: 'medium',
+ LOW: 'low',
+ NONE: 'none'
+});
+
+export const FRESHNESS_STATES = Object.freeze({
+ FRESH: 'fresh',
+ STALE: 'stale',
+ UNAVAILABLE: 'unavailable',
+ MANUAL: 'manual'
+});
+
+export const SOURCE_STATES = Object.freeze({
+ AVAILABLE: 'available',
+ STALE: 'stale',
+ DEGRADED: 'degraded',
+ UNAVAILABLE: 'unavailable',
+ MANUAL_ONLY: 'manual_only',
+ UNSUPPORTED: 'unsupported'
+});
+
+export const CAPABILITY_STATES = Object.freeze({
+ SUPPORTED: 'supported',
+ MANUAL_ONLY: 'manual_only',
+ UNSUPPORTED: 'unsupported'
+});
+
+export const ENTITLEMENT_TYPES = Object.freeze({
+ STATEMENT_CREDIT: 'statement_credit',
+ WALLET_CREDIT: 'wallet_credit',
+ PROMO_CREDIT: 'promo_credit',
+ MEMBERSHIP_CREDIT: 'membership_credit'
+});
+
+export const RELEVANCE_REASONS = Object.freeze({
+ MATCHED_SUBSCRIPTION: 'matched_subscription',
+ MATCHED_HABIT_MERCHANT: 'matched_habit_merchant',
+ MATCHED_HABIT_CATEGORY: 'matched_habit_category',
+ MUTED_BY_USER: 'muted_by_user',
+ NON_HABIT_NO_UNNECESSARY_SPEND: 'non_habit_no_unnecessary_spend',
+ REQUIRES_EXTRA_SPEND: 'requires_extra_spend'
+});
+
+export const WRITE_ACTIONS = Object.freeze({
+ SYNC_REDEMPTION_STATUS: 'sync_redemption_status',
+ MARK_REDEEMED: 'mark_redeemed',
+ MARK_UNUSED: 'mark_unused',
+ MANUAL_CONFIRMATION: 'manual_confirmation'
+});
+
+export const REMINDER_DEFAULTS = Object.freeze({
+ enabled: true,
+ daysBeforeExpiry: 5,
+ monthEndLeadDays: 5,
+ minRemainingValueCents: 100,
+ includeUnverified: false
+});
+
+const VALID_STATUSES = new Set(Object.values(BENEFIT_STATUSES));
+const VALID_SOURCE_STATES = new Set(Object.values(SOURCE_STATES));
+const VALID_CAPABILITIES = new Set(Object.values(CAPABILITY_STATES));
+const VALID_ENTITLEMENT_TYPES = new Set(Object.values(ENTITLEMENT_TYPES));
+const VALID_EXTERNAL_WRITE_ACTIONS = new Set([
+ WRITE_ACTIONS.SYNC_REDEMPTION_STATUS,
+ WRITE_ACTIONS.MARK_REDEEMED,
+ WRITE_ACTIONS.MARK_UNUSED
+]);
+const VALID_MANUAL_STATUSES = new Set([
+ BENEFIT_STATUSES.VERIFIED_REDEEMED,
+ BENEFIT_STATUSES.VERIFIED_UNUSED
+]);
+const STATUS_SORT_RANK = Object.freeze({
+ [BENEFIT_STATUSES.VERIFIED_UNUSED]: 0,
+ [BENEFIT_STATUSES.LIKELY_UNUSED]: 1,
+ [BENEFIT_STATUSES.UNVERIFIED]: 2,
+ [BENEFIT_STATUSES.VERIFIED_REDEEMED]: 3
+});
+const CAPABILITY_RANK = Object.freeze({
+ [CAPABILITY_STATES.SUPPORTED]: 2,
+ [CAPABILITY_STATES.MANUAL_ONLY]: 1,
+ [CAPABILITY_STATES.UNSUPPORTED]: 0
+});
+
+function isPlainObject(value) {
+ if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+ const proto = Object.getPrototypeOf(value);
+ return proto === Object.prototype || proto === null;
+}
+
+function assertSafeString(value, field, { maxLength = MAX_TEXT_LENGTH, allowEmpty = false, rejectCardNumber = true } = {}) {
+ if (typeof value !== 'string') throw Error(`Invalid ${field}`);
+ const trimmed = value.trim();
+ if (!allowEmpty && !trimmed) throw Error(`Invalid ${field}`);
+ if (trimmed.length > maxLength || FORBIDDEN_KEYS.has(trimmed)) throw Error(`Invalid ${field}`);
+ if (rejectCardNumber && RAW_CARD_NUMBER_PATTERN.test(trimmed)) throw Error(`Sensitive card number pattern rejected in ${field}`);
+ return trimmed;
+}
+
+function normalizeToken(value, field, maxLength = MAX_ID_LENGTH) {
+ return assertSafeString(value, field, { maxLength }).toLowerCase();
+}
+
+function parseIsoTimestamp(value, field) {
+ if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
+  throw Error(`Invalid ISO timestamp for ${field}`);
+ }
+ const ms = Date.parse(value);
+ if (!Number.isFinite(ms)) throw Error(`Invalid ISO timestamp for ${field}`);
+ return { iso: new Date(ms).toISOString(), ms };
+}
+
+function assertNonNegativeCents(value, field) {
+ if (!Number.isSafeInteger(value) || value < 0) throw Error(`Invalid cent amount for ${field}`);
+ return value;
+}
+
+function emitSafe(onEvent, event) {
+ if (typeof onEvent !== 'function') return;
+ try {
+  onEvent(Object.freeze(event));
+ } catch {
+  // Telemetry must never alter or repeat a domain operation.
+ }
+}
+
+function deepFreeze(value) {
+ if (!value || typeof value !== 'object') return value;
+ if (Array.isArray(value)) {
+  for (const item of value) deepFreeze(item);
+ } else {
+  for (const key of Object.keys(value)) deepFreeze(value[key]);
+ }
+ return Object.freeze(value);
+}
+
+export function computeBenefitDedupeKey(record) {
+ if (!isPlainObject(record)) throw Error('Invalid benefit record');
+ if (record.dedupeKey !== undefined) {
+  return normalizeToken(record.dedupeKey, 'dedupeKey', 240);
+ }
+ const ownerId = record.ownerId !== undefined ? normalizeToken(record.ownerId, 'ownerId') : 'owner';
+ const accountIdentity = normalizeToken(record.accountIdentity, 'accountIdentity');
+ const merchant = normalizeToken(record.merchant, 'merchant');
+ const entitlementType = record.entitlementType ?? ENTITLEMENT_TYPES.STATEMENT_CREDIT;
+ if (!VALID_ENTITLEMENT_TYPES.has(entitlementType)) throw Error('Invalid entitlementType');
+ const termsKey = normalizeToken(record.promotionTermsKey ?? record.title, 'promotionTermsKey');
+ const cycleStart = parseIsoTimestamp(record.cycleStart, 'cycleStart').iso.toLowerCase();
+ const cycleEnd = parseIsoTimestamp(record.cycleEnd, 'cycleEnd').iso.toLowerCase();
+ return `${ownerId}|${accountIdentity}|${merchant}|${entitlementType}|${termsKey}|${cycleStart}|${cycleEnd}`;
+}
+
+function normalizeEvidenceList(items, defaultSource) {
+ if (items === undefined) return [];
+ if (!Array.isArray(items)) throw Error('Invalid evidence list');
+ const seen = new Set();
+ const result = [];
+ for (const item of items) {
+  if (!isPlainObject(item)) throw Error('Invalid evidence item');
+  const source = normalizeToken(item.source ?? defaultSource, 'evidence.source');
+  const kind = normalizeToken(item.kind, 'evidence.kind');
+  const summary = assertSafeString(item.summary, 'evidence.summary', { maxLength: MAX_NOTE_LENGTH });
+  const recordedAt = item.recordedAt !== undefined ? parseIsoTimestamp(item.recordedAt, 'evidence.recordedAt').iso : null;
+  const amountCents = item.amountCents !== undefined && item.amountCents !== null
+   ? assertNonNegativeCents(item.amountCents, 'evidence.amountCents')
+   : null;
+  const referenceId = item.referenceId !== undefined && item.referenceId !== null
+   ? assertSafeString(item.referenceId, 'evidence.referenceId', { maxLength: MAX_ID_LENGTH })
+   : null;
+  const authoritative = item.authoritative === true;
+  const key = `${source}|${kind}|${referenceId ?? ''}|${recordedAt ?? ''}|${amountCents ?? ''}|${summary}`;
+  if (seen.has(key)) continue;
+  seen.add(key);
+  result.push({ source, kind, summary, recordedAt, amountCents, referenceId, authoritative });
+ }
+ return result;
+}
+
+function normalizeBenefit(raw, defaultOwnerId) {
+ if (!isPlainObject(raw)) throw Error('Invalid benefit record');
+ const id = assertSafeString(raw.id, 'benefit.id', { maxLength: MAX_ID_LENGTH });
+ const ownerId = raw.ownerId !== undefined ? normalizeToken(raw.ownerId, 'benefit.ownerId') : defaultOwnerId;
+ const accountIdentity = normalizeToken(raw.accountIdentity, 'benefit.accountIdentity');
+ const cardId = raw.cardId !== undefined ? assertSafeString(raw.cardId, 'benefit.cardId', { maxLength: MAX_ID_LENGTH }) : accountIdentity;
+ const cardLabel = assertSafeString(raw.cardLabel ?? cardId, 'benefit.cardLabel');
+ const provider = normalizeToken(raw.provider ?? raw.sourceId ?? 'unknown', 'benefit.provider');
+ const sourceId = normalizeToken(raw.sourceId ?? provider, 'benefit.sourceId');
+ const merchant = normalizeToken(raw.merchant, 'benefit.merchant');
+ const category = normalizeToken(raw.category ?? 'general', 'benefit.category');
+ const entitlementType = raw.entitlementType ?? ENTITLEMENT_TYPES.STATEMENT_CREDIT;
+ if (!VALID_ENTITLEMENT_TYPES.has(entitlementType)) throw Error('Invalid benefit.entitlementType');
+ const title = assertSafeString(raw.title, 'benefit.title');
+ const promotionTermsKey = normalizeToken(raw.promotionTermsKey ?? title, 'benefit.promotionTermsKey');
+ const totalValueCents = assertNonNegativeCents(raw.totalValueCents, 'benefit.totalValueCents');
+ const perOrderCapCents = raw.perOrderCapCents !== undefined && raw.perOrderCapCents !== null
+  ? assertNonNegativeCents(raw.perOrderCapCents, 'benefit.perOrderCapCents')
+  : null;
+ const minimumSpendCents = raw.minimumSpendCents !== undefined && raw.minimumSpendCents !== null
+  ? assertNonNegativeCents(raw.minimumSpendCents, 'benefit.minimumSpendCents')
+  : 0;
+ const cycleStart = parseIsoTimestamp(raw.cycleStart, 'benefit.cycleStart');
+ const cycleEnd = parseIsoTimestamp(raw.cycleEnd, 'benefit.cycleEnd');
+ const expiresAt = parseIsoTimestamp(raw.expiresAt ?? raw.cycleEnd, 'benefit.expiresAt');
+ if (cycleEnd.ms <= cycleStart.ms) throw Error('benefit.cycleEnd must be after benefit.cycleStart');
+ if (expiresAt.ms < cycleStart.ms) throw Error('benefit.expiresAt must not precede benefit.cycleStart');
+ const reportedStatus = raw.reportedStatus ?? null;
+ if (reportedStatus !== null && !VALID_STATUSES.has(reportedStatus)) throw Error('Invalid benefit.reportedStatus');
+ const reportedRedeemedCents = raw.reportedRedeemedCents !== undefined && raw.reportedRedeemedCents !== null
+  ? assertNonNegativeCents(raw.reportedRedeemedCents, 'benefit.reportedRedeemedCents')
+  : null;
+ const writeCapability = raw.writeCapability ?? CAPABILITY_STATES.MANUAL_ONLY;
+ if (!VALID_CAPABILITIES.has(writeCapability)) throw Error('Invalid benefit.writeCapability');
+ const dedupeKey = computeBenefitDedupeKey({
+  dedupeKey: raw.dedupeKey,
+  ownerId,
+  accountIdentity,
+  merchant,
+  entitlementType,
+  promotionTermsKey,
+  cycleStart: cycleStart.iso,
+  cycleEnd: cycleEnd.iso
+ });
+ const evidence = normalizeEvidenceList(raw.evidence, sourceId);
+ return {
+  id,
+  dedupeKey,
+  ownerId,
+  accountIdentity,
+  cardId,
+  cardLabel,
+  provider,
+  sourceId,
+  merchant,
+  category,
+  entitlementType,
+  title,
+  promotionTermsKey,
+  totalValueCents,
+  perOrderCapCents,
+  minimumSpendCents,
+  cycleStart: cycleStart.iso,
+  cycleStartMs: cycleStart.ms,
+  cycleEnd: cycleEnd.iso,
+  cycleEndMs: cycleEnd.ms,
+  expiresAt: expiresAt.iso,
+  expiresAtMs: expiresAt.ms,
+  reportedStatus,
+  reportedRedeemedCents,
+  writeCapability,
+  evidence
+ };
+}
+
+function normalizeReconciliation(raw) {
+ if (!isPlainObject(raw)) throw Error('Invalid reconciliation record');
+ const id = raw.id !== undefined ? assertSafeString(raw.id, 'reconciliation.id', { maxLength: MAX_ID_LENGTH }) : null;
+ const benefitId = raw.benefitId !== undefined && raw.benefitId !== null
+  ? assertSafeString(raw.benefitId, 'reconciliation.benefitId', { maxLength: MAX_ID_LENGTH })
+  : null;
+ const dedupeKey = raw.dedupeKey !== undefined && raw.dedupeKey !== null
+  ? normalizeToken(raw.dedupeKey, 'reconciliation.dedupeKey', 240)
+  : null;
+ if (!benefitId && !dedupeKey) throw Error('Reconciliation must reference benefitId or dedupeKey');
+ const status = raw.status ?? BENEFIT_STATUSES.UNVERIFIED;
+ if (!VALID_STATUSES.has(status)) throw Error('Invalid reconciliation.status');
+ const sourceId = normalizeToken(raw.sourceId ?? 'reconciliation', 'reconciliation.sourceId');
+ const redeemedCents = assertNonNegativeCents(raw.redeemedCents ?? 0, 'reconciliation.redeemedCents');
+ const pendingCents = assertNonNegativeCents(raw.pendingCents ?? 0, 'reconciliation.pendingCents');
+ const walletFundedCents = assertNonNegativeCents(raw.walletFundedCents ?? 0, 'reconciliation.walletFundedCents');
+ const missingCardCharge = raw.missingCardCharge === true;
+ const authoritative = raw.authoritative !== false;
+ const reconciledAt = raw.reconciledAt !== undefined && raw.reconciledAt !== null
+  ? parseIsoTimestamp(raw.reconciledAt, 'reconciliation.reconciledAt')
+  : null;
+ const referenceId = raw.referenceId !== undefined && raw.referenceId !== null
+  ? assertSafeString(raw.referenceId, 'reconciliation.referenceId', { maxLength: MAX_ID_LENGTH })
+  : null;
+ const redemptionEvents = [];
+ if (raw.redemptionEvents !== undefined) {
+  if (!Array.isArray(raw.redemptionEvents)) throw Error('Invalid reconciliation.redemptionEvents');
+  for (const ev of raw.redemptionEvents) {
+   if (!isPlainObject(ev)) throw Error('Invalid redemption event');
+   const evRef = assertSafeString(ev.referenceId, 'redemptionEvent.referenceId', { maxLength: MAX_ID_LENGTH });
+   const amountCents = assertNonNegativeCents(ev.amountCents, 'redemptionEvent.amountCents');
+   const pending = ev.pending === true;
+   const kind = normalizeToken(ev.kind ?? 'posted_credit', 'redemptionEvent.kind');
+   const postedAt = ev.postedAt !== undefined && ev.postedAt !== null
+    ? parseIsoTimestamp(ev.postedAt, 'redemptionEvent.postedAt').iso
+    : null;
+   redemptionEvents.push({ referenceId: evRef, amountCents, pending, kind, postedAt });
+  }
+ }
+ const evidence = normalizeEvidenceList(raw.evidence, sourceId);
+ return {
+  id,
+  benefitId,
+  dedupeKey,
+  status,
+  sourceId,
+  redeemedCents,
+  pendingCents,
+  walletFundedCents,
+  missingCardCharge,
+  authoritative,
+  reconciledAt: reconciledAt?.iso ?? null,
+  reconciledAtMs: reconciledAt?.ms ?? 0,
+  referenceId,
+  redemptionEvents,
+  evidence
+ };
+}
+
+function normalizeSources(sourcesInput, nowMs, defaultMaxAgeMs) {
+ const map = new Map();
+ if (sourcesInput === undefined) return map;
+ if (!Array.isArray(sourcesInput)) throw Error('Invalid sources list');
+ for (const raw of sourcesInput) {
+  if (!isPlainObject(raw)) throw Error('Invalid source record');
+  const sourceId = normalizeToken(raw.sourceId, 'source.sourceId');
+  const provider = normalizeToken(raw.provider ?? sourceId, 'source.provider');
+  const declaredState = raw.state ?? SOURCE_STATES.UNAVAILABLE;
+  if (!VALID_SOURCE_STATES.has(declaredState)) throw Error('Invalid source.state');
+  const maxAgeMs = raw.maxAgeMs !== undefined && raw.maxAgeMs !== null
+   ? assertNonNegativeCents(raw.maxAgeMs, 'source.maxAgeMs')
+   : defaultMaxAgeMs;
+  const lastSynced = raw.lastSyncedAt !== undefined && raw.lastSyncedAt !== null
+   ? parseIsoTimestamp(raw.lastSyncedAt, 'source.lastSyncedAt')
+   : null;
+  const ageMs = lastSynced ? Math.max(0, nowMs - lastSynced.ms) : null;
+  let freshnessState;
+  if (declaredState === SOURCE_STATES.UNAVAILABLE || declaredState === SOURCE_STATES.UNSUPPORTED) {
+   freshnessState = FRESHNESS_STATES.UNAVAILABLE;
+  } else if (declaredState === SOURCE_STATES.MANUAL_ONLY) {
+   freshnessState = FRESHNESS_STATES.MANUAL;
+  } else if (declaredState === SOURCE_STATES.STALE) {
+   freshnessState = FRESHNESS_STATES.STALE;
+  } else if (!lastSynced) {
+   freshnessState = FRESHNESS_STATES.UNAVAILABLE;
+  } else if (ageMs > maxAgeMs) {
+   freshnessState = FRESHNESS_STATES.STALE;
+  } else {
+   freshnessState = FRESHNESS_STATES.FRESH;
+  }
+  const caps = isPlainObject(raw.capabilities) ? raw.capabilities : {};
+  const readCap = caps.read ?? (declaredState === SOURCE_STATES.UNSUPPORTED ? CAPABILITY_STATES.UNSUPPORTED : declaredState === SOURCE_STATES.MANUAL_ONLY ? CAPABILITY_STATES.MANUAL_ONLY : CAPABILITY_STATES.SUPPORTED);
+  const writeCap = caps.write ?? CAPABILITY_STATES.MANUAL_ONLY;
+  if (!VALID_CAPABILITIES.has(readCap) || !VALID_CAPABILITIES.has(writeCap)) throw Error('Invalid source capabilities');
+  const reason = raw.reason !== undefined && raw.reason !== null
+   ? assertSafeString(raw.reason, 'source.reason', { maxLength: MAX_NOTE_LENGTH })
+   : null;
+  map.set(sourceId, {
+   sourceId,
+   provider,
+   declaredState,
+   freshnessState,
+   lastSyncedAt: lastSynced?.iso ?? null,
+   ageMs,
+   maxAgeMs,
+   capabilities: { read: readCap, write: writeCap },
+   reason
+  });
+ }
+ return map;
+}
+
+function normalizeProfile(profileInput) {
+ if (profileInput === undefined || profileInput === null) {
+  return { subscriptions: new Map(), habitMerchants: new Map(), habitCategories: new Set(), mutedMerchants: new Set(), mutedCategories: new Set() };
+ }
+ if (!isPlainObject(profileInput)) throw Error('Invalid spending profile');
+ const subscriptions = new Map();
+ if (profileInput.subscriptions !== undefined) {
+  if (!Array.isArray(profileInput.subscriptions)) throw Error('Invalid profile.subscriptions');
+  for (const item of profileInput.subscriptions) {
+   if (typeof item === 'string') {
+    subscriptions.set(normalizeToken(item, 'profile.subscription'), { active: true, monthlySpendCents: null });
+   } else if (isPlainObject(item)) {
+    const merchant = normalizeToken(item.merchant, 'profile.subscription.merchant');
+    const active = item.active !== false;
+    const monthlySpendCents = item.monthlySpendCents !== undefined && item.monthlySpendCents !== null
+     ? assertNonNegativeCents(item.monthlySpendCents, 'profile.subscription.monthlySpendCents')
+     : null;
+    if (active) subscriptions.set(merchant, { active: true, monthlySpendCents });
+   } else {
+    throw Error('Invalid profile.subscription');
+   }
+  }
+ }
+ const habitMerchants = new Map();
+ if (profileInput.habitMerchants !== undefined) {
+  if (!Array.isArray(profileInput.habitMerchants)) throw Error('Invalid profile.habitMerchants');
+  for (const item of profileInput.habitMerchants) {
+   if (typeof item === 'string') {
+    habitMerchants.set(normalizeToken(item, 'profile.habitMerchant'), { typicalSpendCents: null });
+   } else if (isPlainObject(item)) {
+    const merchant = normalizeToken(item.merchant, 'profile.habitMerchant.merchant');
+    const typicalSpendCents = item.typicalSpendCents !== undefined && item.typicalSpendCents !== null
+     ? assertNonNegativeCents(item.typicalSpendCents, 'profile.habitMerchant.typicalSpendCents')
+     : null;
+    habitMerchants.set(merchant, { typicalSpendCents });
+   } else {
+    throw Error('Invalid profile.habitMerchant');
+   }
+  }
+ }
+ const toTokenSet = (arr, field) => {
+  const out = new Set();
+  if (arr === undefined) return out;
+  if (!Array.isArray(arr)) throw Error(`Invalid ${field}`);
+  for (const item of arr) out.add(normalizeToken(item, field));
+  return out;
+ };
+ return {
+  subscriptions,
+  habitMerchants,
+  habitCategories: toTokenSet(profileInput.habitCategories, 'profile.habitCategories'),
+  mutedMerchants: toTokenSet(profileInput.mutedMerchants, 'profile.mutedMerchants'),
+  mutedCategories: toTokenSet(profileInput.mutedCategories, 'profile.mutedCategories')
+ };
+}
+
+function normalizeReminderConfig(configInput) {
+ if (configInput === undefined || configInput === null) return { ...REMINDER_DEFAULTS };
+ if (!isPlainObject(configInput)) throw Error('Invalid reminderConfig');
+ const enabled = configInput.enabled ?? REMINDER_DEFAULTS.enabled;
+ const daysBeforeExpiry = configInput.daysBeforeExpiry ?? REMINDER_DEFAULTS.daysBeforeExpiry;
+ const monthEndLeadDays = configInput.monthEndLeadDays ?? REMINDER_DEFAULTS.monthEndLeadDays;
+ const minRemainingValueCents = configInput.minRemainingValueCents ?? REMINDER_DEFAULTS.minRemainingValueCents;
+ const includeUnverified = configInput.includeUnverified ?? REMINDER_DEFAULTS.includeUnverified;
+ if (typeof enabled !== 'boolean' || typeof includeUnverified !== 'boolean') throw Error('Invalid reminderConfig flags');
+ if (!Number.isSafeInteger(daysBeforeExpiry) || daysBeforeExpiry < 1 || daysBeforeExpiry > 31) throw Error('Invalid reminderConfig.daysBeforeExpiry');
+ if (!Number.isSafeInteger(monthEndLeadDays) || monthEndLeadDays < 1 || monthEndLeadDays > 31) throw Error('Invalid reminderConfig.monthEndLeadDays');
+ assertNonNegativeCents(minRemainingValueCents, 'reminderConfig.minRemainingValueCents');
+ return { enabled, daysBeforeExpiry, monthEndLeadDays, minRemainingValueCents, includeUnverified };
+}
+
+function evaluateRelevance(benefit, profile) {
+ if (profile.mutedMerchants.has(benefit.merchant) || profile.mutedCategories.has(benefit.category)) {
+  return {
+   relevant: false,
+   score: 0,
+   reason: RELEVANCE_REASONS.MUTED_BY_USER,
+   recommendedAction: 'skip_do_not_spend',
+   requiresExtraSpend: false
+  };
+ }
+ const sub = profile.subscriptions.get(benefit.merchant);
+ if (sub) {
+  return {
+   relevant: true,
+   score: 100,
+   reason: RELEVANCE_REASONS.MATCHED_SUBSCRIPTION,
+   recommendedAction: 'verify_existing_subscription_credit',
+   requiresExtraSpend: false
+  };
+ }
+ const habit = profile.habitMerchants.get(benefit.merchant);
+ if (habit) {
+  const requiresExtraSpend = benefit.minimumSpendCents > benefit.totalValueCents &&
+   (habit.typicalSpendCents === null || habit.typicalSpendCents < benefit.minimumSpendCents);
+  if (requiresExtraSpend) {
+   return {
+    relevant: false,
+    score: 0,
+    reason: RELEVANCE_REASONS.REQUIRES_EXTRA_SPEND,
+    recommendedAction: 'skip_do_not_spend',
+    requiresExtraSpend: true
+   };
+  }
+  return {
+   relevant: true,
+   score: 80,
+   reason: RELEVANCE_REASONS.MATCHED_HABIT_MERCHANT,
+   recommendedAction: 'apply_to_normal_spend',
+   requiresExtraSpend: false
+  };
+ }
+ if (profile.habitCategories.has(benefit.category)) {
+  if (benefit.minimumSpendCents > benefit.totalValueCents) {
+   return {
+    relevant: false,
+    score: 0,
+    reason: RELEVANCE_REASONS.REQUIRES_EXTRA_SPEND,
+    recommendedAction: 'skip_do_not_spend',
+    requiresExtraSpend: true
+   };
+  }
+  return {
+   relevant: true,
+   score: 60,
+   reason: RELEVANCE_REASONS.MATCHED_HABIT_CATEGORY,
+   recommendedAction: 'apply_to_normal_spend',
+   requiresExtraSpend: false
+  };
+ }
+ return {
+  relevant: false,
+  score: 0,
+  reason: RELEVANCE_REASONS.NON_HABIT_NO_UNNECESSARY_SPEND,
+  recommendedAction: 'skip_do_not_spend',
+  requiresExtraSpend: true
+ };
+}
+
+function evaluateBenefitFreshness(sourceIds, sourcesMap, manualConfirmation, nowMs, defaultMaxAgeMs) {
+ const linked = [];
+ const degradedSources = [];
+ let latestSyncIso = null;
+ let latestSyncMs = -1;
+ let anyFresh = false;
+ let anyStale = false;
+ let anyManual = false;
+ for (const sid of sourceIds) {
+  const src = sourcesMap.get(sid);
+  if (!src) {
+   degradedSources.push(sid);
+   linked.push({ sourceId: sid, freshnessState: FRESHNESS_STATES.UNAVAILABLE, lastSyncedAt: null, reason: 'Source status not reported' });
+   continue;
+  }
+  linked.push({ sourceId: src.sourceId, freshnessState: src.freshnessState, lastSyncedAt: src.lastSyncedAt, reason: src.reason });
+  if (src.lastSyncedAt) {
+   const ms = Date.parse(src.lastSyncedAt);
+   if (ms > latestSyncMs) {
+    latestSyncMs = ms;
+    latestSyncIso = src.lastSyncedAt;
+   }
+  }
+  if (src.freshnessState === FRESHNESS_STATES.FRESH) anyFresh = true;
+  else if (src.freshnessState === FRESHNESS_STATES.STALE) {
+   anyStale = true;
+   degradedSources.push(sid);
+  } else if (src.freshnessState === FRESHNESS_STATES.MANUAL) {
+   anyManual = true;
+  } else {
+   degradedSources.push(sid);
+  }
+ }
+ const manualFresh = manualConfirmation ? (nowMs - Date.parse(manualConfirmation.confirmedAt)) <= defaultMaxAgeMs : false;
+ let state;
+ if (anyFresh) state = FRESHNESS_STATES.FRESH;
+ else if (manualFresh) state = FRESHNESS_STATES.MANUAL;
+ else if (anyStale) state = FRESHNESS_STATES.STALE;
+ else if (anyManual) state = FRESHNESS_STATES.MANUAL;
+ else state = FRESHNESS_STATES.UNAVAILABLE;
+ return {
+  state,
+  lastSyncedAt: latestSyncIso,
+  manualConfirmedAt: manualConfirmation?.confirmedAt ?? null,
+  manualFresh,
+  degradedSources,
+  sources: linked
+ };
+}
+
+function aggregateReconciliations(recs, totalValueCents) {
+ const eventMap = new Map();
+ const summaryBySource = new Map();
+ const distinctRecIds = new Set();
+ let pendingValueCents = 0;
+ let walletFundedValueCents = 0;
+ let missingCardCharge = false;
+ let anyVerifiedRedeemed = false;
+ let anyVerifiedUnused = false;
+ let anyLikelyUnused = false;
+ let hasAuthoritativeRec = false;
+ const evidence = [];
+ const sourceIds = new Set();
+
+ for (const rec of recs) {
+  sourceIds.add(rec.sourceId);
+  if (rec.authoritative) hasAuthoritativeRec = true;
+  if (rec.missingCardCharge) missingCardCharge = true;
+  if (rec.status === BENEFIT_STATUSES.VERIFIED_REDEEMED) anyVerifiedRedeemed = true;
+  if (rec.status === BENEFIT_STATUSES.VERIFIED_UNUSED) anyVerifiedUnused = true;
+  if (rec.status === BENEFIT_STATUSES.LIKELY_UNUSED) anyLikelyUnused = true;
+  for (const ev of rec.evidence) evidence.push(ev);
+
+  if (rec.redemptionEvents.length > 0) {
+   for (const ev of rec.redemptionEvents) {
+    if (eventMap.has(ev.referenceId)) continue;
+    eventMap.set(ev.referenceId, ev);
+   }
+  } else {
+   const dedupeToken = rec.referenceId ?? rec.id;
+   if (dedupeToken) {
+    if (distinctRecIds.has(dedupeToken)) continue;
+    distinctRecIds.add(dedupeToken);
+    const prev = summaryBySource.get(`ref:${dedupeToken}`);
+    if (!prev) {
+     summaryBySource.set(`ref:${dedupeToken}`, {
+      redeemedCents: rec.redeemedCents,
+      pendingCents: rec.pendingCents,
+      walletFundedCents: rec.walletFundedCents,
+      reconciledAtMs: rec.reconciledAtMs
+     });
+    }
+   } else {
+    const prev = summaryBySource.get(`src:${rec.sourceId}`);
+    if (!prev || rec.reconciledAtMs >= prev.reconciledAtMs) {
+     summaryBySource.set(`src:${rec.sourceId}`, {
+      redeemedCents: rec.redeemedCents,
+      pendingCents: rec.pendingCents,
+      walletFundedCents: rec.walletFundedCents,
+      reconciledAtMs: rec.reconciledAtMs
+     });
+    }
+   }
+  }
+ }
+
+ let redeemedValueCents = 0;
+ let latestVerifiedRedeemedAtMs = 0;
+ for (const rec of recs) {
+  if (rec.status === BENEFIT_STATUSES.VERIFIED_REDEEMED && rec.authoritative && rec.reconciledAtMs > latestVerifiedRedeemedAtMs) {
+   latestVerifiedRedeemedAtMs = rec.reconciledAtMs;
+  }
+ }
+ for (const ev of eventMap.values()) {
+  if (ev.pending) pendingValueCents += ev.amountCents;
+  else {
+   redeemedValueCents += ev.amountCents;
+   if (ev.kind.includes('wallet')) walletFundedValueCents += ev.amountCents;
+  }
+ }
+ for (const entry of summaryBySource.values()) {
+  redeemedValueCents += Math.max(entry.redeemedCents, entry.walletFundedCents);
+  pendingValueCents += entry.pendingCents;
+  walletFundedValueCents += entry.walletFundedCents;
+ }
+ redeemedValueCents = Math.min(totalValueCents, redeemedValueCents);
+ return {
+  redeemedValueCents,
+  pendingValueCents,
+  walletFundedValueCents,
+  missingCardCharge,
+  anyVerifiedRedeemed,
+  anyVerifiedUnused,
+  anyLikelyUnused,
+  hasAuthoritativeRec,
+  latestVerifiedRedeemedAtMs,
+  evidence,
+  sourceIds
+ };
+}
+
+function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs, defaultMaxAgeMs) {
+ const recSummary = aggregateReconciliations(recs, group.totalValueCents);
+ const allSourceIds = new Set([...group.sourceIds, ...recSummary.sourceIds]);
+ const freshness = evaluateBenefitFreshness(allSourceIds, sourcesMap, manualConfirmation, nowMs, defaultMaxAgeMs);
+
+ const combinedEvidence = normalizeEvidenceList([
+  ...group.evidence,
+  ...recSummary.evidence,
+  ...(manualConfirmation
+   ? [{
+    source: 'manual',
+    kind: 'manual_confirmation',
+    recordedAt: manualConfirmation.confirmedAt,
+    summary: manualConfirmation.note || `Manual confirmation: ${manualConfirmation.status}`,
+    amountCents: manualConfirmation.redeemedValueCents,
+    referenceId: manualConfirmation.confirmationId,
+    authoritative: true
+   }]
+   : [])
+ ], group.provider);
+
+ const hasAutomatedFreshSource = freshness.sources.some(s => s.freshnessState === FRESHNESS_STATES.FRESH);
+ const hasAuthoritativeUnusedSource = recSummary.anyVerifiedUnused && recSummary.hasAuthoritativeRec && !recSummary.missingCardCharge;
+ const trackerReportedUnused = group.reportedStatuses.has(BENEFIT_STATUSES.VERIFIED_UNUSED) ||
+  group.reportedStatuses.has(BENEFIT_STATUSES.LIKELY_UNUSED);
+ const trackerReportedRedeemed = group.reportedStatuses.has(BENEFIT_STATUSES.VERIFIED_REDEEMED);
+
+ let redeemedValueCents = recSummary.redeemedValueCents;
+ if (redeemedValueCents === 0 && group.reportedRedeemedCents !== null && hasAutomatedFreshSource) {
+  redeemedValueCents = Math.min(group.totalValueCents, group.reportedRedeemedCents);
+ }
+
+ let status;
+ let confidence;
+ let remainingValueConfidence;
+ let manualFallbackRequired = false;
+ let statusReason;
+
+ const manualConfirmedAtMs = manualConfirmation ? Date.parse(manualConfirmation.confirmedAt) : 0;
+ const newerAuthoritativeRedemption = recSummary.anyVerifiedRedeemed && recSummary.latestVerifiedRedeemedAtMs > manualConfirmedAtMs;
+
+ if (manualConfirmation && !newerAuthoritativeRedemption) {
+  if (manualConfirmation.status === BENEFIT_STATUSES.VERIFIED_REDEEMED) {
+   status = BENEFIT_STATUSES.VERIFIED_REDEEMED;
+   redeemedValueCents = group.totalValueCents;
+   confidence = CONFIDENCE_LEVELS.HIGH;
+   remainingValueConfidence = 'verified';
+   statusReason = 'Confirmed redeemed by owner';
+  } else if (freshness.manualFresh) {
+   status = BENEFIT_STATUSES.VERIFIED_UNUSED;
+   redeemedValueCents = Math.min(group.totalValueCents, manualConfirmation.redeemedValueCents ?? redeemedValueCents);
+   confidence = CONFIDENCE_LEVELS.HIGH;
+   remainingValueConfidence = 'verified';
+   statusReason = 'Confirmed unused by owner';
+  } else {
+   status = BENEFIT_STATUSES.UNVERIFIED;
+   confidence = CONFIDENCE_LEVELS.LOW;
+   remainingValueConfidence = 'unverified';
+   manualFallbackRequired = true;
+   statusReason = 'Manual confirmation is stale; re-confirmation required';
+  }
+ } else if (
+  recSummary.anyVerifiedRedeemed ||
+  (group.totalValueCents > 0 && redeemedValueCents >= group.totalValueCents) ||
+  (trackerReportedRedeemed && hasAutomatedFreshSource && !recSummary.anyVerifiedUnused)
+ ) {
+  status = BENEFIT_STATUSES.VERIFIED_REDEEMED;
+  redeemedValueCents = group.totalValueCents;
+  confidence = CONFIDENCE_LEVELS.HIGH;
+  remainingValueConfidence = 'verified';
+  statusReason = recSummary.walletFundedValueCents > 0
+   ? 'Verified redeemed via wallet/promotional balance'
+   : 'Verified redeemed via posted transaction or authoritative source';
+ } else if (recSummary.missingCardCharge && !hasAuthoritativeUnusedSource) {
+  status = BENEFIT_STATUSES.UNVERIFIED;
+  confidence = CONFIDENCE_LEVELS.LOW;
+  remainingValueConfidence = 'unverified';
+  manualFallbackRequired = true;
+  statusReason = 'Absent card charge does not prove unused; wallet or promo funding may apply';
+ } else if (!hasAutomatedFreshSource) {
+  status = BENEFIT_STATUSES.UNVERIFIED;
+  confidence = freshness.state === FRESHNESS_STATES.STALE ? CONFIDENCE_LEVELS.LOW : CONFIDENCE_LEVELS.NONE;
+  remainingValueConfidence = 'unverified';
+  manualFallbackRequired = true;
+  statusReason = freshness.state === FRESHNESS_STATES.STALE
+   ? 'Connected source is stale; manual check required'
+   : 'Source unavailable or manual-only; manual confirmation required';
+ } else if (
+  hasAuthoritativeUnusedSource ||
+  (group.reportedStatuses.has(BENEFIT_STATUSES.VERIFIED_UNUSED) && !recSummary.anyLikelyUnused && !recSummary.missingCardCharge && recSummary.pendingValueCents === 0)
+ ) {
+  status = BENEFIT_STATUSES.VERIFIED_UNUSED;
+  confidence = CONFIDENCE_LEVELS.HIGH;
+  remainingValueConfidence = 'verified';
+  statusReason = 'Verified unused by fresh authoritative source';
+ } else if (recSummary.anyLikelyUnused || group.reportedStatuses.has(BENEFIT_STATUSES.LIKELY_UNUSED) || recSummary.pendingValueCents > 0) {
+  status = BENEFIT_STATUSES.LIKELY_UNUSED;
+  confidence = CONFIDENCE_LEVELS.MEDIUM;
+  remainingValueConfidence = 'estimated';
+  statusReason = recSummary.pendingValueCents > 0
+   ? 'Pending charge/credit observed; awaiting posted settlement'
+   : 'Fresh source shows no redemption yet';
+ } else {
+  status = BENEFIT_STATUSES.UNVERIFIED;
+  confidence = CONFIDENCE_LEVELS.LOW;
+  remainingValueConfidence = 'unverified';
+  manualFallbackRequired = true;
+  statusReason = 'Insufficient evidence to confirm redemption status';
+ }
+
+ const remainingValueCents = status === BENEFIT_STATUSES.VERIFIED_REDEEMED
+  ? 0
+  : Math.max(0, group.totalValueCents - redeemedValueCents);
+
+ const syncDrift = (status === BENEFIT_STATUSES.VERIFIED_REDEEMED && trackerReportedUnused) ||
+  (status === BENEFIT_STATUSES.VERIFIED_UNUSED && trackerReportedRedeemed);
+
+ let effectiveWriteCapability = group.writeCapability;
+ for (const sid of allSourceIds) {
+  const src = sourcesMap.get(sid);
+  if (src && CAPABILITY_RANK[src.capabilities.write] > CAPABILITY_RANK[effectiveWriteCapability]) {
+   effectiveWriteCapability = src.capabilities.write;
+  }
+ }
+
+ return {
+  dedupeKey: group.dedupeKey,
+  ownerId: group.ownerId,
+  accountIdentity: group.accountIdentity,
+  cardId: group.cardId,
+  cardLabel: group.cardLabel,
+  provider: group.provider,
+  sourceIds: [...allSourceIds].sort(),
+  mergedRecordIds: [...group.recordIds].sort(),
+  duplicateCount: Math.max(0, group.recordIds.size - 1),
+  merchant: group.merchant,
+  category: group.category,
+  entitlementType: group.entitlementType,
+  title: group.title,
+  promotionTermsKey: group.promotionTermsKey,
+  totalValueCents: group.totalValueCents,
+  redeemedValueCents,
+  remainingValueCents,
+  pendingValueCents: recSummary.pendingValueCents,
+  walletFundedValueCents: recSummary.walletFundedValueCents,
+  perOrderCapCents: group.perOrderCapCents,
+  minimumSpendCents: group.minimumSpendCents,
+  cycleStart: group.cycleStart,
+  cycleEnd: group.cycleEnd,
+  expiresAt: group.expiresAt,
+  expiresAtMs: group.expiresAtMs,
+  status,
+  confidence,
+  remainingValueConfidence,
+  statusReason,
+  manualFallbackRequired,
+  syncDrift,
+  valueDiscrepancy: group.valueDiscrepancy,
+  writeCapability: effectiveWriteCapability,
+  freshness,
+  evidence: combinedEvidence
+ };
+}
+
+function buildManualWriteSteps(benefit, targetProvider, targetStatus) {
+ return [
+  `Open ${targetProvider} directly using your own session (no credentials are stored or automated here).`,
+  `Locate "${benefit.title}" on ${benefit.cardLabel} for cycle ending ${benefit.cycleEnd}.`,
+  `Update its redemption status to "${targetStatus}" manually or record a manual confirmation in Family Hub.`
+ ];
+}
+
+export function createInMemoryBenefitStores() {
+ const confirmations = new Map();
+ const reminders = new Map();
+ const writes = new Map();
+ return Object.freeze({
+  confirmationStore: Object.freeze({
+   async list(ownerId) {
+    const out = [];
+    for (const rec of confirmations.values()) {
+     if (rec.ownerId === ownerId) out.push(rec);
+    }
+    return out;
+   },
+   async getByConfirmationId(ownerId, confirmationId) {
+    return confirmations.get(`${ownerId}:${confirmationId}`) ?? null;
+   },
+   async save(ownerId, record) {
+    confirmations.set(`${ownerId}:${record.confirmationId}`, record);
+    return record;
+   }
+  }),
+  reminderStore: Object.freeze({
+   async reserve(key, record) {
+    const existing = reminders.get(key);
+    if (existing && (existing.state === 'reserved' || existing.state === 'delivered')) {
+     return { reserved: false, existing };
+    }
+    const next = { ...record, state: 'reserved' };
+    reminders.set(key, next);
+    return { reserved: true, record: next };
+   },
+   async markDelivered(key, meta) {
+    const existing = reminders.get(key);
+    if (!existing) return;
+    reminders.set(key, { ...existing, state: 'delivered', deliveredAt: meta.deliveredAt });
+   },
+   async markFailed(key, reason) {
+    const existing = reminders.get(key);
+    if (!existing) return;
+    reminders.set(key, { ...existing, state: 'failed', lastError: reason });
+   },
+   async get(key) {
+    return reminders.get(key) ?? null;
+   }
+  }),
+  writeStore: Object.freeze({
+   async get(requestId) {
+    return writes.get(requestId) ?? null;
+   },
+   async save(requestId, record) {
+    writes.set(requestId, record);
+    return record;
+   }
+  })
+ });
+}
+
+export function createBenefitsDashboard(options = {}) {
+ if (!isPlainObject(options)) throw Error('Invalid benefits dashboard configuration');
+ const {
+  enabled = false,
+  resolveActor,
+  authorizeRead,
+  loadSnapshot,
+  confirmationStore,
+  reminderStore,
+  reminderSink,
+  writeStore,
+  writeProvider,
+  verifyConsent,
+  now = () => Date.now(),
+  defaultFreshnessMaxAgeMs = DEFAULT_FRESHNESS_MAX_AGE_MS,
+  onEvent
+ } = options;
+
+ if (typeof enabled !== 'boolean') throw Error('Invalid benefits dashboard configuration: enabled must be boolean');
+ if (!enabled) {
+  const disabledResult = deepFreeze({
+   ok: false,
+   status: 503,
+   code: 'benefits_dashboard_disabled',
+   error: 'Benefits dashboard is disabled'
+  });
+  return Object.freeze({
+   enabled: false,
+   async getDashboard() { return disabledResult; },
+   async planExpiryReminders() { return disabledResult; },
+   async dispatchExpiryReminders() { return disabledResult; },
+   async confirmBenefit() { return disabledResult; },
+   async requestWriteAction() { return disabledResult; }
+  });
+ }
+
+ if (typeof resolveActor !== 'function') throw Error('Invalid benefits dashboard configuration: resolveActor required');
+ if (authorizeRead !== undefined && typeof authorizeRead !== 'function') throw Error('Invalid authorizeRead');
+ if (loadSnapshot !== undefined && typeof loadSnapshot !== 'function') throw Error('Invalid loadSnapshot');
+ if (reminderSink !== undefined && typeof reminderSink !== 'function') throw Error('Invalid reminderSink');
+ if (writeProvider !== undefined && typeof writeProvider !== 'function') throw Error('Invalid writeProvider');
+ if (verifyConsent !== undefined && typeof verifyConsent !== 'function') throw Error('Invalid verifyConsent');
+ if (typeof now !== 'function') throw Error('Invalid now clock');
+ assertNonNegativeCents(defaultFreshnessMaxAgeMs, 'defaultFreshnessMaxAgeMs');
+
+ const defaultStores = createInMemoryBenefitStores();
+ const confirmations = confirmationStore ?? defaultStores.confirmationStore;
+ const reminders = reminderStore ?? defaultStores.reminderStore;
+ const writes = writeStore ?? defaultStores.writeStore;
+ const inFlightConfirmations = new Map();
+ const inFlightReminders = new Map();
+ const inFlightWrites = new Map();
+
+ async function authenticate(session, { requireOwner = false, targetOwnerId } = {}) {
+  let actor;
+  try {
+   actor = await resolveActor(session);
+  } catch {
+   emitSafe(onEvent, { type: 'benefits.auth_error' });
+   return { ok: false, status: 403, code: 'authorization_denied', error: 'Authorization denied' };
+  }
+  if (!isPlainObject(actor) || typeof actor.id !== 'string' || !actor.id.trim() || typeof actor.role !== 'string' || actor.active === false) {
+   emitSafe(onEvent, { type: 'benefits.auth_denied', reason: 'invalid_actor' });
+   return { ok: false, status: 403, code: 'authorization_denied', error: 'Authorization denied' };
+  }
+  const actorId = actor.id.trim().toLowerCase();
+  const effectiveOwnerId = targetOwnerId ? targetOwnerId.trim().toLowerCase() : actorId;
+
+  if (requireOwner) {
+   if (actor.role !== 'owner' || effectiveOwnerId !== actorId) {
+    emitSafe(onEvent, { type: 'benefits.auth_denied', reason: 'owner_required', role: actor.role });
+    return { ok: false, status: 403, code: 'owner_authorization_required', error: 'Owner authorization required' };
+   }
+   return { ok: true, actor: { id: actorId, role: actor.role }, ownerId: effectiveOwnerId };
+  }
+
+  if (actor.role === 'owner') {
+   return { ok: true, actor: { id: actorId, role: actor.role }, ownerId: effectiveOwnerId };
+  }
+  if (actor.role === 'child' || effectiveOwnerId !== actorId || typeof authorizeRead !== 'function') {
+   emitSafe(onEvent, { type: 'benefits.auth_denied', reason: 'member_read_denied', role: actor.role });
+   return { ok: false, status: 403, code: 'authorization_denied', error: 'Authorization denied' };
+  }
+  let allowed = false;
+  try {
+   allowed = (await authorizeRead(Object.freeze({ id: actorId, role: actor.role }), Object.freeze({ ownerId: effectiveOwnerId }))) === true;
+  } catch {
+   allowed = false;
+  }
+  if (!allowed) {
+   emitSafe(onEvent, { type: 'benefits.auth_denied', reason: 'policy_denied', role: actor.role });
+   return { ok: false, status: 403, code: 'authorization_denied', error: 'Authorization denied' };
+  }
+  return { ok: true, actor: { id: actorId, role: actor.role }, ownerId: effectiveOwnerId };
+ }
+
+ async function validateExplicitConsent(actor, expected, consent, nowMs) {
+  if (!isPlainObject(consent) || consent.approved !== true) {
+   return { ok: false, status: 403, code: 'explicit_consent_required', error: 'Explicit user consent is required for this action' };
+  }
+  let requestId, expiresAt;
+  try {
+   requestId = assertSafeString(consent.requestId, 'consent.requestId', { maxLength: MAX_ID_LENGTH });
+   expiresAt = parseIsoTimestamp(consent.expiresAt, 'consent.expiresAt');
+  } catch {
+   return { ok: false, status: 400, code: 'invalid_consent', error: 'Invalid consent payload' };
+  }
+  if (expiresAt.ms <= nowMs) {
+   return { ok: false, status: 403, code: 'consent_expired', error: 'User consent has expired' };
+  }
+  const consentActorId = typeof consent.actorId === 'string' ? consent.actorId.trim().toLowerCase() : '';
+  const consentDedupeKey = typeof consent.benefitDedupeKey === 'string' ? consent.benefitDedupeKey.trim().toLowerCase() : '';
+  const consentProvider = typeof consent.targetProvider === 'string' ? consent.targetProvider.trim().toLowerCase() : '';
+  if (
+   consentActorId !== actor.id ||
+   consent.action !== expected.action ||
+   consentDedupeKey !== expected.benefitDedupeKey ||
+   consentProvider !== expected.targetProvider ||
+   consent.targetStatus !== expected.targetStatus
+  ) {
+   return { ok: false, status: 403, code: 'consent_scope_mismatch', error: 'Consent does not match the requested write action' };
+  }
+  if (typeof verifyConsent === 'function') {
+   let verified = false;
+   try {
+    verified = (await verifyConsent(actor, expected.action, Object.freeze({ ...expected }), Object.freeze({ ...consent }))) === true;
+   } catch {
+    verified = false;
+   }
+   if (!verified) {
+    return { ok: false, status: 403, code: 'consent_verification_failed', error: 'Consent verification failed' };
+   }
+  }
+  return { ok: true, requestId, expiresAt: expiresAt.iso };
+ }
+
+ async function buildDashboardView(actor, ownerId, input) {
+  const nowMs = now();
+  if (!Number.isFinite(nowMs)) throw Error('Invalid clock timestamp');
+  if (input !== undefined && !isPlainObject(input)) throw Error('Invalid dashboard input');
+  let snapshot = input;
+  if ((input === undefined || input.benefits === undefined) && typeof loadSnapshot === 'function') {
+   const loaded = await loadSnapshot(Object.freeze({ ...actor }), Object.freeze({ ownerId }));
+   snapshot = { ...(isPlainObject(loaded) ? loaded : {}), ...(isPlainObject(input) ? input : {}) };
+  }
+  if (!isPlainObject(snapshot)) throw Error('Invalid dashboard input');
+  if (!Array.isArray(snapshot.benefits)) throw Error('Invalid benefits array');
+  if (snapshot.reconciliations !== undefined && !Array.isArray(snapshot.reconciliations)) throw Error('Invalid reconciliations array');
+
+  const sourcesMap = normalizeSources(snapshot.sources, nowMs, defaultFreshnessMaxAgeMs);
+  const profile = normalizeProfile(snapshot.profile);
+
+  // Deduplicate benefits for this ownerId only (strict per-owner isolation).
+  const groups = new Map();
+  const benefitIdToDedupeKey = new Map();
+  let duplicateRecordsCollapsed = 0;
+
+  for (const rawBenefit of snapshot.benefits) {
+   const b = normalizeBenefit(rawBenefit, ownerId);
+   if (b.ownerId !== ownerId) continue;
+   benefitIdToDedupeKey.set(b.id, b.dedupeKey);
+   const existing = groups.get(b.dedupeKey);
+   if (!existing) {
+    const reportedStatuses = new Set();
+    if (b.reportedStatus) reportedStatuses.add(b.reportedStatus);
+    groups.set(b.dedupeKey, {
+     dedupeKey: b.dedupeKey,
+     ownerId: b.ownerId,
+     accountIdentity: b.accountIdentity,
+     cardId: b.cardId,
+     cardLabel: b.cardLabel,
+     provider: b.provider,
+     sourceIds: new Set([b.sourceId]),
+     recordIds: new Set([b.id]),
+     merchant: b.merchant,
+     category: b.category,
+     entitlementType: b.entitlementType,
+     title: b.title,
+     promotionTermsKey: b.promotionTermsKey,
+     totalValueCents: b.totalValueCents,
+     perOrderCapCents: b.perOrderCapCents,
+     minimumSpendCents: b.minimumSpendCents,
+     cycleStart: b.cycleStart,
+     cycleEnd: b.cycleEnd,
+     expiresAt: b.expiresAt,
+     expiresAtMs: b.expiresAtMs,
+     reportedStatuses,
+     reportedRedeemedCents: b.reportedRedeemedCents,
+     writeCapability: b.writeCapability,
+     valueDiscrepancy: false,
+     evidence: [...b.evidence]
+    });
+   } else {
+    duplicateRecordsCollapsed++;
+    existing.recordIds.add(b.id);
+    existing.sourceIds.add(b.sourceId);
+    if (b.reportedStatus) existing.reportedStatuses.add(b.reportedStatus);
+    if (b.totalValueCents !== existing.totalValueCents) {
+     existing.valueDiscrepancy = true;
+     existing.totalValueCents = Math.max(existing.totalValueCents, b.totalValueCents);
+    }
+    if (b.reportedRedeemedCents !== null) {
+     existing.reportedRedeemedCents = existing.reportedRedeemedCents === null
+      ? b.reportedRedeemedCents
+      : Math.max(existing.reportedRedeemedCents, b.reportedRedeemedCents);
+    }
+    if (CAPABILITY_RANK[b.writeCapability] > CAPABILITY_RANK[existing.writeCapability]) {
+     existing.writeCapability = b.writeCapability;
+    }
+    if (b.expiresAtMs < existing.expiresAtMs) {
+     existing.expiresAt = b.expiresAt;
+     existing.expiresAtMs = b.expiresAtMs;
+    }
+    for (const ev of b.evidence) existing.evidence.push(ev);
+   }
+  }
+
+  // Group reconciliations by canonical dedupeKey.
+  const recsByKey = new Map();
+  for (const rawRec of snapshot.reconciliations ?? []) {
+   const rec = normalizeReconciliation(rawRec);
+   const key = rec.dedupeKey ?? (rec.benefitId ? benefitIdToDedupeKey.get(rec.benefitId) : null);
+   if (!key || !groups.has(key)) continue;
+   if (!recsByKey.has(key)) recsByKey.set(key, []);
+   recsByKey.get(key).push(rec);
+  }
+
+  // Load latest stored manual confirmation per benefit for this owner.
+  const storedConfirmations = await confirmations.list(ownerId);
+  const manualByKey = new Map();
+  for (const conf of storedConfirmations ?? []) {
+   if (!conf || conf.ownerId !== ownerId) continue;
+   const prev = manualByKey.get(conf.benefitDedupeKey);
+   if (!prev || Date.parse(conf.confirmedAt) >= Date.parse(prev.confirmedAt)) {
+    manualByKey.set(conf.benefitDedupeKey, conf);
+   }
+  }
+
+  const relevantBenefits = [];
+  const excludedBenefits = [];
+  const byStatus = {
+   [BENEFIT_STATUSES.VERIFIED_REDEEMED]: 0,
+   [BENEFIT_STATUSES.VERIFIED_UNUSED]: 0,
+   [BENEFIT_STATUSES.LIKELY_UNUSED]: 0,
+   [BENEFIT_STATUSES.UNVERIFIED]: 0
+  };
+  let verifiedRemainingValueCents = 0;
+  let likelyRemainingValueCents = 0;
+  let unverifiedValueCents = 0;
+  let redeemedValueCents = 0;
+  let excludedIrrelevantValueCents = 0;
+  let manualActionRequiredCount = 0;
+  let syncDriftCount = 0;
+
+  for (const group of groups.values()) {
+   const resolved = resolveBenefitState(
+    group,
+    recsByKey.get(group.dedupeKey) ?? [],
+    sourcesMap,
+    manualByKey.get(group.dedupeKey) ?? null,
+    nowMs,
+    defaultFreshnessMaxAgeMs
+   );
+   const relevance = evaluateRelevance(resolved, profile);
+   const { expiresAtMs: _ignored, ...publicBenefit } = resolved;
+   const item = { ...publicBenefit, relevance };
+
+   if (relevance.relevant) {
+    relevantBenefits.push(item);
+    byStatus[item.status]++;
+    redeemedValueCents += item.redeemedValueCents;
+    if (item.status === BENEFIT_STATUSES.VERIFIED_UNUSED) verifiedRemainingValueCents += item.remainingValueCents;
+    else if (item.status === BENEFIT_STATUSES.LIKELY_UNUSED) likelyRemainingValueCents += item.remainingValueCents;
+    else if (item.status === BENEFIT_STATUSES.UNVERIFIED) unverifiedValueCents += item.remainingValueCents;
+    if (item.manualFallbackRequired) manualActionRequiredCount++;
+    if (item.syncDrift) syncDriftCount++;
+   } else {
+    excludedBenefits.push(item);
+    excludedIrrelevantValueCents += item.remainingValueCents;
+   }
+  }
+
+  relevantBenefits.sort((a, b) => {
+   const rankDiff = STATUS_SORT_RANK[a.status] - STATUS_SORT_RANK[b.status];
+   if (rankDiff !== 0) return rankDiff;
+   const scoreDiff = b.relevance.score - a.relevance.score;
+   if (scoreDiff !== 0) return scoreDiff;
+   const expDiff = Date.parse(a.expiresAt) - Date.parse(b.expiresAt);
+   if (expDiff !== 0) return expDiff;
+   const valDiff = b.remainingValueCents - a.remainingValueCents;
+   if (valDiff !== 0) return valDiff;
+   return a.dedupeKey.localeCompare(b.dedupeKey);
+  });
+  excludedBenefits.sort((a, b) => a.dedupeKey.localeCompare(b.dedupeKey));
+
+  const sources = [...sourcesMap.values()].sort((a, b) => a.sourceId.localeCompare(b.sourceId));
+  const staleSourceCount = sources.filter(s => s.freshnessState === FRESHNESS_STATES.STALE).length;
+  const unavailableSourceCount = sources.filter(s => s.freshnessState === FRESHNESS_STATES.UNAVAILABLE).length;
+
+  return {
+   nowMs,
+   view: {
+    ok: true,
+    generatedAt: new Date(nowMs).toISOString(),
+    ownerId,
+    relevantBenefits,
+    excludedBenefits,
+    sources,
+    summary: {
+     totalRelevantCount: relevantBenefits.length,
+     excludedCount: excludedBenefits.length,
+     duplicateRecordsCollapsed,
+     byStatus,
+     verifiedRemainingValueCents,
+     likelyRemainingValueCents,
+     actionableRemainingValueCents: verifiedRemainingValueCents + likelyRemainingValueCents,
+     unverifiedValueCents,
+     redeemedValueCents,
+     excludedIrrelevantValueCents,
+     manualActionRequiredCount,
+     staleSourceCount,
+     unavailableSourceCount,
+     syncDriftCount
+    }
+   }
+  };
+ }
+
+ function buildReminderPlan(view, nowMs, reminderConfigInput) {
+  const cfg = normalizeReminderConfig(reminderConfigInput);
+  if (!cfg.enabled) {
+   return { ok: true, enabled: false, reminders: [], skipped: [] };
+  }
+  const nowDate = new Date(nowMs);
+  const monthEndMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth() + 1, 0, 23, 59, 59, 999);
+  const msToMonthEnd = monthEndMs - nowMs;
+  const inMonthEndWindow = msToMonthEnd >= 0 && msToMonthEnd <= cfg.monthEndLeadDays * DAY_MS;
+
+  const remindersOut = [];
+  const skipped = [];
+
+  for (const benefit of view.relevantBenefits) {
+   const expiresAtMs = Date.parse(benefit.expiresAt);
+   const msRemaining = expiresAtMs - nowMs;
+   if (benefit.status === BENEFIT_STATUSES.VERIFIED_REDEEMED || benefit.remainingValueCents === 0) {
+    skipped.push({ dedupeKey: benefit.dedupeKey, reason: 'already_redeemed' });
+    continue;
+   }
+   if (msRemaining <= 0) {
+    skipped.push({ dedupeKey: benefit.dedupeKey, reason: 'already_expired' });
+    continue;
+   }
+   if (benefit.status === BENEFIT_STATUSES.UNVERIFIED && !cfg.includeUnverified) {
+    skipped.push({ dedupeKey: benefit.dedupeKey, reason: 'unverified_excluded_by_policy' });
+    continue;
+   }
+   if (benefit.remainingValueCents < cfg.minRemainingValueCents) {
+    skipped.push({ dedupeKey: benefit.dedupeKey, reason: 'below_min_value_threshold' });
+    continue;
+   }
+   const inExpiryWindow = msRemaining <= cfg.daysBeforeExpiry * DAY_MS;
+   const expiresThisMonth = expiresAtMs <= monthEndMs;
+   const trigger = inExpiryWindow ? 'expiry_window' : (inMonthEndWindow && expiresThisMonth ? 'month_end' : null);
+   if (!trigger) {
+    skipped.push({ dedupeKey: benefit.dedupeKey, reason: 'outside_reminder_window' });
+    continue;
+   }
+   const daysRemaining = Math.max(1, Math.ceil(msRemaining / DAY_MS));
+   const reminderKey = `benefit-expiry:${view.ownerId}:${benefit.dedupeKey}:${benefit.expiresAt}`;
+   const message = benefit.status === BENEFIT_STATUSES.UNVERIFIED
+    ? `Check "${benefit.title}" on ${benefit.cardLabel} before ${benefit.expiresAt.slice(0, 10)} (status unverified; confirm before assuming unused; do not make unnecessary purchases).`
+    : `"${benefit.title}" on ${benefit.cardLabel} has $${(benefit.remainingValueCents / 100).toFixed(2)} remaining (${benefit.status}) and expires in ${daysRemaining} day(s) — only use for existing subscriptions or normal spending.`;
+   remindersOut.push({
+    reminderKey,
+    ownerId: view.ownerId,
+    benefitDedupeKey: benefit.dedupeKey,
+    title: benefit.title,
+    cardLabel: benefit.cardLabel,
+    merchant: benefit.merchant,
+    status: benefit.status,
+    confidence: benefit.confidence,
+    remainingValueCents: benefit.remainingValueCents,
+    expiresAt: benefit.expiresAt,
+    daysRemaining,
+    trigger,
+    manualCheckOnly: benefit.status === BENEFIT_STATUSES.UNVERIFIED,
+    message
+   });
+  }
+
+  for (const excluded of view.excludedBenefits) {
+   skipped.push({ dedupeKey: excluded.dedupeKey, reason: excluded.relevance.reason });
+  }
+
+  return { ok: true, enabled: true, config: cfg, generatedAt: view.generatedAt, reminders: remindersOut, skipped };
+ }
+
+ return Object.freeze({
+  enabled: true,
+
+  async getDashboard(session, input = {}) {
+   const targetOwnerId = isPlainObject(input) && typeof input.ownerId === 'string' ? input.ownerId : undefined;
+   const auth = await authenticate(session, { requireOwner: false, targetOwnerId });
+   if (!auth.ok) return deepFreeze(auth);
+   try {
+    const { view } = await buildDashboardView(auth.actor, auth.ownerId, input);
+    emitSafe(onEvent, { type: 'benefits.dashboard_loaded', relevantCount: view.summary.totalRelevantCount, excludedCount: view.summary.excludedCount });
+    return deepFreeze(view);
+   } catch (err) {
+    emitSafe(onEvent, { type: 'benefits.dashboard_error' });
+    return deepFreeze({ ok: false, status: 400, code: 'invalid_dashboard_input', error: err.message });
+   }
+  },
+
+  async planExpiryReminders(session, input = {}) {
+   const targetOwnerId = isPlainObject(input) && typeof input.ownerId === 'string' ? input.ownerId : undefined;
+   const auth = await authenticate(session, { requireOwner: false, targetOwnerId });
+   if (!auth.ok) return deepFreeze(auth);
+   try {
+    const { nowMs, view } = await buildDashboardView(auth.actor, auth.ownerId, input);
+    const plan = buildReminderPlan(view, nowMs, input?.reminderConfig);
+    emitSafe(onEvent, { type: 'benefits.reminders_planned', count: plan.reminders.length });
+    return deepFreeze(plan);
+   } catch (err) {
+    return deepFreeze({ ok: false, status: 400, code: 'invalid_reminder_input', error: err.message });
+   }
+  },
+
+  async dispatchExpiryReminders(session, input = {}) {
+   const targetOwnerId = isPlainObject(input) && typeof input.ownerId === 'string' ? input.ownerId : undefined;
+   const auth = await authenticate(session, { requireOwner: true, targetOwnerId });
+   if (!auth.ok) return deepFreeze(auth);
+   let plan, nowMs;
+   try {
+    const built = await buildDashboardView(auth.actor, auth.ownerId, input);
+    nowMs = built.nowMs;
+    plan = buildReminderPlan(built.view, nowMs, input?.reminderConfig);
+   } catch (err) {
+    return deepFreeze({ ok: false, status: 400, code: 'invalid_reminder_input', error: err.message });
+   }
+   if (!plan.enabled) {
+    return deepFreeze({ ok: true, enabled: false, delivered: [], deduplicated: [], failed: [], totalPlanned: 0 });
+   }
+
+   const delivered = [];
+   const deduplicated = [];
+   const failed = [];
+
+   for (const reminder of plan.reminders) {
+    const key = reminder.reminderKey;
+    if (inFlightReminders.has(key)) {
+     const outcome = await inFlightReminders.get(key);
+     if (outcome === 'failed') failed.push({ reminderKey: key, error: 'Reminder delivery failed' });
+     else deduplicated.push(key);
+     continue;
+    }
+    const work = (async () => {
+     const reservation = await reminders.reserve(key, reminder);
+     if (!reservation?.reserved) {
+      deduplicated.push(key);
+      return 'deduplicated';
+     }
+     try {
+      if (typeof reminderSink === 'function') {
+       await reminderSink(deepFreeze({ ...reminder }));
+      }
+      await reminders.markDelivered(key, { deliveredAt: new Date(nowMs).toISOString() });
+      delivered.push(reminder);
+      return 'delivered';
+     } catch {
+      await reminders.markFailed(key, 'Reminder sink delivery failed');
+      failed.push({ reminderKey: key, error: 'Reminder delivery failed' });
+      return 'failed';
+     }
+    })();
+    inFlightReminders.set(key, work);
+    try {
+     await work;
+    } finally {
+     inFlightReminders.delete(key);
+    }
+   }
+
+   emitSafe(onEvent, {
+    type: 'benefits.reminders_dispatched',
+    delivered: delivered.length,
+    deduplicated: deduplicated.length,
+    failed: failed.length
+   });
+   return deepFreeze({
+    ok: failed.length === 0,
+    status: failed.length === 0 ? 200 : 207,
+    enabled: true,
+    totalPlanned: plan.reminders.length,
+    delivered,
+    deduplicated,
+    failed
+   });
+  },
+
+  async confirmBenefit(session, request) {
+   if (!isPlainObject(request)) {
+    return deepFreeze({ ok: false, status: 400, code: 'invalid_confirmation', error: 'Invalid manual confirmation request' });
+   }
+   const auth = await authenticate(session, { requireOwner: true, targetOwnerId: request.ownerId });
+   if (!auth.ok) return deepFreeze(auth);
+   const nowMs = now();
+   let benefitDedupeKey, status, redeemedValueCents, note;
+   try {
+    benefitDedupeKey = normalizeToken(request.benefitDedupeKey, 'benefitDedupeKey', 240);
+    status = request.status;
+    if (!VALID_MANUAL_STATUSES.has(status)) throw Error('Manual confirmation status must be verified_redeemed or verified_unused');
+    redeemedValueCents = request.redeemedValueCents !== undefined && request.redeemedValueCents !== null
+     ? assertNonNegativeCents(request.redeemedValueCents, 'redeemedValueCents')
+     : null;
+    note = request.note !== undefined && request.note !== null
+     ? assertSafeString(request.note, 'note', { maxLength: MAX_NOTE_LENGTH, allowEmpty: true })
+     : '';
+   } catch (err) {
+    return deepFreeze({ ok: false, status: 400, code: 'invalid_confirmation', error: err.message });
+   }
+
+   const consentCheck = await validateExplicitConsent(
+    auth.actor,
+    {
+     action: WRITE_ACTIONS.MANUAL_CONFIRMATION,
+     benefitDedupeKey,
+     targetProvider: 'manual',
+     targetStatus: status
+    },
+    request.consent,
+    nowMs
+   );
+   if (!consentCheck.ok) return deepFreeze(consentCheck);
+
+   const confirmationId = consentCheck.requestId;
+   const lockKey = `${auth.ownerId}:${confirmationId}`;
+   const fingerprint = JSON.stringify({ benefitDedupeKey, status, redeemedValueCents, note });
+
+   const execute = async () => {
+    const existing = await confirmations.getByConfirmationId(auth.ownerId, confirmationId);
+    if (existing) {
+     const existingFp = JSON.stringify({
+      benefitDedupeKey: existing.benefitDedupeKey,
+      status: existing.status,
+      redeemedValueCents: existing.redeemedValueCents,
+      note: existing.note
+     });
+     if (existingFp === fingerprint) {
+      return { ok: true, status: 200, idempotentReplay: true, confirmation: existing };
+     }
+     return { ok: false, status: 409, code: 'confirmation_conflict', error: 'Confirmation ID already used with different details' };
+    }
+    const record = {
+     confirmationId,
+     ownerId: auth.ownerId,
+     benefitDedupeKey,
+     status,
+     redeemedValueCents,
+     note,
+     confirmedAt: new Date(nowMs).toISOString(),
+     confirmedBy: auth.actor.id
+    };
+    await confirmations.save(auth.ownerId, record);
+    emitSafe(onEvent, { type: 'benefits.manual_confirmed', status });
+    return { ok: true, status: 201, idempotentReplay: false, confirmation: record };
+   };
+
+   if (inFlightConfirmations.has(lockKey)) {
+    const first = await inFlightConfirmations.get(lockKey);
+    if (first.ok && first.confirmation) {
+     const existingFp = JSON.stringify({
+      benefitDedupeKey: first.confirmation.benefitDedupeKey,
+      status: first.confirmation.status,
+      redeemedValueCents: first.confirmation.redeemedValueCents,
+      note: first.confirmation.note
+     });
+     return deepFreeze(existingFp === fingerprint
+      ? { ok: true, status: 200, idempotentReplay: true, confirmation: first.confirmation }
+      : { ok: false, status: 409, code: 'confirmation_conflict', error: 'Confirmation ID already used with different details' });
+    }
+   }
+
+   const promise = execute();
+   inFlightConfirmations.set(lockKey, promise);
+   try {
+    return deepFreeze(await promise);
+   } finally {
+    inFlightConfirmations.delete(lockKey);
+   }
+  },
+
+  async requestWriteAction(session, request) {
+   if (!isPlainObject(request)) {
+    return deepFreeze({ ok: false, status: 400, code: 'invalid_write_request', error: 'Invalid write request' });
+   }
+   const auth = await authenticate(session, { requireOwner: true, targetOwnerId: request.ownerId });
+   if (!auth.ok) return deepFreeze(auth);
+   const nowMs = now();
+
+   if (typeof request.action === 'string' && PROHIBITED_PURCHASE_ACTIONS.has(request.action.trim().toLowerCase())) {
+    return deepFreeze({
+     ok: false,
+     status: 403,
+     code: 'automatic_purchases_prohibited',
+     error: 'Automatic purchases and spending actions are prohibited'
+    });
+   }
+   if (!VALID_EXTERNAL_WRITE_ACTIONS.has(request.action)) {
+    return deepFreeze({ ok: false, status: 400, code: 'unsupported_write_action', error: 'Unsupported write action' });
+   }
+
+   let benefitDedupeKey, targetProvider, targetStatus;
+   try {
+    benefitDedupeKey = normalizeToken(request.benefitDedupeKey, 'benefitDedupeKey', 240);
+    targetProvider = normalizeToken(request.targetProvider, 'targetProvider');
+    targetStatus = request.targetStatus;
+    if (!VALID_MANUAL_STATUSES.has(targetStatus)) throw Error('targetStatus must be verified_redeemed or verified_unused');
+   } catch (err) {
+    return deepFreeze({ ok: false, status: 400, code: 'invalid_write_request', error: err.message });
+   }
+
+   const consentCheck = await validateExplicitConsent(
+    auth.actor,
+    {
+     action: request.action,
+     benefitDedupeKey,
+     targetProvider,
+     targetStatus
+    },
+    request.consent,
+    nowMs
+   );
+   if (!consentCheck.ok) return deepFreeze(consentCheck);
+
+   const capability = request.writeCapability ?? CAPABILITY_STATES.MANUAL_ONLY;
+   if (!VALID_CAPABILITIES.has(capability)) {
+    return deepFreeze({ ok: false, status: 400, code: 'invalid_write_capability', error: 'Invalid writeCapability' });
+   }
+   if (capability !== CAPABILITY_STATES.SUPPORTED || typeof writeProvider !== 'function') {
+    const fallbackBenefit = {
+     title: typeof request.benefitTitle === 'string' && request.benefitTitle.trim() ? request.benefitTitle.trim() : benefitDedupeKey,
+     cardLabel: typeof request.cardLabel === 'string' && request.cardLabel.trim() ? request.cardLabel.trim() : 'your card',
+     cycleEnd: typeof request.cycleEnd === 'string' && request.cycleEnd.trim() ? request.cycleEnd.trim() : 'current cycle'
+    };
+    return deepFreeze({
+     ok: false,
+     status: 422,
+     code: 'write_unsupported_manual_required',
+     error: 'Provider does not support authorized write updates; complete manually',
+     manualSteps: buildManualWriteSteps(fallbackBenefit, targetProvider, targetStatus)
+    });
+   }
+
+   const requestId = consentCheck.requestId;
+   const writeKey = `${auth.ownerId}:${requestId}`;
+   const fingerprint = JSON.stringify({
+    ownerId: auth.ownerId,
+    action: request.action,
+    benefitDedupeKey,
+    targetProvider,
+    targetStatus
+   });
+
+   const runWrite = async () => {
+    const existing = await writes.get(writeKey);
+    if (existing) {
+     if (existing.fingerprint === fingerprint) {
+      return { ok: true, status: 200, idempotentReplay: true, write: existing.record };
+     }
+     return { ok: false, status: 409, code: 'write_request_conflict', error: 'Write request ID already used with different parameters' };
+    }
+    let providerResult;
+    try {
+     providerResult = await writeProvider(deepFreeze({
+      requestId,
+      ownerId: auth.ownerId,
+      action: request.action,
+      benefitDedupeKey,
+      targetProvider,
+      targetStatus
+     }));
+    } catch {
+     emitSafe(onEvent, { type: 'benefits.write_failed', provider: targetProvider });
+     return { ok: false, status: 502, code: 'provider_write_failed', error: 'Provider write failed; use manual update fallback' };
+    }
+    if (!isPlainObject(providerResult) || providerResult.ok !== true) {
+     emitSafe(onEvent, { type: 'benefits.write_failed', provider: targetProvider });
+     return { ok: false, status: 502, code: 'provider_write_failed', error: 'Provider write failed; use manual update fallback' };
+    }
+    const record = {
+     requestId,
+     ownerId: auth.ownerId,
+     action: request.action,
+     benefitDedupeKey,
+     targetProvider,
+     targetStatus,
+     externalReferenceId: typeof providerResult.externalReferenceId === 'string' ? providerResult.externalReferenceId : null,
+     completedAt: new Date(nowMs).toISOString()
+    };
+    await writes.save(writeKey, { fingerprint, record });
+    emitSafe(onEvent, { type: 'benefits.write_succeeded', provider: targetProvider, action: request.action });
+    return { ok: true, status: 200, idempotentReplay: false, write: record };
+   };
+
+   if (inFlightWrites.has(writeKey)) {
+    const first = await inFlightWrites.get(writeKey);
+    if (first.ok) {
+     const stored = await writes.get(writeKey);
+     if (stored && stored.fingerprint === fingerprint) {
+      return deepFreeze({ ok: true, status: 200, idempotentReplay: true, write: stored.record });
+     }
+     return deepFreeze({ ok: false, status: 409, code: 'write_request_conflict', error: 'Write request ID already used with different parameters' });
+    }
+   }
+
+   const promise = runWrite();
+   inFlightWrites.set(writeKey, promise);
+   try {
+    return deepFreeze(await promise);
+   } finally {
+    inFlightWrites.delete(writeKey);
+   }
+  }
+ });
+}
