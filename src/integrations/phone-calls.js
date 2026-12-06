@@ -1,0 +1,1114 @@
+// Unmounted, default-off synthetic outbound-call safety, approval and handoff
+// workflow (Issue #105). Performs zero network or telephony calls. All owner
+// identity and confirmation checks are supplied by a trusted host.
+// Do NOT assume iPhone/iOS permits autonomous cellular call audio access.
+
+export const CALL_MODES = Object.freeze({
+ DIAL_HANDOFF: 'dial_handoff',
+ HUMAN_ASSISTED_SHORTCUT: 'human_assisted_shortcut',
+ AUTONOMOUS_TWO_WAY_AI: 'autonomous_two_way_ai'
+});
+
+export const USE_CASES = Object.freeze({
+ PICKUP_ORDER_INQUIRY: 'pickup_order_inquiry',
+ WARRANTY_SUPPORT: 'warranty_support',
+ MEMBERSHIP_RECEIPT_INQUIRY: 'membership_receipt_inquiry'
+});
+
+export const COMMITMENT_TYPES = Object.freeze({
+ PURCHASE_ORDER: 'purchase_order',
+ REPAIR_AUTHORIZATION: 'repair_authorization',
+ RETURN_OR_ACCOUNT_CHANGE: 'return_or_account_change',
+ PAYMENT_SUBMISSION: 'payment_submission'
+});
+
+export const DEFAULT_DISCLOSURE_STATEMENT =
+ 'This call is assisted by an AI coordinator acting on behalf of the caller.';
+
+export const IOS_CAPABILITIES = Object.freeze({
+ tel_url_scheme: Object.freeze({
+  dialHandoff: true,
+  manualConfirmationRequired: true,
+  twoWayAiAudio: false,
+  ivrAutomation: false,
+  zeroIncrementalCost: true
+ }),
+ ios_shortcuts: Object.freeze({
+  dialHandoff: true,
+  manualConfirmationRequired: true,
+  twoWayAiAudio: false,
+  ivrAutomation: false,
+  zeroIncrementalCost: true
+ }),
+ ios_hold_assist: Object.freeze({
+  dialHandoff: false,
+  manualConfirmationRequired: true,
+  twoWayAiAudio: false,
+  ivrAutomation: false,
+  zeroIncrementalCost: true
+ }),
+ ios_call_recording: Object.freeze({
+  dialHandoff: false,
+  manualConfirmationRequired: true,
+  twoWayAiAudio: false,
+  ivrAutomation: false,
+  audibleAnnouncementBuiltIn: true,
+  zeroIncrementalCost: true
+ }),
+ callkit_voip_backend: Object.freeze({
+  dialHandoff: false,
+  manualConfirmationRequired: false,
+  twoWayAiAudio: false,
+  ivrAutomation: false,
+  requiresExternalPaidPstnProvider: true,
+  zeroIncrementalCost: false
+ })
+});
+
+const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const E164_PATTERN = /^\+[1-9]\d{6,14}$/;
+const SHORTCUT_NAME_PATTERN = /^[A-Za-z0-9 _-]{1,64}$/;
+const MAX_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+const ALLOWED_MODES = new Set(Object.values(CALL_MODES));
+const ALLOWED_USE_CASES = new Set(Object.values(USE_CASES));
+const ALLOWED_COMMITMENTS = new Set(Object.values(COMMITMENT_TYPES));
+const APPROVABLE_SENSITIVE_FIELDS = new Set(['membership_id', 'serial_number']);
+const BLOCKED_SENSITIVE_FIELDS = new Set(['payment_details', 'card_number', 'cvv', 'bank_account']);
+const FAILED_PROVIDER_STATUSES = new Set(['no_answer', 'busy', 'voicemail', 'failed']);
+const SUCCESS_PROVIDER_STATUSES = new Set(['handoff_ready', 'completed']);
+
+const USE_CASE_ALTERNATIVES = Object.freeze({
+ [USE_CASES.PICKUP_ORDER_INQUIRY]: Object.freeze([
+  'Check merchant online ordering or web menu at $0 incremental cost',
+  'Use iPhone dial_handoff or human_assisted_shortcut with owner-conducted call'
+ ]),
+ [USE_CASES.WARRANTY_SUPPORT]: Object.freeze([
+  'Use manufacturer online warranty lookup or support chat/email at $0 incremental cost',
+  'Use iPhone dial_handoff with iOS Hold Assist for human-conducted support call'
+ ]),
+ [USE_CASES.MEMBERSHIP_RECEIPT_INQUIRY]: Object.freeze([
+  'Check Costco web/app Orders & Purchases -> In-Warehouse Receipts at $0 incremental cost',
+  'Use iPhone dial_handoff with owner verification at the membership desk'
+ ])
+});
+
+const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+async function sha256Hex(value) {
+ const bytes = new TextEncoder().encode(JSON.stringify(value));
+ const hash = await crypto.subtle.digest('SHA-256', bytes);
+ return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function redactSensitiveText(text, extraSecrets = []) {
+ if (typeof text !== 'string') return '';
+ let out = text;
+ if (Array.isArray(extraSecrets)) {
+  const secrets = [...new Set(extraSecrets.filter(s => typeof s === 'string' && s.trim().length >= 4))]
+   .sort((a, b) => b.length - a.length);
+  for (const secret of secrets) {
+   out = out.replace(new RegExp(escapeRegex(secret.trim()), 'gi'), '[REDACTED]');
+  }
+ }
+ // Payment card-like numbers (13-19 digits with optional spaces or hyphens).
+ out = out.replace(/(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/g, '[REDACTED_PAYMENT]');
+ // Labeled sensitive identifiers containing digits (membership, serial, card, account, routing, CVV, SSN, PIN).
+ out = out.replace(
+  /\b(membership(?:\s*(?:id|number|no|#))?|member(?:\s*(?:id|number|no|#))?|serial(?:\s*(?:number|no|#))?|s\/n|card(?:\s*(?:number|no|#))?|account(?:\s*(?:number|no|#))?|routing(?:\s*(?:number|no|#))?)\s*[:=#-]?\s*(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{2,}/gi,
+  '$1: [REDACTED]'
+ );
+ out = out.replace(
+  /\b(cvv|cvc|ssn|pin)\s*[:=#-]?\s*\d[\d-]{2,}/gi,
+  '$1: [REDACTED]'
+ );
+ return out;
+}
+
+export function sanitizePayload(value, extraSecrets = []) {
+ if (typeof value === 'string') return redactSensitiveText(value, extraSecrets);
+ if (Array.isArray(value)) return value.map(item => sanitizePayload(item, extraSecrets));
+ if (isPlainObject(value)) {
+  const clean = {};
+  for (const [key, entry] of Object.entries(value)) {
+   if (BLOCKED_SENSITIVE_FIELDS.has(key) || APPROVABLE_SENSITIVE_FIELDS.has(key)) {
+    clean[key] = '[REDACTED]';
+   } else {
+    clean[key] = sanitizePayload(entry, extraSecrets);
+   }
+  }
+  return clean;
+ }
+ return value;
+}
+
+export function isWithinBusinessHours(hours, timestampMs) {
+ if (!isPlainObject(hours) || !Number.isFinite(timestampMs)) {
+  throw Error('Invalid business hours specification');
+ }
+ const { timezoneOffsetMinutes = 0, days, openMinute, closeMinute } = hours;
+ if (
+  !Number.isSafeInteger(timezoneOffsetMinutes) ||
+  timezoneOffsetMinutes < -720 ||
+  timezoneOffsetMinutes > 840 ||
+  !Array.isArray(days) ||
+  days.some(d => !Number.isSafeInteger(d) || d < 0 || d > 6) ||
+  !Number.isSafeInteger(openMinute) ||
+  !Number.isSafeInteger(closeMinute) ||
+  openMinute < 0 ||
+  openMinute >= 1440 ||
+  closeMinute <= openMinute ||
+  closeMinute > 1440
+ ) {
+  throw Error('Invalid business hours specification');
+ }
+ const daySet = new Set(days);
+ const offsetMs = timezoneOffsetMinutes * 60 * 1000;
+ const local = new Date(timestampMs + offsetMs);
+ const localDay = local.getUTCDay();
+ const localMinute = local.getUTCHours() * 60 + local.getUTCMinutes();
+ if (daySet.has(localDay) && localMinute >= openMinute && localMinute < closeMinute) {
+  return Object.freeze({ open: true, reason: null, nextOpenAt: null });
+ }
+ let nextOpenAt = null;
+ if (daySet.size > 0) {
+  const localMidnightMs =
+   Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) - offsetMs;
+  for (let delta = 0; delta <= 7; delta++) {
+   const candidateDay = (localDay + delta) % 7;
+   if (!daySet.has(candidateDay)) continue;
+   const candidateMs = localMidnightMs + delta * 86400000 + openMinute * 60000;
+   if (candidateMs > timestampMs) {
+    nextOpenAt = new Date(candidateMs).toISOString();
+    break;
+   }
+  }
+ }
+ return Object.freeze({ open: false, reason: 'closed_hours', nextOpenAt });
+}
+
+export function buildDialHandoff({
+ destinationName,
+ destinationNumber,
+ useCase,
+ mode,
+ brief,
+ shortcutName = 'FamilyHub Call Handoff',
+ disclosureStatement = DEFAULT_DISCLOSURE_STATEMENT,
+ extraSecrets = []
+} = {}) {
+ if (
+  typeof destinationName !== 'string' ||
+  !destinationName.trim() ||
+  destinationName.length > 120 ||
+  typeof destinationNumber !== 'string' ||
+  !E164_PATTERN.test(destinationNumber) ||
+  !ALLOWED_USE_CASES.has(useCase) ||
+  (mode !== CALL_MODES.DIAL_HANDOFF && mode !== CALL_MODES.HUMAN_ASSISTED_SHORTCUT) ||
+  typeof brief !== 'string' ||
+  !brief.trim() ||
+  brief.length > 2000 ||
+  typeof shortcutName !== 'string' ||
+  !SHORTCUT_NAME_PATTERN.test(shortcutName) ||
+  typeof disclosureStatement !== 'string' ||
+  !disclosureStatement.trim()
+ ) {
+  throw Error('Invalid dial handoff parameters');
+ }
+ const redactedBrief = redactSensitiveText(brief.trim(), extraSecrets);
+ const telUrl = `tel:${destinationNumber}`;
+ const shortcutText = `${destinationName.trim()} (${destinationNumber}) | ${disclosureStatement.trim()} | ${redactedBrief}`;
+ const shortcutUrl =
+  mode === CALL_MODES.HUMAN_ASSISTED_SHORTCUT
+   ? `shortcuts://run-shortcut?name=${encodeURIComponent(shortcutName)}&input=text&text=${encodeURIComponent(shortcutText)}`
+   : null;
+ return Object.freeze({
+  mode,
+  destinationName: destinationName.trim(),
+  destinationNumber,
+  useCase,
+  telUrl,
+  shortcutUrl,
+  disclosureStatement: disclosureStatement.trim(),
+  redactedBrief,
+  manualConfirmationRequired: true,
+  twoWayAiAudioAvailable: false,
+  incrementalCostUsd: 0
+ });
+}
+
+function collectSecrets(sensitiveValues) {
+ if (!isPlainObject(sensitiveValues)) return [];
+ return Object.values(sensitiveValues).filter(v => typeof v === 'string' && v.trim().length >= 4);
+}
+
+function defaultFollowUpsForUseCase(useCase, hasPendingCommitment) {
+ if (useCase === USE_CASES.PICKUP_ORDER_INQUIRY) {
+  return hasPendingCommitment
+   ? [
+      {
+       action: 'request_owner_order_approval',
+       reason: 'Explicit separate approval is required before placing a pickup food order.',
+       requiresOwnerApproval: true
+      }
+     ]
+   : [
+      {
+       action: 'review_quote_and_pickup_window',
+       reason: 'Review quoted customization, price and pickup time before deciding to order.',
+       requiresOwnerApproval: false
+      }
+     ];
+ }
+ if (useCase === USE_CASES.WARRANTY_SUPPORT) {
+  return hasPendingCommitment
+   ? [
+      {
+       action: 'request_owner_repair_authorization',
+       reason: 'Explicit separate authorization is required before scheduling a repair or shipment.',
+       requiresOwnerApproval: true
+      }
+     ]
+   : [
+      {
+       action: 'review_warranty_troubleshooting_notes',
+       reason: 'Review warranty eligibility and troubleshooting steps before authorizing repair.',
+       requiresOwnerApproval: false
+      }
+     ];
+ }
+ return [
+  {
+   action: 'review_receipt_and_return_eligibility',
+   reason: 'Confirm original purchase date/receipt and decide next return step.',
+   requiresOwnerApproval: hasPendingCommitment
+  }
+ ];
+}
+
+export function createOutboundCallWorkflow({
+ enabled = false,
+ resolveOwner,
+ verifyApproval,
+ provider = null,
+ now = () => Date.now(),
+ maxRequests = 128
+} = {}) {
+ if (
+  typeof enabled !== 'boolean' ||
+  typeof resolveOwner !== 'function' ||
+  typeof verifyApproval !== 'function' ||
+  (provider !== null && (!isPlainObject(provider) || typeof provider.dispatch !== 'function')) ||
+  typeof now !== 'function' ||
+  !Number.isSafeInteger(maxRequests) ||
+  maxRequests < 1 ||
+  maxRequests > 1000
+ ) {
+  throw Error('Invalid outbound call workflow configuration');
+ }
+
+ const approvals = new Map();
+ const commitmentApprovals = new Map();
+ const callReceipts = new Map();
+ const inFlightCalls = new Set();
+ const commitmentReceipts = new Map();
+ const inFlightCommitments = new Set();
+ const auditLog = [];
+
+ async function requireOwner(session) {
+  try {
+   const actor = await resolveOwner(session);
+   if (!actor || typeof actor.id !== 'string' || !ID_PATTERN.test(actor.id) || actor.role !== 'owner') {
+    return null;
+   }
+   return actor;
+  } catch {
+   return null;
+  }
+ }
+
+ function recordAudit(entry, secrets = []) {
+  if (auditLog.length >= maxRequests * 4) auditLog.shift();
+  auditLog.push(Object.freeze(sanitizePayload({ ...entry, recordedAt: now() }, secrets)));
+ }
+
+ return Object.freeze({
+  getCapabilities() {
+   return Object.freeze({
+    enabled,
+    defaultOff: true,
+    autonomousIphoneAudioSupported: false,
+    zeroIncrementalCostDefault: true,
+    paths: IOS_CAPABILITIES
+   });
+  },
+
+  async approveCallScope(session, grant = {}) {
+   const actor = await requireOwner(session);
+   if (!actor) return { ok: false, code: 'unauthorized', error: 'Verified owner authorization is required.' };
+   if (!isPlainObject(grant)) return { ok: false, code: 'invalid_input', error: 'Invalid approval grant.' };
+   if (grant.allowPurchaseOrCommitment === true) {
+    return {
+     ok: false,
+     code: 'commitment_requires_separate_approval',
+     error: 'Call scope approvals cannot authorize purchases or commitments; use separate commitment approval.'
+    };
+   }
+   if (grant.mode === CALL_MODES.AUTONOMOUS_TWO_WAY_AI) {
+    return {
+     ok: false,
+     code: 'ios_audio_access_unsupported',
+     error: 'iPhone cellular calls do not permit autonomous third-party two-way AI audio access.',
+     alternatives: USE_CASE_ALTERNATIVES[grant.useCase] || []
+    };
+   }
+   const timestamp = now();
+   const {
+    approvalId,
+    destinationName,
+    destinationNumber,
+    useCase,
+    mode,
+    scopeSummary,
+    expiresAt,
+    discloseAiIdentity,
+    allowedSensitiveFields = [],
+    recording = { enabled: false },
+    confirmation
+   } = grant;
+
+   if (
+    typeof approvalId !== 'string' ||
+    !ID_PATTERN.test(approvalId) ||
+    typeof destinationName !== 'string' ||
+    !destinationName.trim() ||
+    destinationName.length > 120 ||
+    typeof destinationNumber !== 'string' ||
+    !E164_PATTERN.test(destinationNumber) ||
+    !ALLOWED_USE_CASES.has(useCase) ||
+    !ALLOWED_MODES.has(mode) ||
+    typeof scopeSummary !== 'string' ||
+    !scopeSummary.trim() ||
+    scopeSummary.length > 500 ||
+    !Number.isSafeInteger(timestamp) ||
+    !Number.isSafeInteger(expiresAt) ||
+    expiresAt <= timestamp ||
+    expiresAt > timestamp + MAX_APPROVAL_TTL_MS ||
+    !Array.isArray(allowedSensitiveFields) ||
+    !isPlainObject(recording)
+   ) {
+    return { ok: false, code: 'invalid_input', error: 'Invalid call approval parameters.' };
+   }
+
+   if (discloseAiIdentity !== true) {
+    return {
+     ok: false,
+     code: 'disclosure_required',
+     error: 'AI identity disclosure must be explicitly enabled for outbound call assistance.'
+    };
+   }
+
+   for (const field of allowedSensitiveFields) {
+    if (BLOCKED_SENSITIVE_FIELDS.has(field)) {
+     return {
+      ok: false,
+      code: 'payment_disclosure_blocked',
+      error: 'Payment and financial credentials cannot be approved for outbound call disclosure.'
+     };
+    }
+    if (!APPROVABLE_SENSITIVE_FIELDS.has(field)) {
+     return {
+      ok: false,
+      code: 'invalid_sensitive_field',
+      error: 'Unsupported sensitive field requested in call scope.'
+     };
+    }
+   }
+
+   const recordingEnabled = recording.enabled === true;
+   if (recordingEnabled) {
+    if (
+     recording.allPartyConsentConfirmed !== true ||
+     recording.announcementRequired !== true ||
+     typeof recording.jurisdictionNote !== 'string' ||
+     !recording.jurisdictionNote.trim()
+    ) {
+     return {
+      ok: false,
+      code: 'recording_consent_required',
+      error: 'Call recording is off by default and requires explicit all-party consent, announcement and jurisdiction confirmation.'
+     };
+    }
+   }
+
+   if (approvals.has(approvalId)) {
+    return { ok: false, code: 'approval_replay', error: 'Approval ID has already been used.' };
+   }
+   if (approvals.size >= maxRequests) {
+    return { ok: false, code: 'capacity_exceeded', error: 'Approval capacity limit reached.' };
+   }
+
+   const normalizedFields = [...new Set(allowedSensitiveFields)].sort();
+   const exactDetails = Object.freeze({
+    kind: 'call_scope',
+    approvalId,
+    destinationName: destinationName.trim(),
+    destinationNumber,
+    useCase,
+    mode,
+    scopeSummary: redactSensitiveText(scopeSummary.trim()),
+    discloseAiIdentity: true,
+    allowedSensitiveFields: Object.freeze(normalizedFields),
+    recordingEnabled,
+    expiresAt
+   });
+
+   let confirmed = false;
+   try {
+    confirmed = (await verifyApproval(session, actor.id, exactDetails, confirmation)) === true;
+   } catch {
+    confirmed = false;
+   }
+   if (!confirmed) {
+    return { ok: false, code: 'approval_confirmation_failed', error: 'Exact owner confirmation failed.' };
+   }
+
+   const record = {
+    ...exactDetails,
+    ownerId: actor.id,
+    revoked: false,
+    createdAt: timestamp
+   };
+   approvals.set(approvalId, record);
+   recordAudit({ event: 'call_scope_approved', approvalId, ownerId: actor.id, destinationName: record.destinationName, useCase, mode, recordingEnabled });
+   return { ok: true, approval: exactDetails };
+  },
+
+  async executeCall(session, request = {}) {
+   if (!enabled) {
+    return {
+     ok: false,
+     code: 'feature_disabled',
+     error: 'Outbound calling workflow is disabled by default.'
+    };
+   }
+   const actor = await requireOwner(session);
+   if (!actor) return { ok: false, code: 'unauthorized', error: 'Verified owner authorization is required.' };
+   if (!isPlainObject(request)) return { ok: false, code: 'invalid_input', error: 'Invalid call request.' };
+
+   const {
+    requestId,
+    approvalId,
+    destinationName,
+    destinationNumber,
+    useCase,
+    mode,
+    brief,
+    shortcutName = 'FamilyHub Call Handoff',
+    discloseAiIdentity,
+    disclosureStatement = DEFAULT_DISCLOSURE_STATEMENT,
+    recording = { enabled: false },
+    sensitiveValues = {},
+    requestedCommitments = [],
+    businessHours = null
+   } = request;
+
+   const secrets = collectSecrets(sensitiveValues);
+
+   if (
+    typeof requestId !== 'string' ||
+    !ID_PATTERN.test(requestId) ||
+    typeof approvalId !== 'string' ||
+    !ID_PATTERN.test(approvalId) ||
+    typeof destinationName !== 'string' ||
+    !destinationName.trim() ||
+    typeof destinationNumber !== 'string' ||
+    !E164_PATTERN.test(destinationNumber) ||
+    !ALLOWED_USE_CASES.has(useCase) ||
+    !ALLOWED_MODES.has(mode) ||
+    typeof brief !== 'string' ||
+    !brief.trim() ||
+    !isPlainObject(recording) ||
+    !isPlainObject(sensitiveValues) ||
+    !Array.isArray(requestedCommitments)
+   ) {
+    return { ok: false, code: 'invalid_input', error: 'Invalid call execution parameters.' };
+   }
+
+   if (mode === CALL_MODES.AUTONOMOUS_TWO_WAY_AI) {
+    return {
+     ok: false,
+     code: 'ios_audio_access_unsupported',
+     error: 'iPhone cellular calls do not permit autonomous third-party two-way AI audio access.',
+     alternatives: USE_CASE_ALTERNATIVES[useCase]
+    };
+   }
+
+   if (requestedCommitments.length > 0) {
+    recordAudit({ event: 'commitment_blocked_in_call', requestId, useCase, count: requestedCommitments.length }, secrets);
+    return {
+     ok: false,
+     code: 'commitment_requires_separate_approval',
+     error: 'Purchases and commitments are blocked during outbound calls without a separate exact commitment approval.'
+    };
+   }
+
+   const fingerprint = await sha256Hex({
+    approvalId,
+    destinationName: destinationName.trim(),
+    destinationNumber,
+    useCase,
+    mode,
+    brief: redactSensitiveText(brief.trim(), secrets),
+    discloseAiIdentity: discloseAiIdentity === true,
+    recordingEnabled: recording.enabled === true,
+    sensitiveFieldNames: Object.keys(sensitiveValues).sort()
+   });
+
+   if (inFlightCalls.has(requestId)) {
+    return {
+     ok: false,
+     code: 'duplicate_in_flight',
+     error: 'Call request is already in progress; do not double-dial.'
+    };
+   }
+   const existing = callReceipts.get(requestId);
+   if (existing) {
+    if (existing.fingerprint !== fingerprint) {
+     return {
+      ok: false,
+      code: 'idempotency_conflict',
+      error: 'Request ID already used for a different call request.'
+     };
+    }
+    return { ...existing.response, idempotentReplay: true };
+   }
+   if (callReceipts.size >= maxRequests) {
+    return { ok: false, code: 'capacity_exceeded', error: 'Call request capacity limit reached.' };
+   }
+
+   const approval = approvals.get(approvalId);
+   const timestamp = now();
+   if (!approval || approval.ownerId !== actor.id) {
+    return { ok: false, code: 'approval_missing', error: 'Explicit per-destination call approval is required.' };
+   }
+   if (approval.revoked || approval.expiresAt <= timestamp) {
+    return { ok: false, code: 'approval_expired', error: 'Call approval has expired or been revoked.' };
+   }
+   if (
+    approval.destinationNumber !== destinationNumber ||
+    approval.destinationName !== destinationName.trim() ||
+    approval.useCase !== useCase ||
+    approval.mode !== mode
+   ) {
+    return {
+     ok: false,
+     code: 'approval_mismatch',
+     error: 'Call request does not match the approved destination, scope or call mode.'
+    };
+   }
+
+   if (discloseAiIdentity !== true) {
+    return {
+     ok: false,
+     code: 'disclosure_required',
+     error: 'AI identity disclosure is required before initiating call handoff.'
+    };
+   }
+
+   const wantsRecording = recording.enabled === true;
+   if (wantsRecording) {
+    if (
+     approval.recordingEnabled !== true ||
+     recording.allPartyConsentConfirmed !== true ||
+     recording.announcementRequired !== true
+    ) {
+     return {
+      ok: false,
+      code: 'recording_consent_required',
+      error: 'Call recording cannot be enabled without approved all-party consent and announcement.'
+     };
+    }
+   }
+
+   const approvedFieldSet = new Set(approval.allowedSensitiveFields);
+   const protectedVerificationFields = {};
+   for (const [field, value] of Object.entries(sensitiveValues)) {
+    if (BLOCKED_SENSITIVE_FIELDS.has(field)) {
+     return {
+      ok: false,
+      code: 'payment_disclosure_blocked',
+      error: 'Payment and financial credentials cannot be disclosed in an outbound call.'
+     };
+    }
+    if (!approvedFieldSet.has(field)) {
+     return {
+      ok: false,
+      code: 'sensitive_field_not_approved',
+      error: `Sensitive field "${field}" is not approved for this call scope.`
+     };
+    }
+    if (typeof value !== 'string' || !value.trim()) {
+     return { ok: false, code: 'invalid_input', error: 'Sensitive verification values must be non-empty strings.' };
+    }
+    protectedVerificationFields[field] = value.trim();
+   }
+
+   if (businessHours !== null) {
+    let hoursCheck;
+    try {
+     hoursCheck = isWithinBusinessHours(businessHours, timestamp);
+    } catch {
+     return { ok: false, code: 'invalid_input', error: 'Invalid business hours configuration.' };
+    }
+    if (!hoursCheck.open) {
+     const closedResponse = {
+      ok: false,
+      code: 'closed_hours',
+      error: 'Destination is currently outside business hours; no call was placed.',
+      outcome: Object.freeze({
+       requestId,
+       status: 'closed_hours',
+       destinationName: approval.destinationName,
+       useCase,
+       mode,
+       nextOpenAt: hoursCheck.nextOpenAt,
+       retryAutomatically: false,
+       disclosureApplied: false,
+       recordingApplied: false,
+       summary: `${approval.destinationName} is currently closed.${hoursCheck.nextOpenAt ? ` Next open window: ${hoursCheck.nextOpenAt}.` : ''}`,
+       followUpActions: Object.freeze([
+        {
+         action: 'schedule_retry_at_open',
+         reason: hoursCheck.nextOpenAt
+          ? `Retry with owner approval after ${hoursCheck.nextOpenAt}.`
+          : 'Confirm destination operating hours before retrying.',
+         requiresOwnerApproval: true
+        },
+        {
+         action: 'check_online_alternative',
+         reason: USE_CASE_ALTERNATIVES[useCase][0],
+         requiresOwnerApproval: false
+        }
+       ])
+      })
+     };
+     callReceipts.set(requestId, { fingerprint, response: closedResponse });
+     recordAudit({ event: 'call_blocked_closed_hours', requestId, approvalId, useCase, nextOpenAt: hoursCheck.nextOpenAt }, secrets);
+     return closedResponse;
+    }
+   }
+
+   if (!provider) {
+    return {
+     ok: false,
+     code: 'provider_unavailable',
+     error: 'No synthetic call handoff provider is configured.'
+    };
+   }
+
+   let handoff;
+   try {
+    handoff = buildDialHandoff({
+     destinationName: approval.destinationName,
+     destinationNumber,
+     useCase,
+     mode,
+     brief,
+     shortcutName,
+     disclosureStatement,
+     extraSecrets: secrets
+    });
+   } catch {
+    return { ok: false, code: 'invalid_input', error: 'Invalid handoff brief or shortcut parameters.' };
+   }
+
+   inFlightCalls.add(requestId);
+   try {
+    const providerResult = await provider.dispatch(
+     Object.freeze({
+      requestId,
+      approvalId,
+      handoff,
+      recording: Object.freeze({
+       enabled: wantsRecording,
+       announcementRequired: wantsRecording
+      }),
+      // Protected verification values are passed only when explicitly approved
+      // and never written to handoff URLs, outcomes or audit logs.
+      protectedVerificationFields: Object.freeze({ ...protectedVerificationFields, doNotLog: true })
+     })
+    );
+
+    if (!isPlainObject(providerResult) || typeof providerResult.status !== 'string') {
+     throw Error('Invalid provider response');
+    }
+
+    if (FAILED_PROVIDER_STATUSES.has(providerResult.status)) {
+     const failedResponse = {
+      ok: false,
+      code: 'call_failed',
+      error: `Synthetic call did not complete (${providerResult.status}). Do not auto-retry.`,
+      outcome: Object.freeze({
+       requestId,
+       callId: typeof providerResult.callId === 'string' ? providerResult.callId : null,
+       status: providerResult.status,
+       destinationName: approval.destinationName,
+       useCase,
+       mode,
+       retryAutomatically: false,
+       disclosureApplied: true,
+       recordingApplied: false,
+       summary: redactSensitiveText(
+        typeof providerResult.summary === 'string' && providerResult.summary.trim()
+         ? providerResult.summary
+         : `Call ended with status: ${providerResult.status}.`,
+        secrets
+       ),
+       followUpActions: Object.freeze([
+        {
+         action: 'manual_retry_decision',
+         reason: `Call ended with ${providerResult.status}; confirm with owner before trying again.`,
+         requiresOwnerApproval: true
+        },
+        {
+         action: 'check_online_alternative',
+         reason: USE_CASE_ALTERNATIVES[useCase][0],
+         requiresOwnerApproval: false
+        }
+       ])
+      })
+     };
+     callReceipts.set(requestId, { fingerprint, response: failedResponse });
+     recordAudit({ event: 'call_failed', requestId, approvalId, status: providerResult.status, useCase }, secrets);
+     return failedResponse;
+    }
+
+    if (!SUCCESS_PROVIDER_STATUSES.has(providerResult.status)) {
+     throw Error('Unsupported provider status');
+    }
+
+    const commitmentBlocked =
+     providerResult.purchaseExecuted === true || Boolean(providerResult.attemptedCommitment);
+    const pendingApproval = isPlainObject(providerResult.pendingApproval)
+     ? sanitizePayload(providerResult.pendingApproval, secrets)
+     : null;
+    const rawFollowUps = Array.isArray(providerResult.followUpActions)
+     ? sanitizePayload(providerResult.followUpActions, secrets)
+     : defaultFollowUpsForUseCase(useCase, Boolean(pendingApproval) || commitmentBlocked);
+
+    const outcome = Object.freeze({
+     requestId,
+     callId: typeof providerResult.callId === 'string' ? providerResult.callId : `syn-${requestId}`,
+     status: providerResult.status,
+     destinationName: approval.destinationName,
+     useCase,
+     mode,
+     completedAt: new Date(now()).toISOString(),
+     disclosureApplied: true,
+     recordingApplied: wantsRecording,
+     commitmentBlocked,
+     handoff,
+     summary: redactSensitiveText(
+      typeof providerResult.summary === 'string' && providerResult.summary.trim()
+       ? providerResult.summary
+       : 'Synthetic dial handoff prepared and recorded.',
+      secrets
+     ),
+     facts: sanitizePayload(isPlainObject(providerResult.facts) ? providerResult.facts : {}, secrets),
+     pendingApproval,
+     followUpActions: Object.freeze(rawFollowUps)
+    });
+
+    const response = { ok: true, outcome };
+    callReceipts.set(requestId, { fingerprint, response });
+    recordAudit(
+     {
+      event: 'call_completed',
+      requestId,
+      approvalId,
+      callId: outcome.callId,
+      status: outcome.status,
+      useCase,
+      mode,
+      recordingApplied: wantsRecording,
+      commitmentBlocked,
+      summary: outcome.summary
+     },
+     secrets
+    );
+    return response;
+   } catch (err) {
+    const isTimeout = err?.code === 'ETIMEDOUT' || /timeout|timed out/i.test(String(err?.message || ''));
+    const status = isTimeout ? 'uncertain' : 'failed';
+    const errorResponse = {
+     ok: false,
+     code: 'call_failed',
+     error: 'Call handoff provider failed or timed out. Do not retry automatically.',
+     outcome: Object.freeze({
+      requestId,
+      callId: null,
+      status,
+      destinationName: approval.destinationName,
+      useCase,
+      mode,
+      retryAutomatically: false,
+      disclosureApplied: true,
+      recordingApplied: false,
+      summary: isTimeout
+       ? 'Call provider timed out; check device call log before retrying.'
+       : 'Call provider rejected or failed to execute handoff.',
+      followUpActions: Object.freeze([
+       {
+        action: 'verify_device_call_log',
+        reason: 'Confirm whether the call started on iPhone before taking further action.',
+        requiresOwnerApproval: true
+       }
+      ])
+     })
+    };
+    callReceipts.set(requestId, { fingerprint, response: errorResponse });
+    recordAudit({ event: 'call_provider_error', requestId, approvalId, status, useCase }, secrets);
+    return errorResponse;
+   } finally {
+    inFlightCalls.delete(requestId);
+   }
+  },
+
+  async approveCommitment(session, grant = {}) {
+   const actor = await requireOwner(session);
+   if (!actor) return { ok: false, code: 'unauthorized', error: 'Verified owner authorization is required.' };
+   if (!isPlainObject(grant)) return { ok: false, code: 'invalid_input', error: 'Invalid commitment approval.' };
+   const timestamp = now();
+   const {
+    commitmentApprovalId,
+    sourceCallRequestId,
+    commitmentType,
+    summary,
+    amountCents,
+    terms,
+    expiresAt,
+    confirmation
+   } = grant;
+
+   if (
+    typeof commitmentApprovalId !== 'string' ||
+    !ID_PATTERN.test(commitmentApprovalId) ||
+    typeof sourceCallRequestId !== 'string' ||
+    !ID_PATTERN.test(sourceCallRequestId) ||
+    !ALLOWED_COMMITMENTS.has(commitmentType) ||
+    typeof summary !== 'string' ||
+    !summary.trim() ||
+    summary.length > 500 ||
+    !Number.isSafeInteger(amountCents) ||
+    amountCents < 0 ||
+    typeof terms !== 'string' ||
+    !terms.trim() ||
+    terms.length > 1000 ||
+    !Number.isSafeInteger(timestamp) ||
+    !Number.isSafeInteger(expiresAt) ||
+    expiresAt <= timestamp ||
+    expiresAt > timestamp + MAX_APPROVAL_TTL_MS
+   ) {
+    return { ok: false, code: 'invalid_input', error: 'Invalid commitment approval parameters.' };
+   }
+
+   const sourceCall = callReceipts.get(sourceCallRequestId);
+   if (!sourceCall || sourceCall.response.ok !== true) {
+    return {
+     ok: false,
+     code: 'source_call_not_found',
+     error: 'Commitment approval must reference a completed prior call inquiry.'
+    };
+   }
+
+   if (approvals.has(commitmentApprovalId) || commitmentApprovals.has(commitmentApprovalId)) {
+    return { ok: false, code: 'approval_replay', error: 'Commitment approval ID has already been used.' };
+   }
+   if (commitmentApprovals.size >= maxRequests) {
+    return { ok: false, code: 'capacity_exceeded', error: 'Commitment approval capacity reached.' };
+   }
+
+   const exactDetails = Object.freeze({
+    kind: 'commitment',
+    commitmentApprovalId,
+    sourceCallRequestId,
+    commitmentType,
+    summary: redactSensitiveText(summary.trim()),
+    amountCents,
+    terms: redactSensitiveText(terms.trim()),
+    expiresAt
+   });
+
+   let confirmed = false;
+   try {
+    confirmed = (await verifyApproval(session, actor.id, exactDetails, confirmation)) === true;
+   } catch {
+    confirmed = false;
+   }
+   if (!confirmed) {
+    return { ok: false, code: 'approval_confirmation_failed', error: 'Exact owner commitment confirmation failed.' };
+   }
+
+   commitmentApprovals.set(commitmentApprovalId, {
+    ...exactDetails,
+    ownerId: actor.id,
+    revoked: false,
+    usedByRequestId: null
+   });
+   recordAudit({
+    event: 'commitment_approved',
+    commitmentApprovalId,
+    sourceCallRequestId,
+    commitmentType,
+    amountCents
+   });
+   return { ok: true, approval: exactDetails };
+  },
+
+  async executeCommitment(session, request = {}) {
+   if (!enabled) {
+    return {
+     ok: false,
+     code: 'feature_disabled',
+     error: 'Outbound calling workflow is disabled by default.'
+    };
+   }
+   const actor = await requireOwner(session);
+   if (!actor) return { ok: false, code: 'unauthorized', error: 'Verified owner authorization is required.' };
+   if (!isPlainObject(request)) return { ok: false, code: 'invalid_input', error: 'Invalid commitment request.' };
+
+   const { requestId, commitmentApprovalId, sourceCallRequestId, commitmentType, amountCents, terms } = request;
+   if (
+    typeof requestId !== 'string' ||
+    !ID_PATTERN.test(requestId) ||
+    typeof commitmentApprovalId !== 'string' ||
+    !ID_PATTERN.test(commitmentApprovalId) ||
+    typeof sourceCallRequestId !== 'string' ||
+    !ID_PATTERN.test(sourceCallRequestId) ||
+    !ALLOWED_COMMITMENTS.has(commitmentType) ||
+    !Number.isSafeInteger(amountCents) ||
+    amountCents < 0 ||
+    typeof terms !== 'string' ||
+    !terms.trim()
+   ) {
+    return { ok: false, code: 'invalid_input', error: 'Invalid commitment execution parameters.' };
+   }
+
+   const fingerprint = await sha256Hex({
+    commitmentApprovalId,
+    sourceCallRequestId,
+    commitmentType,
+    amountCents,
+    terms: redactSensitiveText(terms.trim())
+   });
+
+   if (inFlightCommitments.has(requestId)) {
+    return { ok: false, code: 'duplicate_in_flight', error: 'Commitment request is already in progress.' };
+   }
+   const existing = commitmentReceipts.get(requestId);
+   if (existing) {
+    if (existing.fingerprint !== fingerprint) {
+     return { ok: false, code: 'idempotency_conflict', error: 'Request ID already used for another commitment.' };
+    }
+    return { ...existing.response, idempotentReplay: true };
+   }
+
+   const approval = commitmentApprovals.get(commitmentApprovalId);
+   const timestamp = now();
+   if (!approval || approval.ownerId !== actor.id) {
+    return {
+     ok: false,
+     code: 'commitment_approval_missing',
+     error: 'Separate exact commitment approval is required before executing purchases or commitments.'
+    };
+   }
+   if (approval.revoked || approval.expiresAt <= timestamp) {
+    return { ok: false, code: 'approval_expired', error: 'Commitment approval has expired or been revoked.' };
+   }
+   if (approval.usedByRequestId !== null) {
+    return { ok: false, code: 'approval_already_used', error: 'Commitment approval is single-use and already consumed.' };
+   }
+   if (
+    approval.sourceCallRequestId !== sourceCallRequestId ||
+    approval.commitmentType !== commitmentType ||
+    approval.amountCents !== amountCents ||
+    approval.terms !== redactSensitiveText(terms.trim())
+   ) {
+    return {
+     ok: false,
+     code: 'commitment_mismatch',
+     error: 'Commitment parameters do not match the exact approved amount or terms.'
+    };
+   }
+   if (!provider || typeof provider.commit !== 'function') {
+    return { ok: false, code: 'provider_unavailable', error: 'No synthetic commitment provider is configured.' };
+   }
+
+   approval.usedByRequestId = requestId;
+   inFlightCommitments.add(requestId);
+   try {
+    const providerResult = await provider.commit(
+     Object.freeze({
+      requestId,
+      commitmentApprovalId,
+      sourceCallRequestId,
+      commitmentType,
+      amountCents,
+      terms: approval.terms
+     })
+    );
+    if (!isPlainObject(providerResult) || providerResult.status !== 'committed') {
+     throw Error('Commitment rejected');
+    }
+    const response = {
+     ok: true,
+     commitment: Object.freeze({
+      requestId,
+      commitmentApprovalId,
+      commitmentType,
+      amountCents,
+      status: 'committed',
+      confirmationRef: redactSensitiveText(String(providerResult.confirmationRef || `syn-commit-${requestId}`)),
+      summary: redactSensitiveText(String(providerResult.summary || approval.summary))
+     })
+    };
+    commitmentReceipts.set(requestId, { fingerprint, response });
+    recordAudit({ event: 'commitment_executed', requestId, commitmentApprovalId, commitmentType, amountCents });
+    return response;
+   } catch {
+    const errorResponse = {
+     ok: false,
+     code: 'commitment_uncertain',
+     error: 'Commitment result uncertain or rejected. Do not retry automatically; verify directly first.'
+    };
+    commitmentReceipts.set(requestId, { fingerprint, response: errorResponse });
+    recordAudit({ event: 'commitment_failed', requestId, commitmentApprovalId, commitmentType });
+    return errorResponse;
+   } finally {
+    inFlightCommitments.delete(requestId);
+   }
+  },
+
+  async revokeApproval(session, approvalId) {
+   const actor = await requireOwner(session);
+   if (!actor) return { ok: false, code: 'unauthorized', error: 'Verified owner authorization is required.' };
+   if (typeof approvalId !== 'string' || !ID_PATTERN.test(approvalId)) {
+    return { ok: false, code: 'invalid_input', error: 'Invalid approval ID.' };
+   }
+   const target = approvals.get(approvalId) || commitmentApprovals.get(approvalId);
+   if (!target || target.ownerId !== actor.id || target.revoked) {
+    return { ok: false, code: 'not_found', error: 'Active approval not found.' };
+   }
+   target.revoked = true;
+   recordAudit({ event: 'approval_revoked', approvalId, ownerId: actor.id });
+   return { ok: true };
+  },
+
+  async getAuditLog(session) {
+   const actor = await requireOwner(session);
+   if (!actor) return { ok: false, code: 'unauthorized', error: 'Verified owner authorization is required.' };
+   return { ok: true, entries: Object.freeze([...auditLog]) };
+  }
+ });
+}
