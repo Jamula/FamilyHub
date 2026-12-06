@@ -1,0 +1,847 @@
+// Unmounted, default-off PayByPhone parking assistant module.
+// Enforces default-deny member authorization, explicit exact confirmation,
+// idempotent execution, safe Tesla parked-location suggestions, expiration
+// reminders, official-app/mobile-web handoff, and zero secret/card logging.
+// Do not mount or enable without explicit owner rollout approval.
+
+const REGION_HANDOFF_URLS=Object.freeze({
+ US:'https://m.paybyphone.com/',
+ CA:'https://m.paybyphone.com/',
+ UK:'https://m.paybyphone.com/',
+ DE:'https://m.paybyphone.com/',
+ IT:'https://m.paybyphone.com/',
+ FR:'https://m.paybyphone.fr/',
+ MC:'https://m.paybyphone.fr/',
+ CH:'https://m.paybyphone.ch/'
+});
+
+const OFFICIAL_RECEIPT_DOMAINS=new Set([
+ 'paybyphone.com',
+ 'paybyphone.co.uk',
+ 'paybyphone.fr',
+ 'paybyphone.ch',
+ 'paybyphone.de',
+ 'paybyphone.it'
+]);
+
+const PERMITTED_CONFIG_ROLES=new Set(['owner','parent']);
+const ID_PATTERN=/^[A-Za-z0-9_-]{1,64}$/;
+const IDEMPOTENCY_PATTERN=/^[A-Za-z0-9_-]{8,128}$/;
+const ZONE_PATTERN=/^[A-Za-z0-9-]{2,16}$/;
+const CURRENCY_PATTERN=/^[A-Z]{3}$/;
+const SENSITIVE_KEY_PATTERN=/(?:card|cvv|cvc|pass(?:word)?|secret|token|auth(?:orization)?|cookie|iban|routing|accountnumber|apikey|billing|expiry|expmonth|expyear|primaryaccountnumber|(?:^|[_-])(?:pan|pin)(?:$|[_-])|accountpin|userpin)/i;
+const CARD_DIGITS_PATTERN=/(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g;
+const BEARER_PATTERN=/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const EARTH_RADIUS_METERS=6371000;
+
+const isPlainObject=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+
+function passesLuhn(digits){
+ let sum=0,dbl=false;
+ for(let i=digits.length-1;i>=0;i--){
+  let n=digits.charCodeAt(i)-48;
+  if(dbl){n*=2;if(n>9)n-=9;}
+  sum+=n;dbl=!dbl;
+ }
+ return sum%10===0;
+}
+
+function isCardLike(match){
+ const digits=match.replace(/\D/g,'');
+ return digits.length>=15&&digits.length<=19||digits.length>=13&&digits.length<=14&&passesLuhn(digits);
+}
+
+function redactSecrets(value){
+ if(typeof value!=='string')return '';
+ return value
+  .replace(CARD_DIGITS_PATTERN,m=>isCardLike(m)?'[REDACTED_CARD]':m)
+  .replace(BEARER_PATTERN,'[REDACTED_TOKEN]');
+}
+
+function sanitizeText(value){
+ return redactSecrets(value).slice(0,240);
+}
+
+function containsSensitiveData(value,depth=0){
+ if(depth>5||value===null||value===undefined)return false;
+ if(typeof value==='string'){
+  for(const match of value.matchAll(CARD_DIGITS_PATTERN))if(isCardLike(match[0]))return true;
+  BEARER_PATTERN.lastIndex=0;
+  return BEARER_PATTERN.test(value);
+ }
+ if(Array.isArray(value))return value.some(item=>containsSensitiveData(item,depth+1));
+ if(typeof value==='object'){
+  for(const [key,entry] of Object.entries(value)){
+   if(SENSITIVE_KEY_PATTERN.test(key))return true;
+   if(containsSensitiveData(entry,depth+1))return true;
+  }
+ }
+ return false;
+}
+
+function extractSenderDomain(fromHeader){
+ const trimmed=fromHeader.trim();
+ if(!trimmed||trimmed.length>320||/[\r\n]/.test(trimmed))return '';
+ let address=trimmed;
+ if(trimmed.includes('<')||trimmed.includes('>')){
+  const angle=/^[^<>]*<([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+)>$/.exec(trimmed);
+  if(!angle)return '';
+  address=angle[1];
+ }
+ const bare=/^[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)$/.exec(address);
+ return bare?bare[1].toLowerCase():'';
+}
+
+export function sanitizeAuditEntry(entry){
+ const clean={};
+ if(!isPlainObject(entry))return Object.freeze(clean);
+ for(const [key,value] of Object.entries(entry)){
+  if(SENSITIVE_KEY_PATTERN.test(key))continue;
+  if(value===undefined||value===null)continue;
+  if(typeof value==='string')clean[key]=sanitizeText(value);
+  else if(typeof value==='number'&&Number.isFinite(value))clean[key]=value;
+  else if(typeof value==='boolean')clean[key]=value;
+ }
+ return Object.freeze(clean);
+}
+
+async function sha256Hex(payload){
+ const bytes=new TextEncoder().encode(JSON.stringify(payload));
+ const buffer=await crypto.subtle.digest('SHA-256',bytes);
+ return Array.from(new Uint8Array(buffer),b=>b.toString(16).padStart(2,'0')).join('');
+}
+
+function haversineMeters(lat1,lon1,lat2,lon2){
+ const toRad=deg=>deg*Math.PI/180;
+ const dLat=toRad(lat2-lat1),dLon=toRad(lon2-lon1);
+ const a=Math.sin(dLat/2)**2+Math.cos(toRad(lat1))*Math.cos(toRad(lat2))*Math.sin(dLon/2)**2;
+ return 2*EARTH_RADIUS_METERS*Math.asin(Math.min(1,Math.sqrt(a)));
+}
+
+function validateZone(zone){
+ if(!isPlainObject(zone)||typeof zone.code!=='string'||!ZONE_PATTERN.test(zone.code)||
+    typeof zone.label!=='string'||!zone.label.trim()||zone.label.length>120||
+    typeof zone.region!=='string'||!Object.hasOwn(REGION_HANDOFF_URLS,zone.region)||
+    typeof zone.lat!=='number'||!Number.isFinite(zone.lat)||zone.lat<-90||zone.lat>90||
+    typeof zone.lon!=='number'||!Number.isFinite(zone.lon)||zone.lon<-180||zone.lon>180||
+    !Number.isSafeInteger(zone.maxStayMinutes)||zone.maxStayMinutes<5||zone.maxStayMinutes>10080||
+    typeof zone.allowExtend!=='boolean'||
+    !Number.isSafeInteger(zone.ratePerHourCents)||zone.ratePerHourCents<0||
+    (zone.serviceFeeCents!==undefined&&(!Number.isSafeInteger(zone.serviceFeeCents)||zone.serviceFeeCents<0))||
+    typeof zone.currency!=='string'||!CURRENCY_PATTERN.test(zone.currency)||
+    containsSensitiveData(zone))throw Error('Invalid PayByPhone zone configuration');
+ return Object.freeze({
+  code:zone.code,
+  label:zone.label.trim(),
+  region:zone.region,
+  lat:zone.lat,
+  lon:zone.lon,
+  maxStayMinutes:zone.maxStayMinutes,
+  allowExtend:zone.allowExtend,
+  ratePerHourCents:zone.ratePerHourCents,
+  serviceFeeCents:zone.serviceFeeCents||0,
+  currency:zone.currency
+ });
+}
+
+function validateVehicle(vehicle){
+ if(!isPlainObject(vehicle)||typeof vehicle.id!=='string'||!ID_PATTERN.test(vehicle.id)||
+    typeof vehicle.label!=='string'||!vehicle.label.trim()||vehicle.label.length>80||
+    typeof vehicle.plateHint!=='string'||!vehicle.plateHint.trim()||vehicle.plateHint.length>16||
+    containsSensitiveData(vehicle))throw Error('Invalid PayByPhone vehicle configuration');
+ return Object.freeze({
+  id:vehicle.id,
+  label:vehicle.label.trim(),
+  plateHint:vehicle.plateHint.trim()
+ });
+}
+
+function buildHandoff({zone,vehicle,durationMinutes,operation,totalCostCents,currency}){
+ const url=REGION_HANDOFF_URLS[zone.region];
+ return Object.freeze({
+  mode:'official_app_or_mobile_web',
+  url,
+  region:zone.region,
+  instructions:`Open PayByPhone (${url}), verify zone ${zone.code} (${zone.label}) and vehicle ${vehicle.label} (${vehicle.plateHint}), choose ${durationMinutes} minutes, and complete checkout directly in PayByPhone.`,
+  summary:Object.freeze({
+   operation,
+   zoneCode:zone.code,
+   zoneLabel:zone.label,
+   vehicleId:vehicle.id,
+   vehicleLabel:vehicle.label,
+   plateHint:vehicle.plateHint,
+   durationMinutes,
+   estimatedTotalCostCents:totalCostCents,
+   currency
+  })
+ });
+}
+
+export function buildExpirationReminders(session,{leadMinutes=[15,5],room='parents',now=Date.now()}={}){
+ if(!isPlainObject(session)||typeof session.sessionId!=='string'||!ID_PATTERN.test(session.sessionId)||
+    typeof session.zoneCode!=='string'||!ZONE_PATTERN.test(session.zoneCode)||
+    typeof session.vehicleId!=='string'||!ID_PATTERN.test(session.vehicleId)||
+    !Number.isSafeInteger(session.expiresAt))throw Error('Invalid parking session for reminders');
+ if(!['family','parents'].includes(room))throw Error('Invalid reminder room');
+ if(!Array.isArray(leadMinutes)||!leadMinutes.length||leadMinutes.some(m=>!Number.isSafeInteger(m)||m<=0||m>1440))throw Error('Invalid lead minutes');
+ if(!Number.isSafeInteger(now))throw Error('Invalid clock value');
+ if(session.expiresAt<=now)return Object.freeze([]);
+ const uniqueLeads=[...new Set(leadMinutes)].sort((a,b)=>b-a);
+ const items=[];
+ for(const minutes of uniqueLeads){
+  const due=session.expiresAt-minutes*60000;
+  if(due<=now)continue;
+  items.push(Object.freeze({
+   id:`paybyphone:${session.sessionId}:${minutes}m`,
+   room,
+   sessionId:session.sessionId,
+   zoneCode:session.zoneCode,
+   vehicleId:session.vehicleId,
+   leadMinutes:minutes,
+   due,
+   dueIso:new Date(due).toISOString(),
+   content:`PayByPhone parking in zone ${session.zoneCode} (${session.vehicleLabel||session.vehicleId}) expires in ${minutes} minutes.`
+  }));
+ }
+ return Object.freeze(items);
+}
+
+export function createPayByPhoneAssistant({
+ enabled=false,
+ resolveMember,
+ allowedRoles=['owner','parent'],
+ zones=[],
+ vehicles=[],
+ provider=null,
+ onAudit=null,
+ now=()=>Date.now(),
+ confirmationTtlMs=5*60*1000,
+ maxTeslaLocationAgeMs=10*60*1000,
+ maxZoneSuggestionDistanceMeters=150
+}={}){
+ if(typeof enabled!=='boolean'||typeof resolveMember!=='function'||typeof now!=='function'||
+    (onAudit!==null&&typeof onAudit!=='function')||
+    !Array.isArray(allowedRoles)||!allowedRoles.length||allowedRoles.some(r=>typeof r!=='string'||!PERMITTED_CONFIG_ROLES.has(r))||
+    !Array.isArray(zones)||!Array.isArray(vehicles)||
+    !Number.isSafeInteger(confirmationTtlMs)||confirmationTtlMs<10000||confirmationTtlMs>15*60*1000||
+    !Number.isSafeInteger(maxTeslaLocationAgeMs)||maxTeslaLocationAgeMs<10000||maxTeslaLocationAgeMs>60*60*1000||
+    !Number.isFinite(maxZoneSuggestionDistanceMeters)||maxZoneSuggestionDistanceMeters<=0||maxZoneSuggestionDistanceMeters>500)throw Error('Invalid PayByPhone assistant configuration');
+ if(provider!==null){
+  if(!isPlainObject(provider)||typeof provider.supportsDirectPayment!=='boolean'||
+     (provider.quote!==undefined&&typeof provider.quote!=='function')||
+     (provider.supportsDirectPayment&&(typeof provider.startSession!=='function'||typeof provider.extendSession!=='function')))throw Error('Invalid PayByPhone provider configuration');
+ }
+
+ const permittedRoles=new Set(allowedRoles);
+ const zoneMap=new Map();
+ for(const z of zones){
+  const validated=validateZone(z);
+  if(zoneMap.has(validated.code))throw Error('Duplicate PayByPhone zone code');
+  zoneMap.set(validated.code,validated);
+ }
+ const vehicleMap=new Map();
+ for(const v of vehicles){
+  const validated=validateVehicle(v);
+  if(vehicleMap.has(validated.id))throw Error('Duplicate PayByPhone vehicle ID');
+  vehicleMap.set(validated.id,validated);
+ }
+
+ const confirmations=new Map();
+ const idempotencyStore=new Map();
+ const sessions=new Map();
+ const auditLog=[];
+
+ async function emitAudit(entry){
+  const clean=sanitizeAuditEntry({timestamp:now(),...entry});
+  auditLog.push(clean);
+  if(auditLog.length>200)auditLog.shift();
+  if(onAudit){
+   try{await onAudit(clean);}catch{/* Audit failure must never alter or repeat a parking operation. */}
+  }
+ }
+
+ async function authorize(actor,{ownerOnly=false}={}){
+  if(!enabled){
+   await emitAudit({action:'access_check',outcome:'denied',reason:'disabled'});
+   return {ok:false,code:'disabled',error:'PayByPhone integration is disabled.'};
+  }
+  const memberId=typeof actor==='string'?actor:isPlainObject(actor)?actor.id:null;
+  if(typeof memberId!=='string'||!ID_PATTERN.test(memberId)){
+   await emitAudit({action:'access_check',outcome:'denied',reason:'unauthorized'});
+   return {ok:false,code:'forbidden',error:'Member is not authorized for PayByPhone actions.'};
+  }
+  let resolved;
+  try{resolved=await resolveMember(memberId);}catch{
+   await emitAudit({action:'access_check',memberId,outcome:'denied',reason:'member_lookup_failed'});
+   return {ok:false,code:'authorization_unavailable',error:'Member authorization check failed.'};
+  }
+  const allowed=resolved&&resolved.id===memberId&&resolved.active!==false&&
+   (ownerOnly?resolved.role==='owner':permittedRoles.has(resolved.role));
+  if(!allowed){
+   await emitAudit({action:'access_check',memberId,outcome:'denied',reason:'forbidden_role'});
+   return {ok:false,code:'forbidden',error:'Member is not authorized for PayByPhone actions.'};
+  }
+  return {ok:true,member:Object.freeze({id:resolved.id,role:resolved.role})};
+ }
+
+ async function rejectSensitive(action,memberId,input){
+  if(!containsSensitiveData(input))return null;
+  await emitAudit({action,memberId,outcome:'rejected',reason:'sensitive_data_rejected'});
+  return {ok:false,code:'sensitive_data_rejected',error:'Payment card details and account secrets are not accepted.'};
+ }
+
+ function snapshotSession(session,currentTime){
+  const expired=session.expiresAt<=currentTime;
+  return Object.freeze({
+   ...session,
+   status:expired?'expired':'active',
+   remainingMinutes:expired?0:Math.ceil((session.expiresAt-currentTime)/60000)
+  });
+ }
+
+ return Object.freeze({
+  enabled,
+  directPaymentSupported:Boolean(provider?.supportsDirectPayment),
+
+  async suggestZonesFromTeslaLocation(actor,location){
+   const auth=await authorize(actor);
+   if(!auth.ok)return auth;
+   const sensitive=await rejectSensitive('tesla_zone_suggest',auth.member.id,location);
+   if(sensitive)return sensitive;
+   if(!isPlainObject(location)||typeof location.vehicleId!=='string'||!vehicleMap.has(location.vehicleId)||
+      typeof location.lat!=='number'||!Number.isFinite(location.lat)||location.lat<-90||location.lat>90||
+      typeof location.lon!=='number'||!Number.isFinite(location.lon)||location.lon<-180||location.lon>180||
+      !Number.isSafeInteger(location.parkedAt)){
+    await emitAudit({action:'tesla_zone_suggest',memberId:auth.member.id,outcome:'rejected',reason:'invalid_location'});
+    return {ok:false,code:'invalid_location',error:'Valid Tesla vehicle ID, coordinates, and parked timestamp are required.'};
+   }
+   if(location.shiftState!==undefined&&location.shiftState!=='P'){
+    await emitAudit({action:'tesla_zone_suggest',memberId:auth.member.id,vehicleId:location.vehicleId,outcome:'rejected',reason:'vehicle_not_parked'});
+    return {ok:false,code:'vehicle_not_parked',error:'Vehicle must be in Park before suggesting parking zones.'};
+   }
+   const currentTime=now();
+   if(location.parkedAt>currentTime+60000||currentTime-location.parkedAt>maxTeslaLocationAgeMs){
+    await emitAudit({action:'tesla_zone_suggest',memberId:auth.member.id,vehicleId:location.vehicleId,outcome:'rejected',reason:'location_stale'});
+    return {ok:false,code:'location_stale',error:'Parked location snapshot is stale; verify the posted zone sign manually.'};
+   }
+   let lowAccuracyWarning=false;
+   if(location.accuracyMeters!==undefined){
+    if(typeof location.accuracyMeters!=='number'||!Number.isFinite(location.accuracyMeters)||location.accuracyMeters<=0){
+     return {ok:false,code:'invalid_location',error:'GPS accuracy must be a positive number.'};
+    }
+    if(location.accuracyMeters>250){
+     await emitAudit({action:'tesla_zone_suggest',memberId:auth.member.id,vehicleId:location.vehicleId,outcome:'rejected',reason:'location_inaccurate'});
+     return {ok:false,code:'location_inaccurate',error:'GPS accuracy is too low for zone suggestions; read the posted parking sign.'};
+    }
+    lowAccuracyWarning=location.accuracyMeters>100;
+   }
+   const vehicle=vehicleMap.get(location.vehicleId);
+   const candidates=[];
+   for(const zone of zoneMap.values()){
+    const distanceMeters=Math.round(haversineMeters(location.lat,location.lon,zone.lat,zone.lon));
+    if(distanceMeters<=maxZoneSuggestionDistanceMeters){
+     candidates.push(Object.freeze({
+      zoneCode:zone.code,
+      label:zone.label,
+      region:zone.region,
+      distanceMeters,
+      maxStayMinutes:zone.maxStayMinutes,
+      allowExtend:zone.allowExtend,
+      ratePerHourCents:zone.ratePerHourCents,
+      serviceFeeCents:zone.serviceFeeCents,
+      currency:zone.currency
+     }));
+    }
+   }
+   candidates.sort((a,b)=>a.distanceMeters-b.distanceMeters||a.zoneCode.localeCompare(b.zoneCode));
+   const top=Object.freeze(candidates.slice(0,3));
+   await emitAudit({action:'tesla_zone_suggest',memberId:auth.member.id,vehicleId:vehicle.id,outcome:'succeeded',candidateCount:top.length});
+   return Object.freeze({
+    ok:true,
+    vehicleId:vehicle.id,
+    vehicleLabel:vehicle.label,
+    plateHint:vehicle.plateHint,
+    candidates:top,
+    lowAccuracyWarning,
+    requiresUserVerification:true,
+    autoChargeAllowed:false,
+    verificationNotice:'GPS suggestions may be inaccurate across streets or garages. Confirm the exact posted PayByPhone zone code and vehicle before starting or extending parking.'
+   });
+  },
+
+  async prepareConfirmation(actor,request){
+   const auth=await authorize(actor);
+   if(!auth.ok)return auth;
+   const sensitive=await rejectSensitive('prepare_confirmation',auth.member.id,request);
+   if(sensitive)return sensitive;
+   if(!isPlainObject(request)||!['start','extend'].includes(request.operation)){
+    return {ok:false,code:'invalid_request',error:'Operation must be start or extend.'};
+   }
+   if(request.zoneVerifiedByUser!==true||request.vehicleVerifiedByUser!==true){
+    await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,outcome:'rejected',reason:'verification_required'});
+    return {ok:false,code:'verification_required',error:'Explicit user verification of the posted zone code and vehicle is required.'};
+   }
+   const zone=typeof request.zoneCode==='string'?zoneMap.get(request.zoneCode):null;
+   if(!zone){
+    await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,outcome:'rejected',reason:'invalid_zone'});
+    return {ok:false,code:'invalid_zone',error:'Parking zone code is unrecognized or unverified.'};
+   }
+   const vehicle=typeof request.vehicleId==='string'?vehicleMap.get(request.vehicleId):null;
+   if(!vehicle){
+    await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,outcome:'rejected',reason:'invalid_vehicle'});
+    return {ok:false,code:'invalid_vehicle',error:'Vehicle is not registered for PayByPhone assistance.'};
+   }
+   if(!Number.isSafeInteger(request.durationMinutes)||request.durationMinutes<5||request.durationMinutes>zone.maxStayMinutes){
+    await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,zoneCode:zone.code,vehicleId:vehicle.id,outcome:'rejected',reason:'invalid_duration'});
+    return {ok:false,code:'invalid_duration',error:`Duration must be between 5 and ${zone.maxStayMinutes} minutes for zone ${zone.code}.`};
+   }
+   const currentTime=now();
+   let sessionId=null;
+   if(request.operation==='extend'){
+    if(!zone.allowExtend){
+     await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,zoneCode:zone.code,outcome:'rejected',reason:'extension_not_allowed'});
+     return {ok:false,code:'extension_not_allowed',error:`Extensions are not allowed in zone ${zone.code}.`};
+    }
+    if(typeof request.sessionId!=='string'||!sessions.has(request.sessionId)){
+     await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,zoneCode:zone.code,outcome:'rejected',reason:'session_not_found'});
+     return {ok:false,code:'session_not_found',error:'Active parking session was not found.'};
+    }
+    const existing=sessions.get(request.sessionId);
+    if(existing.expiresAt<=currentTime){
+     await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,sessionId:existing.sessionId,outcome:'rejected',reason:'session_expired'});
+     return {ok:false,code:'session_expired',error:'Expired parking sessions cannot be extended; start a new verified session instead.'};
+    }
+    if(existing.zoneCode!==zone.code||existing.vehicleId!==vehicle.id){
+     await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,sessionId:existing.sessionId,outcome:'rejected',reason:'session_mismatch'});
+     return {ok:false,code:'session_mismatch',error:'Extension zone and vehicle must match the active parking session.'};
+    }
+    if(existing.totalMinutes+request.durationMinutes>zone.maxStayMinutes){
+     await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,sessionId:existing.sessionId,outcome:'rejected',reason:'max_stay_exceeded'});
+     return {ok:false,code:'max_stay_exceeded',error:`Extension exceeds the ${zone.maxStayMinutes}-minute maximum stay for zone ${zone.code}.`};
+    }
+    sessionId=existing.sessionId;
+   }
+
+   let totalCostCents=Math.ceil((request.durationMinutes/60)*zone.ratePerHourCents)+zone.serviceFeeCents;
+   let currency=zone.currency;
+   if(provider?.supportsDirectPayment&&typeof provider.quote==='function'){
+    try{
+     const quoted=await provider.quote({operation:request.operation,zoneCode:zone.code,vehicleId:vehicle.id,durationMinutes:request.durationMinutes,sessionId});
+     if(!isPlainObject(quoted)||!Number.isSafeInteger(quoted.totalCostCents)||quoted.totalCostCents<0||typeof quoted.currency!=='string'||!CURRENCY_PATTERN.test(quoted.currency)){
+      throw Error('invalid quote');
+     }
+     totalCostCents=quoted.totalCostCents;
+     currency=quoted.currency;
+    }catch{
+     await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,zoneCode:zone.code,outcome:'failed',reason:'quote_unavailable'});
+     return {ok:false,code:'quote_unavailable',error:'Unable to retrieve a verified parking cost quote from PayByPhone.',handoff:buildHandoff({zone,vehicle,durationMinutes:request.durationMinutes,operation:request.operation,totalCostCents,currency})};
+    }
+   }
+
+   const canonicalPayload=Object.freeze({
+    operation:request.operation,
+    memberId:auth.member.id,
+    vehicleId:vehicle.id,
+    zoneCode:zone.code,
+    durationMinutes:request.durationMinutes,
+    totalCostCents,
+    currency,
+    sessionId
+   });
+   const confirmationDigest=await sha256Hex(canonicalPayload);
+   const confirmationId=crypto.randomUUID();
+   const expiresAt=currentTime+confirmationTtlMs;
+   confirmations.set(confirmationId,{
+    confirmationId,
+    digest:confirmationDigest,
+    payload:canonicalPayload,
+    expiresAt,
+    used:false
+   });
+
+   const handoff=buildHandoff({zone,vehicle,durationMinutes:request.durationMinutes,operation:request.operation,totalCostCents,currency});
+   await emitAudit({
+    action:'prepare_confirmation',
+    memberId:auth.member.id,
+    operation:request.operation,
+    zoneCode:zone.code,
+    vehicleId:vehicle.id,
+    durationMinutes:request.durationMinutes,
+    totalCostCents,
+    currency,
+    outcome:'prepared'
+   });
+   return Object.freeze({
+    ok:true,
+    confirmationId,
+    confirmationDigest,
+    expiresAt,
+    directPaymentSupported:Boolean(provider?.supportsDirectPayment),
+    summary:Object.freeze({
+     operation:request.operation,
+     vehicleId:vehicle.id,
+     vehicleLabel:vehicle.label,
+     plateHint:vehicle.plateHint,
+     zoneCode:zone.code,
+     zoneLabel:zone.label,
+     durationMinutes:request.durationMinutes,
+     totalCostCents,
+     currency,
+     sessionId
+    }),
+    handoff
+   });
+  },
+
+  async executeParkingAction(actor,request){
+   const auth=await authorize(actor);
+   if(!auth.ok)return auth;
+   const sensitive=await rejectSensitive('execute_parking',auth.member.id,request);
+   if(sensitive)return sensitive;
+   if(!isPlainObject(request)||typeof request.idempotencyKey!=='string'||!IDEMPOTENCY_PATTERN.test(request.idempotencyKey)){
+    return {ok:false,code:'invalid_idempotency_key',error:'A valid idempotency key (8-128 characters) is required.'};
+   }
+   const key=request.idempotencyKey;
+   const existingRecord=idempotencyStore.get(key);
+   if(existingRecord){
+    if(existingRecord.memberId!==auth.member.id||(request.confirmationDigest&&existingRecord.digest!==request.confirmationDigest)){
+     await emitAudit({action:'execute_parking',memberId:auth.member.id,outcome:'rejected',reason:'idempotency_conflict'});
+     return {ok:false,code:'idempotency_conflict',error:'Idempotency key was already used for a different member or confirmation.'};
+    }
+    if(existingRecord.status==='in_flight'){
+     const resolved=await existingRecord.promise;
+     return Object.freeze({...resolved,duplicate:true});
+    }
+    if(existingRecord.status==='uncertain'){
+     await emitAudit({action:'execute_parking',memberId:auth.member.id,outcome:'blocked',reason:'duplicate_uncertain'});
+     return Object.freeze({ok:false,code:'payment_uncertain',duplicate:true,retryAllowed:false,error:'Previous payment attempt had an uncertain result; verify directly in PayByPhone before retrying.'});
+    }
+    if(existingRecord.status==='failed'){
+     await emitAudit({action:'execute_parking',memberId:auth.member.id,outcome:'blocked',reason:'duplicate_failed'});
+     return Object.freeze({ok:false,code:'duplicate_request',duplicate:true,retryAllowed:false,error:'This idempotency key already failed; inspect the failure and create a fresh confirmation if needed.'});
+    }
+    await emitAudit({action:'execute_parking',memberId:auth.member.id,outcome:'replayed',reason:'idempotent_replay'});
+    return Object.freeze({...existingRecord.result,duplicate:true});
+   }
+
+   if(request.confirmExactCharge!==true||typeof request.confirmationId!=='string'||typeof request.confirmationDigest!=='string'||!isPlainObject(request.confirmedDetails)){
+    await emitAudit({action:'execute_parking',memberId:auth.member.id,outcome:'rejected',reason:'confirmation_required'});
+    return {ok:false,code:'confirmation_required',error:'Explicit confirmation of vehicle, zone, duration, and total cost is required before executing.'};
+   }
+   const pending=confirmations.get(request.confirmationId);
+   if(!pending||pending.payload.memberId!==auth.member.id){
+    await emitAudit({action:'execute_parking',memberId:auth.member.id,outcome:'rejected',reason:'confirmation_not_found'});
+    return {ok:false,code:'confirmation_required',error:'Matching pending confirmation was not found.'};
+   }
+   const currentTime=now();
+   if(pending.used){
+    await emitAudit({action:'execute_parking',memberId:auth.member.id,outcome:'rejected',reason:'confirmation_already_used'});
+    return {ok:false,code:'duplicate_request',error:'Confirmation has already been used.'};
+   }
+   if(pending.expiresAt<=currentTime){
+    await emitAudit({action:'execute_parking',memberId:auth.member.id,outcome:'rejected',reason:'confirmation_expired'});
+    return {ok:false,code:'confirmation_expired',error:'Confirmation expired; prepare a fresh parking confirmation.'};
+   }
+   const echoed=request.confirmedDetails;
+   const detailsMatch=
+    pending.digest===request.confirmationDigest&&
+    echoed.vehicleId===pending.payload.vehicleId&&
+    echoed.zoneCode===pending.payload.zoneCode&&
+    echoed.durationMinutes===pending.payload.durationMinutes&&
+    echoed.totalCostCents===pending.payload.totalCostCents&&
+    echoed.currency===pending.payload.currency&&
+    (echoed.sessionId??null)===pending.payload.sessionId;
+   if(!detailsMatch){
+    await emitAudit({action:'execute_parking',memberId:auth.member.id,outcome:'rejected',reason:'confirmation_mismatch'});
+    return {ok:false,code:'confirmation_mismatch',error:'Confirmed vehicle, zone, duration, or total cost does not match the prepared quote.'};
+   }
+
+   const zone=zoneMap.get(pending.payload.zoneCode);
+   const vehicle=vehicleMap.get(pending.payload.vehicleId);
+   let targetSession=null;
+   if(pending.payload.operation==='extend'){
+    targetSession=sessions.get(pending.payload.sessionId);
+    if(!targetSession||targetSession.expiresAt<=currentTime){
+     await emitAudit({action:'execute_parking',memberId:auth.member.id,sessionId:pending.payload.sessionId,outcome:'rejected',reason:'session_expired'});
+     return {ok:false,code:'session_expired',error:'Parking session expired before extension could be executed.'};
+    }
+   }
+
+   const handoff=buildHandoff({
+    zone,
+    vehicle,
+    durationMinutes:pending.payload.durationMinutes,
+    operation:pending.payload.operation,
+    totalCostCents:pending.payload.totalCostCents,
+    currency:pending.payload.currency
+   });
+
+   // Claim confirmation and idempotency slot synchronously before any async provider work.
+   pending.used=true;
+
+   if(!provider||provider.supportsDirectPayment!==true){
+    const result=Object.freeze({
+     ok:true,
+     status:'handoff_required',
+     duplicate:false,
+     directPaymentSupported:false,
+     handoff
+    });
+    idempotencyStore.set(key,{status:'handoff_required',memberId:auth.member.id,digest:pending.digest,result});
+    await emitAudit({
+     action:'execute_parking',
+     memberId:auth.member.id,
+     operation:pending.payload.operation,
+     zoneCode:zone.code,
+     vehicleId:vehicle.id,
+     durationMinutes:pending.payload.durationMinutes,
+     totalCostCents:pending.payload.totalCostCents,
+     currency:pending.payload.currency,
+     outcome:'handoff_required'
+    });
+    return result;
+   }
+
+   let resolveInFlight;
+   const inFlightPromise=new Promise(resolve=>{resolveInFlight=resolve;});
+   idempotencyStore.set(key,{status:'in_flight',memberId:auth.member.id,digest:pending.digest,promise:inFlightPromise});
+
+   try{
+    let providerResponse;
+    if(pending.payload.operation==='start'){
+     providerResponse=await provider.startSession({
+      idempotencyKey:key,
+      memberId:auth.member.id,
+      vehicleId:vehicle.id,
+      zoneCode:zone.code,
+      durationMinutes:pending.payload.durationMinutes,
+      totalCostCents:pending.payload.totalCostCents,
+      currency:pending.payload.currency
+     });
+    }else{
+     providerResponse=await provider.extendSession({
+      idempotencyKey:key,
+      memberId:auth.member.id,
+      sessionId:targetSession.sessionId,
+      providerSessionId:targetSession.providerSessionId,
+      vehicleId:vehicle.id,
+      zoneCode:zone.code,
+      durationMinutes:pending.payload.durationMinutes,
+      totalCostCents:pending.payload.totalCostCents,
+      currency:pending.payload.currency
+     });
+    }
+    const afterTime=now();
+    if(!isPlainObject(providerResponse)||typeof providerResponse.providerSessionId!=='string'||!ID_PATTERN.test(providerResponse.providerSessionId)||
+       !Number.isSafeInteger(providerResponse.expiresAt)||providerResponse.expiresAt<=afterTime){
+     const invalidErr=Error('Provider returned an invalid session confirmation');
+     invalidErr.uncertain=true;
+     throw invalidErr;
+    }
+
+    let updatedSession;
+    if(pending.payload.operation==='start'){
+     const sessionId=crypto.randomUUID();
+     updatedSession={
+      sessionId,
+      providerSessionId:providerResponse.providerSessionId,
+      memberId:auth.member.id,
+      vehicleId:vehicle.id,
+      vehicleLabel:vehicle.label,
+      zoneCode:zone.code,
+      zoneLabel:zone.label,
+      startedAt:Number.isSafeInteger(providerResponse.startedAt)?providerResponse.startedAt:afterTime,
+      expiresAt:providerResponse.expiresAt,
+      totalMinutes:pending.payload.durationMinutes,
+      totalCostCents:pending.payload.totalCostCents,
+      currency:pending.payload.currency,
+      source:'provider_api'
+     };
+     sessions.set(sessionId,updatedSession);
+    }else{
+     updatedSession={
+      ...targetSession,
+      providerSessionId:providerResponse.providerSessionId,
+      expiresAt:providerResponse.expiresAt,
+      totalMinutes:targetSession.totalMinutes+pending.payload.durationMinutes,
+      totalCostCents:targetSession.totalCostCents+pending.payload.totalCostCents
+     };
+     sessions.set(targetSession.sessionId,updatedSession);
+    }
+
+    const sessionView=snapshotSession(updatedSession,afterTime);
+    const reminders=buildExpirationReminders(updatedSession,{now:afterTime});
+    const result=Object.freeze({
+     ok:true,
+     status:'confirmed',
+     duplicate:false,
+     directPaymentSupported:true,
+     session:sessionView,
+     reminders
+    });
+    idempotencyStore.set(key,{status:'succeeded',memberId:auth.member.id,digest:pending.digest,result});
+    await emitAudit({
+     action:'execute_parking',
+     memberId:auth.member.id,
+     operation:pending.payload.operation,
+     sessionId:updatedSession.sessionId,
+     zoneCode:zone.code,
+     vehicleId:vehicle.id,
+     durationMinutes:pending.payload.durationMinutes,
+     totalCostCents:pending.payload.totalCostCents,
+     currency:pending.payload.currency,
+     outcome:'confirmed'
+    });
+    resolveInFlight(result);
+    return result;
+   }catch(err){
+    const definiteFailure=Boolean(err&&(err.definiteFailure===true||err.code==='payment_declined'||err.code==='zone_rejected'));
+    const status=definiteFailure?'failed':'uncertain';
+    const code=definiteFailure?'payment_failed':'payment_uncertain';
+    const message=definiteFailure
+     ?'PayByPhone declined the parking payment. No automatic retry was attempted.'
+     :'PayByPhone result is uncertain. Do not retry automatically; verify active sessions directly in PayByPhone first.';
+    const failureResult=Object.freeze({
+     ok:false,
+     code,
+     duplicate:false,
+     retryAllowed:false,
+     error:message,
+     handoff
+    });
+    idempotencyStore.set(key,{status,memberId:auth.member.id,digest:pending.digest,result:failureResult});
+    await emitAudit({
+     action:'execute_parking',
+     memberId:auth.member.id,
+     operation:pending.payload.operation,
+     zoneCode:zone.code,
+     vehicleId:vehicle.id,
+     outcome:status,
+     reason:code
+    });
+    resolveInFlight(failureResult);
+    return failureResult;
+   }
+  },
+
+  async recordManualSession(actor,details){
+   const auth=await authorize(actor);
+   if(!auth.ok)return auth;
+   const sensitive=await rejectSensitive('record_manual_session',auth.member.id,details);
+   if(sensitive)return sensitive;
+   if(!isPlainObject(details))return {ok:false,code:'invalid_request',error:'Session details are required.'};
+   const zone=typeof details.zoneCode==='string'?zoneMap.get(details.zoneCode):null;
+   if(!zone)return {ok:false,code:'invalid_zone',error:'Parking zone code is unrecognized.'};
+   const vehicle=typeof details.vehicleId==='string'?vehicleMap.get(details.vehicleId):null;
+   if(!vehicle)return {ok:false,code:'invalid_vehicle',error:'Vehicle is not registered.'};
+   const currentTime=now();
+   const startedAt=details.startedAt===undefined?currentTime:details.startedAt;
+   if(!Number.isSafeInteger(startedAt)||!Number.isSafeInteger(details.expiresAt)||details.expiresAt<=startedAt||details.expiresAt<=currentTime){
+    return {ok:false,code:'invalid_session_window',error:'Manual session must have a valid future expiration time.'};
+   }
+   const totalMinutes=Math.ceil((details.expiresAt-startedAt)/60000);
+   if(totalMinutes>zone.maxStayMinutes){
+    return {ok:false,code:'invalid_duration',error:`Recorded session exceeds zone ${zone.code} maximum stay.`};
+   }
+   const totalCostCents=details.totalCostCents===undefined?0:details.totalCostCents;
+   const currency=details.currency===undefined?zone.currency:details.currency;
+   if(!Number.isSafeInteger(totalCostCents)||totalCostCents<0||typeof currency!=='string'||!CURRENCY_PATTERN.test(currency)){
+    return {ok:false,code:'invalid_amount',error:'Invalid parking cost or currency.'};
+   }
+   const sessionId=crypto.randomUUID();
+   const record={
+    sessionId,
+    providerSessionId:null,
+    memberId:auth.member.id,
+    vehicleId:vehicle.id,
+    vehicleLabel:vehicle.label,
+    zoneCode:zone.code,
+    zoneLabel:zone.label,
+    startedAt,
+    expiresAt:details.expiresAt,
+    totalMinutes,
+    totalCostCents,
+    currency,
+    source:'manual_handoff'
+   };
+   sessions.set(sessionId,record);
+   const reminders=buildExpirationReminders(record,{now:currentTime});
+   await emitAudit({action:'record_manual_session',memberId:auth.member.id,sessionId,zoneCode:zone.code,vehicleId:vehicle.id,totalCostCents,currency,outcome:'recorded'});
+   return Object.freeze({ok:true,session:snapshotSession(record,currentTime),reminders});
+  },
+
+  async getSession(actor,sessionId){
+   const auth=await authorize(actor);
+   if(!auth.ok)return auth;
+   if(typeof sessionId!=='string'||!sessions.has(sessionId))return {ok:false,code:'session_not_found',error:'Parking session not found.'};
+   return Object.freeze({ok:true,session:snapshotSession(sessions.get(sessionId),now())});
+  },
+
+  async listExpirationReminders(actor,{leadMinutes=[15,5],room='parents'}={}){
+   const auth=await authorize(actor);
+   if(!auth.ok)return auth;
+   if(!['family','parents'].includes(room))return {ok:false,code:'invalid_room',error:'Reminder room must be family or parents.'};
+   if(!Array.isArray(leadMinutes)||!leadMinutes.length||leadMinutes.some(m=>!Number.isSafeInteger(m)||m<=0||m>1440)){
+    return {ok:false,code:'invalid_lead_minutes',error:'Lead minutes must be positive integers up to 1440.'};
+   }
+   const currentTime=now();
+   const scheduled=[];
+   for(const session of sessions.values()){
+    if(session.expiresAt<=currentTime)continue;
+    scheduled.push(...buildExpirationReminders(session,{leadMinutes,room,now:currentTime}));
+   }
+   scheduled.sort((a,b)=>a.due-b.due||a.id.localeCompare(b.id));
+   return Object.freeze({ok:true,reminders:Object.freeze(scheduled)});
+  },
+
+  async parseReceiptEmail(actor,email){
+   const auth=await authorize(actor);
+   if(!auth.ok)return auth;
+   if(!isPlainObject(email)||typeof email.from!=='string'||typeof email.subject!=='string'||typeof email.text!=='string'||email.text.length>16384){
+    return {ok:false,code:'invalid_receipt',error:'Email receipt requires from, subject, and bounded text fields.'};
+   }
+   if(Object.keys(email).some(k=>SENSITIVE_KEY_PATTERN.test(k))){
+    await emitAudit({action:'parse_receipt',memberId:auth.member.id,outcome:'rejected',reason:'sensitive_data_rejected'});
+    return {ok:false,code:'sensitive_data_rejected',error:'Payment card details and account secrets are not accepted.'};
+   }
+   const domain=extractSenderDomain(email.from);
+   const validDomain=OFFICIAL_RECEIPT_DOMAINS.has(domain)||[...OFFICIAL_RECEIPT_DOMAINS].some(d=>domain.endsWith('.'+d));
+   if(!validDomain){
+    await emitAudit({action:'parse_receipt',memberId:auth.member.id,outcome:'rejected',reason:'untrusted_sender'});
+    return {ok:false,code:'untrusted_sender',error:'Receipt sender is not an official PayByPhone domain.'};
+   }
+   const combined=redactSecrets(`${email.subject}\n${email.text}`);
+   const zoneMatch=/\b(?:location|zone)\s*(?:#|code|id)?\s*[:#]?\s*([A-Za-z0-9-]{2,16})\b/i.exec(combined);
+   const amountMatch=/\b(USD|CAD|GBP|EUR|CHF)?\s*([$£€])?\s*(\d{1,5}\.\d{2})\s*(USD|CAD|GBP|EUR|CHF)?\b/i.exec(combined);
+   const durationMatch=/\b(\d{1,4})\s*(minutes?|mins?|hours?|hrs?)\b/i.exec(combined);
+   if(!zoneMatch||!amountMatch){
+    await emitAudit({action:'parse_receipt',memberId:auth.member.id,outcome:'rejected',reason:'unparseable_receipt'});
+    return {ok:false,code:'unparseable_receipt',error:'Could not extract verified zone and amount from receipt.'};
+   }
+   const symbolCurrency={'$':'USD','£':'GBP','€':'EUR'};
+   const currency=(amountMatch[1]||amountMatch[4]||symbolCurrency[amountMatch[2]]||'USD').toUpperCase();
+   const amountCents=Math.round(Number(amountMatch[3])*100);
+   let durationMinutes=null;
+   if(durationMatch){
+    const qty=Number(durationMatch[1]);
+    durationMinutes=/^h/i.test(durationMatch[2])?qty*60:qty;
+   }
+   const expense=Object.freeze({
+    vendor:'PayByPhone',
+    zoneCode:zoneMatch[1],
+    amountCents,
+    currency,
+    durationMinutes,
+    receivedAt:Number.isSafeInteger(email.receivedAt)?email.receivedAt:now()
+   });
+   await emitAudit({action:'parse_receipt',memberId:auth.member.id,zoneCode:expense.zoneCode,totalCostCents:expense.amountCents,currency:expense.currency,outcome:'parsed'});
+   return Object.freeze({ok:true,expense});
+  },
+
+  async getAuditLog(actor){
+   const auth=await authorize(actor,{ownerOnly:true});
+   if(!auth.ok)return auth;
+   return Object.freeze({ok:true,entries:Object.freeze([...auditLog])});
+  }
+ });
+}
