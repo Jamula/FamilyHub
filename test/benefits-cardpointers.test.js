@@ -1,0 +1,1137 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+ OFFICIAL_MCP_ENDPOINT,
+ OFFICIAL_READ_TOOLS,
+ RECONCILIATION_STATUS,
+ CONFIDENCE_LEVEL,
+ SOURCE_STATE,
+ WRITE_OUTCOME,
+ evaluateSourceFreshness,
+ normalizeAccountIdentity,
+ normalizePromotionKey,
+ deduplicateCards,
+ deduplicateOffers,
+ reconcileEntitlements,
+ createCardPointersMcpAdapter,
+ createManualCardPointersAdapter,
+ createCardPointersService
+} from '../src/benefits/cardpointers.js';
+
+const NOW_EPOCH = Math.floor(Date.parse('2026-12-06T22:00:00Z') / 1000);
+const fixedNow = () => NOW_EPOCH;
+
+function mcpJsonResponse(body, status = 200) {
+ return new Response(JSON.stringify(body), {
+  status,
+  headers: { 'content-type': 'application/json' }
+ });
+}
+
+function makeMockMcpFetch({
+ tools = OFFICIAL_READ_TOOLS.map(name => ({ name })),
+ cards = [],
+ offers = [],
+ writeHandler = null,
+ useStructuredContent = false
+} = {}) {
+ const calls = [];
+ const fetchImpl = async (url, init) => {
+  const payload = JSON.parse(init.body);
+  calls.push({ url, method: payload.method, params: payload.params, auth: init.headers.authorization });
+  if (payload.method === 'tools/list') {
+   return mcpJsonResponse({ jsonrpc: '2.0', id: payload.id, result: { tools } });
+  }
+  if (payload.method === 'tools/call') {
+   const { name, arguments: args } = payload.params;
+   if (name === 'list_my_cards') {
+    const data = { count: cards.length, cards };
+    return mcpJsonResponse({
+     jsonrpc: '2.0',
+     id: payload.id,
+     result: useStructuredContent ? { structuredContent: data } : { content: [{ type: 'text', text: JSON.stringify(data) }] }
+    });
+   }
+   if (name === 'list_my_offers') {
+    const data = { count: offers.length, offers };
+    return mcpJsonResponse({
+     jsonrpc: '2.0',
+     id: payload.id,
+     result: useStructuredContent ? { structuredContent: data } : { content: [{ type: 'text', text: JSON.stringify(data) }] }
+    });
+   }
+   if (writeHandler) {
+    return writeHandler(args, payload);
+   }
+  }
+  return mcpJsonResponse({ jsonrpc: '2.0', id: payload.id, error: { code: -32601, message: 'Method not found' } });
+ };
+ return { fetchImpl, calls };
+}
+
+test('default-off service makes zero adapter or consent calls and stays unmounted from worker', async () => {
+ const workerSource = readFileSync(new URL('../src/worker.js', import.meta.url), 'utf8');
+ assert.doesNotMatch(workerSource, /benefits\/cardpointers|createCardPointersService/);
+
+ const service = createCardPointersService({
+  adapter: {
+   discoverCapabilities() { throw Error('must not run while disabled'); },
+   fetchWalletAndOffers() { throw Error('must not run while disabled'); },
+   updateRedemption() { throw Error('must not run while disabled'); }
+  },
+  verifyConsent() { throw Error('must not run while disabled'); }
+ });
+
+ const caps = await service.capabilities();
+ assert.equal(caps.enabled, false);
+ assert.equal(caps.state, SOURCE_STATE.DISABLED);
+ assert.equal(caps.readSupported, false);
+ assert.equal(caps.writeSupported, false);
+ assert.equal(caps.manualFallbackRequired, true);
+ assert.equal(Object.isFrozen(caps), true);
+
+ const synced = await service.sync();
+ assert.equal(synced.ok, false);
+ assert.equal(synced.state, SOURCE_STATE.DISABLED);
+ assert.equal(synced.freshness.status, SOURCE_STATE.DISABLED);
+ assert.equal(synced.manualFallback.required, true);
+
+ const reconciled = service.reconcile();
+ assert.equal(reconciled.ok, false);
+ assert.equal(reconciled.state, SOURCE_STATE.DISABLED);
+ assert.equal(reconciled.totals.entitlementCount, 0);
+
+ const writeRes = await service.updateRedemption({ entitlement: { entitlementId: 'e-1', stableAccountId: 'acct:1' } });
+ assert.equal(writeRes.ok, false);
+ assert.equal(writeRes.outcome, WRITE_OUTCOME.DISABLED);
+ assert.equal(writeRes.manualFallback.required, true);
+});
+
+test('configuration validation rejects invalid service, MCP adapter, and manual snapshot options', () => {
+ assert.throws(() => createCardPointersService({ enabled: 'true' }), /Invalid CardPointers service/);
+ assert.throws(() => createCardPointersService({ allowWrites: 1 }), /Invalid CardPointers service/);
+ assert.throws(() => createCardPointersService({ now: 'not-a-fn' }), /now must be a function/);
+ assert.throws(() => createCardPointersService({ staleAfterSeconds: 0 }), /staleAfterSeconds/);
+ assert.throws(() => createCardPointersService({ maxWriteReceipts: 0 }), /maxWriteReceipts/);
+ assert.throws(() => createCardPointersService({ enabled: true }), /adapter required/);
+ assert.throws(() => createCardPointersService({
+  enabled: true,
+  allowWrites: true,
+  adapter: createManualCardPointersAdapter()
+ }), /verifyConsent required/);
+
+ assert.throws(() => createCardPointersMcpAdapter({
+  endpoint: 'http://mcp.cardpointers.com/mcp',
+  getAccessToken: () => 'tok'
+ }), /Invalid CardPointers MCP endpoint/);
+ assert.throws(() => createCardPointersMcpAdapter({
+  endpoint: 'https://user:pass@mcp.cardpointers.com/mcp',
+  getAccessToken: () => 'tok'
+ }), /Invalid CardPointers MCP endpoint/);
+ assert.throws(() => createCardPointersMcpAdapter({}), /getAccessToken required/);
+ assert.throws(() => createCardPointersMcpAdapter({ getAccessToken: () => 'tok', fetchImpl: null }), /fetchImpl required/);
+ assert.throws(() => createCardPointersMcpAdapter({ getAccessToken: () => 'tok', fetchImpl: () => {}, writeToolName: 'bad tool!' }), /writeToolName/);
+ assert.throws(() => createCardPointersMcpAdapter({ getAccessToken: () => 'tok', fetchImpl: () => {}, timeoutMs: 0 }), /timeoutMs/);
+
+ assert.throws(() => createManualCardPointersAdapter({ cards: 'bad' }), /must be arrays/);
+ assert.throws(() => createManualCardPointersAdapter({ offers: null }), /must be arrays/);
+});
+
+test('card and offer deduplication removes duplicates, preserves per-card entitlements, and rejects PANs', () => {
+ // Full PANs must never be accepted.
+ assert.equal(normalizeAccountIdentity({ accountId: '4111 1111 1111 1111', bank: 'SyntheticBank' }), null);
+ assert.equal(normalizeAccountIdentity({ cardName: 'Card 4111-1111-1111-1111', bank: 'SyntheticBank' }), null);
+ assert.equal(normalizeAccountIdentity({ cardName: 'Platinum', bank: 'SyntheticBank', last4: '4111111111111111' }), null);
+ assert.equal(normalizeAccountIdentity(null), null);
+ assert.equal(normalizeAccountIdentity({}), null);
+ assert.equal(normalizeAccountIdentity({ accountId: 'invalid id with space' }), null);
+ assert.equal(normalizePromotionKey(null), null);
+ assert.equal(normalizePromotionKey({}), null);
+
+ const cardDedup = deduplicateCards([
+  // Physical and wallet duplicate of the same underlying account
+  {
+   id: 'cp-card-1a',
+   accountId: 'syn-plat-01',
+   bank: 'SyntheticBank',
+   card: 'Synthetic Platinum',
+   last4: '1001',
+   profile: 'p1',
+   status: 'approved',
+   annual_fee: 695,
+   syncedAt: '2026-12-05T10:00:00Z'
+  },
+  {
+   id: 'cp-card-1b',
+   accountId: 'syn-plat-01',
+   bank: 'SyntheticBank',
+   card: 'Synthetic Platinum (Physical)',
+   last4: '1001',
+   profile: 'p1',
+   status: 'approved',
+   annual_fee: 695,
+   approval_date: '2024-03-01',
+   syncedAt: '2026-12-06T10:00:00Z'
+  },
+  // Second distinct card of the exact same product (different accountId / last4)
+  {
+   id: 'cp-card-2',
+   accountId: 'syn-plat-02',
+   bank: 'SyntheticBank',
+   card: 'Synthetic Platinum',
+   last4: '2002',
+   profile: 'p2',
+   status: 'approved',
+   annual_fee: 695,
+   syncedAt: '2026-12-06T10:00:00Z'
+  },
+  // Unique card without explicit accountId (for unambiguous name matching)
+  {
+   id: 'cp-card-3',
+   bank: 'SyntheticBank',
+   card: 'Synthetic Gold',
+   last4: '3003',
+   profile: 'p1',
+   status: 'weird-status',
+   syncedAt: '2026-12-06T10:00:00Z'
+  },
+  // Invalid entry with full PAN must be dropped
+  {
+   id: 'cp-bad',
+   accountId: '5500-0000-0000-0004',
+   bank: 'SyntheticBank',
+   card: 'Leaked PAN'
+  }
+ ]);
+
+ assert.equal(cardDedup.cards.length, 3);
+ assert.equal(cardDedup.duplicateCount, 1);
+ assert.equal(cardDedup.droppedInvalidCount, 1);
+ const plat1 = cardDedup.cards.find(c => c.stableAccountId === 'acct:syn-plat-01');
+ assert.deepEqual(plat1.sourceIds, ['cp-card-1a', 'cp-card-1b']);
+ assert.equal(plat1.openedDate, '2024-03-01');
+ const gold = cardDedup.cards.find(c => c.last4 === '3003');
+ assert.equal(gold.status, 'unknown');
+
+ const offerDedup = deduplicateOffers([
+  // Duplicate sync copies of the SAME promotion on Card 1 (via two duplicate card source IDs)
+  {
+   id: 'off-1a',
+   cardId: 'cp-card-1a',
+   merchant: 'SyntheticStream Plus',
+   title: 'Monthly Membership Credit',
+   cadence: 'monthly',
+   periodKey: '2026-12',
+   value: 15,
+   status: 'active',
+   expiration: '2026-12-31',
+   syncedAt: '2026-12-05T10:00:00Z'
+  },
+  {
+   id: 'off-1b',
+   cardId: 'cp-card-1b',
+   merchant: '  syntheticstream   plus ',
+   title: 'Monthly Membership Credit',
+   cadence: 'monthly',
+   periodKey: '2026-12',
+   valueCents: 1500,
+   status: 'active',
+   expiration: '2026-12-31',
+   syncedAt: '2026-12-06T10:00:00Z'
+  },
+  // Same promotion on Card 2 — MUST remain a distinct entitlement!
+  {
+   id: 'off-2',
+   cardId: 'cp-card-2',
+   merchant: 'SyntheticStream Plus',
+   title: 'Monthly Membership Credit',
+   cadence: 'monthly',
+   periodKey: '2026-12',
+   value: 15,
+   status: 'active',
+   expiration: '2026-12-31',
+   syncedAt: '2026-12-06T10:00:00Z'
+  },
+  // Offer matched via unambiguous card descriptor (CLI output without cardId/last4)
+  {
+   id: 'off-3',
+   bank: 'SyntheticBank',
+   card: 'Synthetic Gold',
+   profile: 'p1',
+   merchant: 'SyntheticDining',
+   title: 'Monthly Dining Credit',
+   cadence: 'monthly',
+   expiration: '2026-12-31',
+   value: 10,
+   total_used: 1,
+   total_available: 1
+  },
+  null,
+  { id: 'off-invalid', cardId: 'cp-card-1a' }
+ ], cardDedup.cards);
+
+ assert.equal(offerDedup.entitlements.length, 3);
+ assert.equal(offerDedup.duplicateCount, 1);
+ assert.equal(offerDedup.droppedInvalidCount, 2);
+
+ const streamGroup = offerDedup.promotionGroups.find(g => g.merchant === 'SyntheticStream Plus');
+ assert.equal(streamGroup.eligibleAccountCount, 2);
+ assert.equal(streamGroup.totalEntitlementCents, 3000);
+ assert.equal(streamGroup.entitlementIds.length, 2);
+
+ const plat1Offer = offerDedup.entitlements.find(e => e.stableAccountId === 'acct:syn-plat-01');
+ assert.deepEqual(plat1Offer.sourceOfferIds, ['off-1a', 'off-1b']);
+
+ const goldOffer = offerDedup.entitlements.find(e => e.last4 === '3003');
+ assert.equal(goldOffer.stableAccountId, gold.stableAccountId);
+ assert.equal(goldOffer.cardPointersStatus, 'redeemed');
+
+ // Non-array inputs degrade safely.
+ assert.deepEqual(deduplicateCards(null).cards, []);
+ assert.deepEqual(deduplicateOffers(null).entitlements, []);
+});
+
+test('reimbursed monthly membership still marked unused in CardPointers reconciles as verified_redeemed with drift while preserving sibling card entitlement', () => {
+ const cards = deduplicateCards([
+  { id: 'c1', accountId: 'syn-plat-01', bank: 'SyntheticBank', card: 'Synthetic Platinum', last4: '1001', profile: 'p1' },
+  { id: 'c2', accountId: 'syn-plat-02', bank: 'SyntheticBank', card: 'Synthetic Platinum', last4: '2002', profile: 'p2' }
+ ]).cards;
+
+ const { entitlements } = deduplicateOffers([
+  {
+   id: 'offer-c1-dec',
+   cardId: 'c1',
+   merchant: 'SyntheticStream Plus',
+   title: 'Monthly Membership Credit',
+   cadence: 'monthly',
+   periodKey: '2026-12',
+   valueCents: 1500,
+   status: 'active',
+   totalUsed: 0,
+   totalAvailable: 1,
+   expiration: '2026-12-31',
+   syncedAt: '2026-12-06T20:00:00Z'
+  },
+  {
+   id: 'offer-c2-dec',
+   cardId: 'c2',
+   merchant: 'SyntheticStream Plus',
+   title: 'Monthly Membership Credit',
+   cadence: 'monthly',
+   periodKey: '2026-12',
+   valueCents: 1500,
+   status: 'active',
+   totalUsed: 0,
+   totalAvailable: 1,
+   expiration: '2026-12-31',
+   syncedAt: '2026-12-06T20:00:00Z'
+  }
+ ], cards);
+
+ const cpFreshness = evaluateSourceFreshness({ fetchedAt: '2026-12-06T20:00:00Z', now: fixedNow, mode: 'live' });
+ const financialFreshness = evaluateSourceFreshness({
+  fetchedAt: '2026-12-06T21:00:00Z',
+  now: fixedNow,
+  mode: 'live',
+  authoritative: true
+ });
+
+ const result = reconcileEntitlements({
+  entitlements,
+  cardPointersFreshness: cpFreshness,
+  financialFreshness,
+  now: fixedNow,
+  financialEvidence: [
+   // Card 1: monthly membership charged and reimbursed by statement credit
+   {
+    id: 'tx-charge-1',
+    type: 'charge',
+    status: 'posted',
+    stableAccountId: 'acct:syn-plat-01',
+    merchant: 'SyntheticStream Plus',
+    amountCents: 1500,
+    postedAt: '2026-12-02T12:00:00Z',
+    periodKey: '2026-12'
+   },
+   {
+    id: 'tx-credit-1',
+    type: 'statement_credit',
+    status: 'posted',
+    stableAccountId: 'acct:syn-plat-01',
+    merchant: 'SyntheticStream Plus',
+    amountCents: 1500,
+    postedAt: '2026-12-04T12:00:00Z',
+    periodKey: '2026-12'
+   }
+  ]
+ });
+
+ const card1Rec = result.entitlements.find(e => e.stableAccountId === 'acct:syn-plat-01');
+ const card2Rec = result.entitlements.find(e => e.stableAccountId === 'acct:syn-plat-02');
+
+ assert.equal(card1Rec.status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+ assert.equal(card1Rec.confidence, CONFIDENCE_LEVEL.HIGH);
+ assert.equal(card1Rec.cardPointersStatus, 'active');
+ assert.equal(card1Rec.redeemedAmountCents, 1500);
+ assert.equal(card1Rec.remainingAmountCents, 0);
+ assert.equal(card1Rec.drift, 'reimbursed_but_marked_unused');
+ assert.equal(card1Rec.recommendedAction, 'mark_redeemed_in_cardpointers');
+ assert.ok(card1Rec.evidence.some(ev => ev.kind === 'posted_statement_credit' && ev.verified === true));
+ assert.ok(card1Rec.evidence.some(ev => ev.kind === 'posted_charge' && ev.verified === true));
+ assert.ok(card1Rec.evidence.some(ev => ev.kind === 'cardpointers_status_active'));
+
+ // Sibling card entitlement stays independent and verified unused
+ assert.equal(card2Rec.status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(card2Rec.confidence, CONFIDENCE_LEVEL.HIGH);
+ assert.equal(card2Rec.redeemedAmountCents, 0);
+ assert.equal(card2Rec.remainingAmountCents, 1500);
+ assert.equal(card2Rec.drift, 'none');
+
+ assert.deepEqual(result.totals, {
+  entitlementCount: 2,
+  verifiedRedeemedCount: 1,
+  verifiedUnusedCount: 1,
+  likelyUnusedCount: 0,
+  unverifiedCount: 0,
+  driftCount: 1,
+  totalEntitlementCents: 3000,
+  totalRedeemedCents: 1500,
+  totalRemainingCents: 1500
+ });
+});
+
+test('reconciliation distinguishes all four states, partial credits, reversed credits, receipts, expiry, and staleness', () => {
+ const cards = deduplicateCards([
+  { id: 'c1', accountId: 'syn-1', bank: 'SyntheticBank', card: 'Card One', last4: '1111' }
+ ]).cards;
+
+ const makeOffers = () => deduplicateOffers([
+  // 1. Partial credit with remaining balance
+  { id: 'o1', cardId: 'c1', merchant: 'SyntheticRide', title: 'Monthly Ride Credit', cadence: 'monthly', periodKey: '2026-12', valueCents: 1500, status: 'active', expiration: '2026-12-31' },
+  // 2. Pending credit / charge only -> unverified
+  { id: 'o2', cardId: 'c1', merchant: 'SyntheticDelivery', title: 'Monthly Delivery Credit', cadence: 'monthly', periodKey: '2026-12', valueCents: 1000, status: 'active', expiration: '2026-12-31' },
+  // 3. Receipt only -> unverified
+  { id: 'o3', cardId: 'c1', merchant: 'SyntheticCoffee', title: 'Coffee Offer', periodKey: '2026-12', valueCents: 500, status: 'active', expiration: '2026-12-31' },
+  // 4. Marked redeemed in CardPointers with NO financial credit -> unverified drift
+  { id: 'o4', cardId: 'c1', merchant: 'SyntheticHotel', title: 'Hotel Credit', periodKey: '2026-12', valueCents: 5000, status: 'redeemed', redeemedDate: '2026-12-01', expiration: '2026-12-31' },
+  // 5. Reversed credit should not count as redeemed -> verified_unused (when financial is authoritative)
+  { id: 'o5', cardId: 'c1', merchant: 'SyntheticTransit', title: 'Transit Credit', periodKey: '2026-12', valueCents: 1000, status: 'active', expiration: '2026-12-31' },
+  // 6. Expired unused offer -> remainingAmountCents 0
+  { id: 'o6', cardId: 'c1', merchant: 'SyntheticGym', title: 'November Gym Credit', cadence: 'monthly', periodKey: '2026-11', valueCents: 2000, status: 'active', expiration: '2026-11-30' },
+  // 7. Cleanly unused offer
+  { id: 'o7', cardId: 'c1', merchant: 'SyntheticBooks', title: 'Bookstore Offer', periodKey: '2026-12', valueCents: 800, status: 'active', expiration: '2026-12-31' }
+ ], cards).entitlements;
+
+ const cpFresh = evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow, mode: 'live' });
+ const finFresh = evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow, mode: 'live', authoritative: true });
+ const finUnavailable = evaluateSourceFreshness({ available: false, reason: 'bank_feed_not_connected' });
+ const cpStale = evaluateSourceFreshness({ fetchedAt: '2026-12-01T00:00:00Z', now: fixedNow, mode: 'live', staleAfterSeconds: 3600 });
+
+ const financialEvidence = [
+  { id: 'fin-partial', type: 'reimbursement', status: 'posted', issuer: 'SyntheticBank', last4: '1111', merchant: 'SyntheticRide', amountCents: 600, postedAt: '2026-12-03T10:00:00Z' },
+  { id: 'fin-pending-cr', type: 'credit', status: 'pending', accountId: 'syn-1', merchant: 'SyntheticDelivery', amountCents: 1000, observedAt: '2026-12-05T10:00:00Z' },
+  { id: 'fin-pending-chg', type: 'charge', status: 'pending', accountId: 'syn-1', merchant: 'SyntheticDelivery', amountCents: 1000, observedAt: '2026-12-05T09:00:00Z' },
+  { id: 'fin-reversed', type: 'statement_credit', status: 'reversed', accountId: 'syn-1', merchant: 'SyntheticTransit', amountCents: 1000, postedAt: '2026-12-04T10:00:00Z' },
+  // Wrong period should not match December SyntheticBooks
+  { id: 'fin-wrong-period', type: 'statement_credit', status: 'posted', accountId: 'syn-1', merchant: 'SyntheticBooks', amountCents: 800, postedAt: '2026-11-10T10:00:00Z', periodKey: '2026-11' }
+ ];
+ const receiptEvidence = [
+  { merchant: 'SyntheticCoffee', amountCents: 500, observedAt: '2026-12-05T15:00:00Z', last4: '1111' },
+  // Receipt for a different card must not match Card One
+  { merchant: 'SyntheticBooks', amountCents: 800, observedAt: '2026-12-05T15:00:00Z', last4: '9999' }
+ ];
+
+ // Case A: Authoritative fresh financial feed
+ const withFin = reconcileEntitlements({
+  entitlements: makeOffers(),
+  financialEvidence,
+  receiptEvidence,
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finFresh,
+  now: fixedNow
+ });
+ const byMerchant = m => withFin.entitlements.find(e => e.merchant === m);
+
+ assert.equal(byMerchant('SyntheticRide').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(byMerchant('SyntheticRide').partiallyRedeemed, true);
+ assert.equal(byMerchant('SyntheticRide').redeemedAmountCents, 600);
+ assert.equal(byMerchant('SyntheticRide').remainingAmountCents, 900);
+
+ assert.equal(byMerchant('SyntheticDelivery').status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(byMerchant('SyntheticDelivery').drift, 'pending_reimbursement_confirmation');
+
+ assert.equal(byMerchant('SyntheticCoffee').status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.ok(byMerchant('SyntheticCoffee').evidence.some(ev => ev.kind === 'email_receipt'));
+
+ assert.equal(byMerchant('SyntheticHotel').status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(byMerchant('SyntheticHotel').drift, 'marked_redeemed_without_financial_evidence');
+ assert.equal(byMerchant('SyntheticHotel').remainingAmountCents, 0);
+
+ assert.equal(byMerchant('SyntheticTransit').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.ok(byMerchant('SyntheticTransit').evidence.some(ev => ev.kind === 'statement credit_reversed'));
+
+ assert.equal(byMerchant('SyntheticGym').expired, true);
+ assert.equal(byMerchant('SyntheticGym').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(byMerchant('SyntheticGym').remainingAmountCents, 0);
+
+ assert.equal(byMerchant('SyntheticBooks').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(byMerchant('SyntheticBooks').remainingAmountCents, 800);
+
+ // Case B: No authoritative financial feed -> likely_unused (and unverified for expired)
+ const withoutFin = reconcileEntitlements({
+  entitlements: makeOffers(),
+  financialEvidence: [financialEvidence[0]],
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finUnavailable,
+  now: fixedNow
+ });
+ assert.equal(withoutFin.entitlements.find(e => e.merchant === 'SyntheticRide').status, RECONCILIATION_STATUS.LIKELY_UNUSED);
+ assert.equal(withoutFin.entitlements.find(e => e.merchant === 'SyntheticBooks').status, RECONCILIATION_STATUS.LIKELY_UNUSED);
+ assert.equal(withoutFin.entitlements.find(e => e.merchant === 'SyntheticBooks').confidence, CONFIDENCE_LEVEL.MEDIUM);
+ assert.equal(withoutFin.entitlements.find(e => e.merchant === 'SyntheticGym').status, RECONCILIATION_STATUS.UNVERIFIED);
+
+ // Case C: Stale CardPointers -> unverified with low confidence
+ const staleRes = reconcileEntitlements({
+  entitlements: makeOffers(),
+  financialEvidence: [financialEvidence[0]],
+  cardPointersFreshness: cpStale,
+  financialFreshness: finUnavailable,
+  now: fixedNow
+ });
+ assert.equal(staleRes.entitlements.find(e => e.merchant === 'SyntheticRide').status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(staleRes.entitlements.find(e => e.merchant === 'SyntheticBooks').status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(staleRes.entitlements.find(e => e.merchant === 'SyntheticBooks').confidence, CONFIDENCE_LEVEL.LOW);
+
+ // Case D: Single credit ID cannot be consumed twice across two entitlements
+ const twoSameMonth = deduplicateOffers([
+  { id: 'a1', cardId: 'c1', merchant: 'SyntheticStream', title: 'Plan A', periodKey: '2026-12', valueCents: 1000, status: 'active' },
+  { id: 'a2', cardId: 'c1', merchant: 'SyntheticStream', title: 'Plan B', periodKey: '2026-12', valueCents: 1000, status: 'active' }
+ ], cards).entitlements;
+ const singleCreditRes = reconcileEntitlements({
+  entitlements: twoSameMonth,
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finFresh,
+  now: fixedNow,
+  financialEvidence: [
+   { id: 'one-credit-id', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticStream', amountCents: 1000, periodKey: '2026-12' }
+  ]
+ });
+ assert.equal(singleCreditRes.totals.verifiedRedeemedCount, 1);
+ assert.equal(singleCreditRes.totals.verifiedUnusedCount, 1);
+});
+
+test('manual snapshot adapter provides offline read-only sync with explicit manual and stale freshness states', async () => {
+ const adapter = createManualCardPointersAdapter({
+  exportedAt: '2026-12-06T20:00:00Z',
+  cards: [{ id: 'c1', accountId: 'syn-1', bank: 'SyntheticBank', card: 'Synthetic Gold', last4: '4004' }],
+  offers: [{ id: 'o1', cardId: 'c1', merchant: 'SyntheticDining', title: 'Monthly Dining Credit', cadence: 'monthly', periodKey: '2026-12', value: 10, status: 'active' }]
+ });
+
+ const service = createCardPointersService({
+  enabled: true,
+  allowWrites: true,
+  adapter,
+  verifyConsent: async () => true,
+  now: fixedNow,
+  staleAfterSeconds: 14400
+ });
+
+ const caps = await service.capabilities();
+ assert.equal(caps.state, SOURCE_STATE.MANUAL);
+ assert.equal(caps.readSupported, true);
+ assert.equal(caps.writeSupported, false);
+ assert.equal(caps.manualFallbackRequired, true);
+ assert.equal(caps.reason, 'manual_snapshot_read_only');
+
+ const synced = await service.sync({
+  financialFreshness: evaluateSourceFreshness({ available: false, reason: 'offline' })
+ });
+ assert.equal(synced.ok, true);
+ assert.equal(synced.state, SOURCE_STATE.MANUAL);
+ assert.equal(synced.freshness.status, SOURCE_STATE.MANUAL);
+ assert.equal(synced.manualFallback, null);
+ assert.equal(synced.reconciliation.totals.likelyUnusedCount, 1);
+
+ // Manual snapshot write always returns explicit manual fallback
+ const writeRes = await service.updateRedemption({
+  actor: { id: 'owner-1' },
+  entitlement: synced.entitlements[0],
+  idempotencyKey: 'key-manual-1',
+  consent: {
+   consentId: 'cons-1',
+   actorId: 'owner-1',
+   entitlementId: synced.entitlements[0].entitlementId,
+   stableAccountId: synced.entitlements[0].stableAccountId,
+   targetStatus: 'redeemed',
+   expiresAt: NOW_EPOCH + 300,
+   confirmation: 'approved'
+  }
+ });
+ assert.equal(writeRes.ok, false);
+ assert.equal(writeRes.outcome, WRITE_OUTCOME.MANUAL_REQUIRED);
+ assert.equal(writeRes.reason, 'manual_snapshot_read_only');
+ assert.equal(writeRes.manualFallback.required, true);
+
+ // Once past staleAfterSeconds, freshness flips to stale with manual fallback
+ const staleService = createCardPointersService({
+  enabled: true,
+  adapter,
+  now: () => NOW_EPOCH + 90000,
+  staleAfterSeconds: 3600
+ });
+ const staleSync = await staleService.sync();
+ assert.equal(staleSync.ok, true);
+ assert.equal(staleSync.state, SOURCE_STATE.STALE);
+ assert.equal(staleSync.freshness.stale, true);
+ assert.equal(staleSync.manualFallback.reason, 'source_stale');
+});
+
+test('MCP adapter handles capability discovery, read sync, subscription -32001, auth failure, HTTP/RPC errors, timeouts, and aborts', async () => {
+ const secretToken = 'synthetic-secret-bearer-token-do-not-leak';
+
+ // 1. Standard read-only MCP discovery & sync
+ const mock = makeMockMcpFetch({
+  cards: [{ id: 'c1', accountId: 'syn-1', bank: 'SyntheticBank', card: 'Synthetic Platinum', last4: '1001' }],
+  offers: [{ id: 'o1', cardId: 'c1', merchant: 'SyntheticStream Plus', title: 'Monthly Membership Credit', cadence: 'monthly', periodKey: '2026-12', value: 15, status: 'active' }]
+ });
+ const adapter = createCardPointersMcpAdapter({
+  endpoint: OFFICIAL_MCP_ENDPOINT,
+  getAccessToken: async () => secretToken,
+  fetchImpl: mock.fetchImpl,
+  now: fixedNow
+ });
+ const service = createCardPointersService({ enabled: true, adapter, now: fixedNow });
+
+ const caps = await service.capabilities();
+ assert.equal(caps.state, SOURCE_STATE.FRESH);
+ assert.equal(caps.readSupported, true);
+ assert.equal(caps.writeSupported, false);
+ assert.equal(caps.reason, 'writes_disabled');
+ assert.deepEqual(caps.readTools, [...OFFICIAL_READ_TOOLS]);
+
+ const synced = await service.sync();
+ assert.equal(synced.ok, true);
+ assert.equal(synced.state, SOURCE_STATE.FRESH);
+ assert.equal(synced.cards.length, 1);
+ assert.equal(synced.entitlements.length, 1);
+ assert.doesNotMatch(JSON.stringify(synced), new RegExp(secretToken));
+
+ // Also supports structuredContent responses
+ const structuredMock = makeMockMcpFetch({
+  useStructuredContent: true,
+  cards: [{ id: 'c1', accountId: 'syn-1', bank: 'SyntheticBank', card: 'Synthetic Platinum' }],
+  offers: []
+ });
+ const structuredAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => secretToken,
+  fetchImpl: structuredMock.fetchImpl,
+  now: fixedNow
+ });
+ const structuredFetched = await structuredAdapter.fetchWalletAndOffers();
+ assert.equal(structuredFetched.ok, true);
+ assert.equal(structuredFetched.cards.length, 1);
+
+ // Direct updateRedemption on read-only MCP adapter returns manual_required
+ const directWrite = await adapter.updateRedemption({ entitlementId: 'e1', stableAccountId: 'acct:syn-1', targetStatus: 'redeemed', idempotencyKey: 'k1' });
+ assert.equal(directWrite.outcome, WRITE_OUTCOME.MANUAL_REQUIRED);
+
+ // 2. CardPointers+ subscription required (-32001)
+ const subAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => secretToken,
+  fetchImpl: async () => mcpJsonResponse({ jsonrpc: '2.0', id: 1, error: { code: -32001, message: 'CardPointers+ required', data: { upgrade_url: 'https://cardpointers.com/plus/' } } })
+ });
+ const subService = createCardPointersService({ enabled: true, adapter: subAdapter, now: fixedNow });
+ const subCaps = await subService.capabilities();
+ assert.equal(subCaps.state, SOURCE_STATE.UNAVAILABLE);
+ assert.equal(subCaps.entitlementRequired, true);
+ assert.equal(subCaps.reason, 'subscription_required');
+ const subSync = await subService.sync();
+ assert.equal(subSync.ok, false);
+ assert.equal(subSync.entitlementRequired, true);
+ assert.equal(subSync.manualFallback.reason, 'subscription_required');
+
+ // 3. Auth failure (401), HTTP 500, malformed JSON, RPC error, invalid payload shape, missing credentials, network error
+ const errorCases = [
+  { name: '401', fetchImpl: async () => new Response('unauthorized', { status: 401 }), expected: 'authentication_failed' },
+  { name: '500', fetchImpl: async () => new Response('err', { status: 500 }), expected: 'provider_http_error' },
+  { name: 'bad-json', fetchImpl: async () => new Response('not-json', { status: 200 }), expected: 'invalid_provider_response' },
+  { name: 'rpc-error', fetchImpl: async () => mcpJsonResponse({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'boom' } }), expected: 'provider_rpc_error' },
+  { name: 'network', fetchImpl: async () => { throw Error('ECONNRESET'); }, expected: 'network_error' }
+ ];
+ for (const tc of errorCases) {
+  const errAdapter = createCardPointersMcpAdapter({ getAccessToken: () => secretToken, fetchImpl: tc.fetchImpl });
+  const res = await errAdapter.discoverCapabilities();
+  assert.equal(res.available, false, tc.name);
+  assert.equal(res.reason, tc.expected, tc.name);
+  assert.doesNotMatch(JSON.stringify(res), new RegExp(secretToken));
+ }
+
+ const noCredAdapter = createCardPointersMcpAdapter({ getAccessToken: () => '', fetchImpl: async () => { throw Error('must not call'); } });
+ assert.equal((await noCredAdapter.discoverCapabilities()).reason, 'missing_credentials');
+
+ // Invalid tool payload shape in fetchWalletAndOffers (both cards bad and offers bad)
+ const badOffersAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => secretToken,
+  fetchImpl: async (_url, init) => {
+   const p = JSON.parse(init.body);
+   if (p.params.name === 'list_my_cards') {
+    return mcpJsonResponse({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify({ cards: [] }) }] } });
+   }
+   return mcpJsonResponse({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'not-json' }] } });
+  }
+ });
+ assert.equal((await badOffersAdapter.fetchWalletAndOffers()).reason, 'invalid_provider_response');
+
+ const failOffersAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => secretToken,
+  fetchImpl: async (_url, init) => {
+   const p = JSON.parse(init.body);
+   if (p.params.name === 'list_my_cards') {
+    return mcpJsonResponse({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify({ cards: [] }) }] } });
+   }
+   return new Response('err', { status: 503 });
+  }
+ });
+ assert.equal((await failOffersAdapter.fetchWalletAndOffers()).reason, 'provider_http_error');
+
+ // 4. Timeout and explicit abort signal handling
+ const slowAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => secretToken,
+  timeoutMs: 20,
+  fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+   init.signal.addEventListener('abort', () => reject(Object.assign(Error('aborted'), { name: 'AbortError' })));
+  })
+ });
+ assert.equal((await slowAdapter.discoverCapabilities()).reason, 'timeout');
+
+ const preAborted = new AbortController();
+ preAborted.abort();
+ assert.equal((await slowAdapter.discoverCapabilities({ signal: preAborted.signal })).reason, 'aborted');
+
+ const midAbort = new AbortController();
+ const midPromise = slowAdapter.discoverCapabilities({ signal: midAbort.signal });
+ setTimeout(() => midAbort.abort(), 5);
+ assert.equal((await midPromise).reason, 'aborted');
+
+ // 5. Throwing adapter methods degrade cleanly in service
+ const throwingService = createCardPointersService({
+  enabled: true,
+  adapter: {
+   discoverCapabilities() { throw Error('boom'); },
+   fetchWalletAndOffers() { throw Error('boom'); }
+  },
+  now: fixedNow
+ });
+ assert.equal((await throwingService.capabilities()).reason, 'capability_discovery_failed');
+ const failedSync = await throwingService.sync();
+ assert.equal(failedSync.ok, false);
+ assert.equal(failedSync.state, SOURCE_STATE.UNAVAILABLE);
+ assert.equal(failedSync.manualFallback.reason, 'sync_exception');
+});
+
+test('authorized redemption writes require explicit consent, coalesce concurrent idempotent writes, detect conflicts, and fall back safely on failures', async () => {
+ const writeCalls = [];
+ let releaseWrite;
+ let failNextWrite = false;
+
+ const mock = makeMockMcpFetch({
+  tools: [...OFFICIAL_READ_TOOLS.map(name => ({ name })), { name: 'update_offer_redemption' }],
+  cards: [{ id: 'c1', accountId: 'syn-1', bank: 'SyntheticBank', card: 'Synthetic Platinum', last4: '1001' }],
+  offers: [{ id: 'o1', cardId: 'c1', merchant: 'SyntheticStream Plus', title: 'Monthly Membership Credit', cadence: 'monthly', periodKey: '2026-12', value: 15, status: 'active' }],
+  writeHandler: async (args, payload) => {
+   writeCalls.push(args);
+   if (releaseWrite) {
+    await new Promise(resolve => { releaseWrite.push(resolve); });
+   }
+   if (failNextWrite) {
+    return new Response('upstream error', { status: 502 });
+   }
+   return mcpJsonResponse({
+    jsonrpc: '2.0',
+    id: payload.id,
+    result: { structuredContent: { receiptId: `rcpt-${writeCalls.length}` } }
+   });
+  }
+ });
+
+ const adapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'tok-write-test',
+  fetchImpl: mock.fetchImpl,
+  writeToolName: 'update_offer_redemption',
+  now: fixedNow
+ });
+
+ let consentAllowed = true;
+ let consentThrows = false;
+ const verifyConsent = async (_actor, details, confirmation) => {
+  if (consentThrows) throw Error('consent store unavailable');
+  return consentAllowed && confirmation === JSON.stringify(details);
+ };
+
+ const service = createCardPointersService({
+  enabled: true,
+  allowWrites: true,
+  adapter,
+  verifyConsent,
+  now: fixedNow,
+  maxWriteReceipts: 2
+ });
+
+ const synced = await service.sync();
+ const ent = synced.entitlements[0];
+ const actor = { id: 'owner-1' };
+ const makeConsent = (overrides = {}) => {
+  const idempotencyKey = overrides.idempotencyKey || 'idem-1';
+  const targetStatus = overrides.targetStatus || 'redeemed';
+  const expiresAt = overrides.expiresAt ?? NOW_EPOCH + 300;
+  const details = {
+   consentId: overrides.consentId || 'consent-1',
+   actorId: overrides.actorId || actor.id,
+   entitlementId: overrides.entitlementId || ent.entitlementId,
+   stableAccountId: overrides.stableAccountId || ent.stableAccountId,
+   targetStatus,
+   idempotencyKey,
+   expiresAt
+  };
+  return {
+   ...details,
+   confirmation: overrides.confirmation ?? JSON.stringify(details)
+  };
+ };
+
+ // 1. Validation & consent denial paths never invoke provider write
+ assert.equal((await service.updateRedemption({ actor: null, entitlement: ent, idempotencyKey: 'k1' })).reason, 'invalid_actor');
+ assert.equal((await service.updateRedemption({ actor, entitlement: null, idempotencyKey: 'k1' })).reason, 'invalid_entitlement');
+ assert.equal((await service.updateRedemption({ actor, entitlement: ent, targetStatus: 'deleted', idempotencyKey: 'k1' })).reason, 'invalid_target_status');
+ assert.equal((await service.updateRedemption({ actor, entitlement: ent, idempotencyKey: 'bad key!' })).reason, 'invalid_idempotency_key');
+ assert.equal((await service.updateRedemption({ actor, entitlement: ent, idempotencyKey: 'k1', consent: null })).reason, 'consent_required');
+ assert.equal((await service.updateRedemption({ actor, entitlement: ent, idempotencyKey: 'k1', consent: makeConsent({ idempotencyKey: 'k1', expiresAt: NOW_EPOCH }) })).reason, 'consent_expired');
+ assert.equal((await service.updateRedemption({ actor, entitlement: ent, idempotencyKey: 'k1', consent: makeConsent({ idempotencyKey: 'k1', actorId: 'other-user' }) })).reason, 'consent_mismatch');
+ assert.equal((await service.updateRedemption({ actor, entitlement: ent, idempotencyKey: 'k1', consent: makeConsent({ idempotencyKey: 'k1', confirmation: 'forged' }) })).reason, 'consent_denied');
+ consentAllowed = false;
+ assert.equal((await service.updateRedemption({ actor, entitlement: ent, idempotencyKey: 'k1', consent: makeConsent({ idempotencyKey: 'k1' }) })).reason, 'consent_denied');
+ consentAllowed = true;
+ consentThrows = true;
+ assert.equal((await service.updateRedemption({ actor, entitlement: ent, idempotencyKey: 'k1', consent: makeConsent({ idempotencyKey: 'k1' }) })).reason, 'consent_denied');
+ consentThrows = false;
+ assert.equal(writeCalls.length, 0);
+
+ // 2. Transient provider write failure returns failed + manual fallback and does NOT poison retry
+ failNextWrite = true;
+ const failedWrite = await service.updateRedemption({
+  actor,
+  entitlement: ent,
+  idempotencyKey: 'idem-retry',
+  consent: makeConsent({ idempotencyKey: 'idem-retry' })
+ });
+ assert.equal(failedWrite.ok, false);
+ assert.equal(failedWrite.outcome, WRITE_OUTCOME.FAILED);
+ assert.equal(failedWrite.manualFallback.required, true);
+ assert.equal(writeCalls.length, 1);
+
+ failNextWrite = false;
+ // 3. Concurrent identical authorized writes coalesce to ONE provider call; conflicting target under same in-flight key returns CONFLICT
+ releaseWrite = [];
+ const p1 = service.updateRedemption({
+  actor,
+  entitlement: ent,
+  idempotencyKey: 'idem-retry',
+  consent: makeConsent({ idempotencyKey: 'idem-retry' })
+ });
+ const p2 = service.updateRedemption({
+  actor,
+  entitlement: ent,
+  idempotencyKey: 'idem-retry',
+  consent: makeConsent({ idempotencyKey: 'idem-retry' })
+ });
+ // Wait until write handler has been entered once
+ while (releaseWrite.length === 0) await new Promise(r => setTimeout(r, 5));
+ const conflictInflight = await service.updateRedemption({
+  actor,
+  entitlement: ent,
+  targetStatus: 'active',
+  idempotencyKey: 'idem-retry',
+  consent: makeConsent({ idempotencyKey: 'idem-retry', targetStatus: 'active' })
+ });
+ assert.equal(conflictInflight.ok, false);
+ assert.equal(conflictInflight.outcome, WRITE_OUTCOME.CONFLICT);
+
+ for (const fn of releaseWrite) fn();
+ releaseWrite = null;
+
+ const [r1, r2] = await Promise.all([p1, p2]);
+ assert.equal(r1.ok, true);
+ assert.equal(r2.ok, true);
+ assert.equal(r1.outcome, WRITE_OUTCOME.UPDATED);
+ assert.equal(r1.providerReceipt, r2.providerReceipt);
+ assert.equal(writeCalls.length, 2); // 1 failed + 1 coalesced success
+
+ // 4. Replay completed key returns cached receipt without calling provider again
+ const replay = await service.updateRedemption({
+  actor,
+  entitlement: ent,
+  idempotencyKey: 'idem-retry',
+  consent: makeConsent({ idempotencyKey: 'idem-retry' })
+ });
+ assert.equal(replay.ok, true);
+ assert.equal(replay.replayed, true);
+ assert.equal(writeCalls.length, 2);
+
+ // 5. Conflicting payload on completed key returns CONFLICT
+ const conflictCompleted = await service.updateRedemption({
+  actor,
+  entitlement: ent,
+  targetStatus: 'active',
+  idempotencyKey: 'idem-retry',
+  consent: makeConsent({ idempotencyKey: 'idem-retry', targetStatus: 'active' })
+ });
+ assert.equal(conflictCompleted.outcome, WRITE_OUTCOME.CONFLICT);
+
+ // 6. Second distinct receipt fills maxWriteReceipts (2), third rejects safely
+ const secondOk = await service.updateRedemption({
+  actor,
+  entitlement: ent,
+  idempotencyKey: 'idem-2',
+  consent: makeConsent({ idempotencyKey: 'idem-2' })
+ });
+ assert.equal(secondOk.ok, true);
+ const thirdCap = await service.updateRedemption({
+  actor,
+  entitlement: ent,
+  idempotencyKey: 'idem-3',
+  consent: makeConsent({ idempotencyKey: 'idem-3' })
+ });
+ assert.equal(thirdCap.ok, false);
+ assert.equal(thirdCap.reason, 'receipt_capacity_exceeded');
+ assert.equal(thirdCap.manualFallback.required, true);
+
+ // 7. Adapter write throwing exception or read-only service returns manual_required / failed safely
+ const readOnlyService = createCardPointersService({ enabled: true, allowWrites: false, adapter, now: fixedNow });
+ const roRes = await readOnlyService.updateRedemption({ actor, entitlement: ent, idempotencyKey: 'idem-ro' });
+ assert.equal(roRes.outcome, WRITE_OUTCOME.MANUAL_REQUIRED);
+ assert.equal(roRes.reason, 'writes_disabled');
+
+ const throwingWriteService = createCardPointersService({
+  enabled: true,
+  allowWrites: true,
+  verifyConsent: async () => true,
+  now: fixedNow,
+  adapter: {
+   mode: 'live',
+   discoverCapabilities: async () => ({ available: true, mode: 'live', readSupported: true, writeSupported: true, writeTools: ['custom_write'] }),
+   fetchWalletAndOffers: async () => ({ ok: true, cards: [], offers: [], fetchedAt: '2026-12-06T21:00:00Z' }),
+   updateRedemption: async () => { throw Error('socket closed'); }
+  }
+ });
+ const excRes = await throwingWriteService.updateRedemption({
+  actor,
+  entitlement: ent,
+  idempotencyKey: 'idem-exc',
+  consent: makeConsent({ idempotencyKey: 'idem-exc' })
+ });
+ assert.equal(excRes.ok, false);
+ assert.equal(excRes.outcome, WRITE_OUTCOME.FAILED);
+ assert.equal(excRes.reason, 'provider_write_exception');
+
+ // 8. Service reconcile() helper directly accepts raw cards + offers
+ const directReconcile = service.reconcile({
+  cards: [{ id: 'c1', accountId: 'syn-1', bank: 'SyntheticBank', card: 'Synthetic Platinum', last4: '1001' }],
+  offers: [{ id: 'o1', cardId: 'c1', merchant: 'SyntheticStream Plus', title: 'Monthly Membership Credit', cadence: 'monthly', periodKey: '2026-12', value: 15, status: 'active' }],
+  cardPointersFreshness: evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow, mode: 'live' }),
+  financialFreshness: evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow, mode: 'live', authoritative: true }),
+  financialEvidence: [{ id: 'cr-1', type: 'statement_credit', status: 'posted', accountId: 'syn-1', merchant: 'SyntheticStream Plus', amountCents: 1500, periodKey: '2026-12' }]
+ });
+ assert.equal(directReconcile.ok, true);
+ assert.equal(directReconcile.promotionGroups.length, 1);
+ assert.equal(directReconcile.totals.verifiedRedeemedCount, 1);
+
+ // 9. Adapter without updateRedemption method and adapter returning manual_required mid-write
+ const noWriteMethodService = createCardPointersService({
+  enabled: true,
+  allowWrites: true,
+  verifyConsent: async () => true,
+  now: fixedNow,
+  adapter: {
+   discoverCapabilities: async () => ({ available: true, readSupported: true, writeSupported: false }),
+   fetchWalletAndOffers: async () => ({ ok: true, cards: [], offers: [], fetchedAt: '2026-12-06T21:00:00Z' })
+  }
+ });
+ assert.equal((await noWriteMethodService.updateRedemption({ actor, entitlement: ent, idempotencyKey: 'k-nw' })).reason, 'unsupported_write_capability');
+
+ const midManualService = createCardPointersService({
+  enabled: true,
+  allowWrites: true,
+  verifyConsent: async () => true,
+  now: fixedNow,
+  adapter: {
+   discoverCapabilities: async () => ({ available: true, readSupported: true, writeSupported: true, writeTools: ['w'] }),
+   fetchWalletAndOffers: async () => ({ ok: true, cards: [], offers: [], fetchedAt: '2026-12-06T21:00:00Z' }),
+   updateRedemption: async () => ({ ok: false, outcome: WRITE_OUTCOME.MANUAL_REQUIRED, reason: 'tool_removed' })
+  }
+ });
+ const midManualRes = await midManualService.updateRedemption({
+  actor,
+  entitlement: ent,
+  idempotencyKey: 'k-mid-manual',
+  consent: makeConsent({ idempotencyKey: 'k-mid-manual' })
+ });
+ assert.equal(midManualRes.outcome, WRITE_OUTCOME.MANUAL_REQUIRED);
+ assert.equal(midManualRes.reason, 'tool_removed');
+});
+
+test('freshness edge cases, direct identity matching, expired status, and write tool disappearing mid-run', async () => {
+ // Freshness: missing timestamp, ms timestamps, and default clock
+ const missingTs = evaluateSourceFreshness({ fetchedAt: null });
+ assert.equal(missingTs.status, SOURCE_STATE.UNAVAILABLE);
+ assert.equal(missingTs.reason, 'missing_timestamp');
+
+ const invalidTs = evaluateSourceFreshness({ fetchedAt: -10, now: Date.now() });
+ assert.equal(invalidTs.status, SOURCE_STATE.UNAVAILABLE);
+
+ const msFresh = evaluateSourceFreshness({ fetchedAt: Date.now() - 5000 });
+ assert.equal(msFresh.status, SOURCE_STATE.FRESH);
+
+ // Offer identity matching via stableAccountId and accountId + redeemedDate inference + expired status
+ const { cards } = deduplicateCards([
+  { id: 'c1', accountId: 'syn-1', bank: 'SyntheticBank', card: 'Platinum', last4: '1001' }
+ ]);
+ const { entitlements } = deduplicateOffers([
+  { id: 'o-stable', stableAccountId: 'acct:syn-1', merchant: 'SyntheticAir', title: 'Airline Fee', periodKey: '2026-12', valueCents: 2000, redeemedDate: '2026-12-01' },
+  { id: 'o-acct', accountId: 'syn-1', merchant: 'SyntheticLounge', title: 'Lounge Pass', periodKey: '2026-12', valueCents: 3000, status: 'expired' },
+  { id: 'o-fallback', bank: 'SyntheticBank', card: 'New Card', last4: '5555', merchant: 'SyntheticFuel', title: 'Fuel Offer', valueCents: 500 }
+ ], cards);
+ assert.equal(entitlements.length, 3);
+ const airEnt = entitlements.find(e => e.merchant === 'SyntheticAir');
+ const loungeEnt = entitlements.find(e => e.merchant === 'SyntheticLounge');
+ assert.equal(airEnt.cardPointersStatus, 'redeemed');
+ assert.equal(loungeEnt.cardPointersStatus, 'expired');
+
+ // Reconcile with direct entitlementId match and unavailable CardPointers freshness
+ const directMatch = reconcileEntitlements({
+  entitlements,
+  cardPointersFreshness: evaluateSourceFreshness({ available: false, reason: 'offline' }),
+  financialFreshness: evaluateSourceFreshness({ available: false, reason: 'offline' }),
+  financialEvidence: [
+   { id: 'cr-direct', type: 'statement_credit', status: 'posted', entitlementId: airEnt.entitlementId, amountCents: 2000 }
+  ]
+ });
+ const recAir = directMatch.entitlements.find(e => e.merchant === 'SyntheticAir');
+ const recFuel = directMatch.entitlements.find(e => e.merchant === 'SyntheticFuel');
+ const recLounge = directMatch.entitlements.find(e => e.merchant === 'SyntheticLounge');
+ assert.equal(recAir.status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+ assert.equal(recAir.drift, 'none');
+ assert.equal(recFuel.status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(recFuel.confidence, CONFIDENCE_LEVEL.NONE);
+ assert.equal(recLounge.expired, true);
+ assert.equal(recLounge.remainingAmountCents, 0);
+
+ // MCP adapter with writeToolName configured when server does not advertise it returns manual_required
+ const noWriteMock = makeMockMcpFetch({ tools: [{ name: 'list_my_cards' }, { name: 'list_my_offers' }] });
+ const noWriteAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'tok-1',
+  fetchImpl: noWriteMock.fetchImpl,
+  writeToolName: 'update_offer_redemption',
+  now: fixedNow
+ });
+ const missingToolRes = await noWriteAdapter.updateRedemption({
+  entitlementId: airEnt.entitlementId,
+  stableAccountId: airEnt.stableAccountId,
+  targetStatus: 'redeemed',
+  idempotencyKey: 'k-missing-tool'
+ });
+ assert.equal(missingToolRes.outcome, WRITE_OUTCOME.MANUAL_REQUIRED);
+ assert.equal(missingToolRes.reason, 'no_official_write_tool');
+
+ // MCP write succeeding without explicit receiptId falls back to idempotencyKey
+ const minimalWriteMock = makeMockMcpFetch({
+  tools: [{ name: 'list_my_cards' }, { name: 'list_my_offers' }, { name: 'mark_redeemed' }],
+  writeHandler: async (_args, payload) => mcpJsonResponse({ jsonrpc: '2.0', id: payload.id, result: { content: [{ type: 'text', text: '{}' }] } })
+ });
+ const minWriteAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'tok-1',
+  fetchImpl: minimalWriteMock.fetchImpl,
+  writeToolName: 'mark_redeemed',
+  now: fixedNow
+ });
+ const minWriteRes = await minWriteAdapter.updateRedemption({
+  entitlementId: airEnt.entitlementId,
+  stableAccountId: airEnt.stableAccountId,
+  targetStatus: 'redeemed',
+  idempotencyKey: 'k-fallback-receipt'
+ });
+ assert.equal(minWriteRes.ok, true);
+ assert.equal(minWriteRes.providerReceipt, 'k-fallback-receipt');
+
+ // Service reconcile() accepts pre-deduplicated entitlements directly
+ const svc = createCardPointersService({ enabled: true, adapter: createManualCardPointersAdapter(), now: fixedNow });
+ const preDedupRes = svc.reconcile({
+  entitlements: [airEnt],
+  cardPointersFreshness: evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow }),
+  financialFreshness: evaluateSourceFreshness({ available: false })
+ });
+ assert.equal(preDedupRes.ok, true);
+ assert.equal(preDedupRes.entitlements.length, 1);
+
+ // Direct manual adapter updateRedemption always returns manual_required
+ const manualDirect = await createManualCardPointersAdapter().updateRedemption();
+ assert.equal(manualDirect.outcome, WRITE_OUTCOME.MANUAL_REQUIRED);
+
+ // Exact YYYY-MM-DD periodKey match & empty MCP content payload
+ const exactPeriodOffer = deduplicateOffers([
+  { id: 'o-day', cardId: 'c1', merchant: 'SyntheticDayPass', title: 'Single Day Pass', periodKey: '2026-12-05', valueCents: 1200, status: 'active' }
+ ], cards).entitlements;
+ const exactRes = reconcileEntitlements({
+  entitlements: exactPeriodOffer,
+  cardPointersFreshness: evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow }),
+  financialFreshness: evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow, authoritative: true }),
+  financialEvidence: [
+   { id: 'cr-day', type: 'statement_credit', status: 'posted', accountId: 'syn-1', merchant: 'SyntheticDayPass', amountCents: 1200, postedAt: '2026-12-05T12:00:00Z' }
+  ]
+ });
+ assert.equal(exactRes.totals.verifiedRedeemedCount, 1);
+
+ const emptyTextAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'tok-1',
+  fetchImpl: async () => mcpJsonResponse({ jsonrpc: '2.0', id: 1, result: { content: [] } })
+ });
+ assert.equal((await emptyTextAdapter.fetchWalletAndOffers({ profile: '' })).reason, 'invalid_provider_response');
+
+ // Minimal card identities (accountId-only, issuer-only with openedDate, cardName-only)
+ const idOnly = normalizeAccountIdentity({ accountId: 'syn-min' });
+ assert.equal(idOnly.issuer, 'Unknown');
+ assert.equal(idOnly.cardName, 'Unknown Card');
+ const issuerOpened = normalizeAccountIdentity({ issuer: 'SyntheticBank', openedDate: '2025-01-15' });
+ assert.match(issuerOpened.stableAccountId, /^card:p1:syntheticbank:unknown:2025-01-15$/);
+ const cardOnly = normalizeAccountIdentity({ cardName: 'Minimal Card' });
+ assert.match(cardOnly.stableAccountId, /^card:p1:unknown:minimal-card:primary$/);
+
+ // Percentage/variable-value offer (valueCents: 0) reconciled via posted credit, plus expired offer with pending charge or stale CP
+ const varOffers = deduplicateOffers([
+  { id: 'o-pct', cardId: 'c1', merchant: 'SyntheticGrocer', title: '10% Back Grocery Offer', periodKey: '2026-12', valueCents: 0, status: 'active' },
+  { id: 'o-exp-pend', cardId: 'c1', merchant: 'SyntheticCloud', title: 'Nov Cloud Credit', periodKey: '2026-11', valueCents: 1000, status: 'expired' }
+ ], cards).entitlements;
+ const varRec = reconcileEntitlements({
+  entitlements: varOffers,
+  cardPointersFreshness: evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow }),
+  financialFreshness: evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow, authoritative: true }),
+  financialEvidence: [
+   { id: 'cr-pct', type: 'statement_credit', status: 'posted', accountId: 'syn-1', merchant: 'SyntheticGrocer', amountCents: 450, periodKey: '2026-12' },
+   { id: 'chg-exp', type: 'charge', status: 'pending', accountId: 'syn-1', merchant: 'SyntheticCloud', amountCents: 1000, periodKey: '2026-11' }
+  ]
+ });
+ const pctItem = varRec.entitlements.find(e => e.merchant === 'SyntheticGrocer');
+ const expPendItem = varRec.entitlements.find(e => e.merchant === 'SyntheticCloud');
+ assert.equal(pctItem.status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+ assert.equal(pctItem.redeemedAmountCents, 450);
+ assert.equal(expPendItem.status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(expPendItem.remainingAmountCents, 0);
+
+ const staleExpRec = reconcileEntitlements({
+  entitlements: [varOffers.find(e => e.merchant === 'SyntheticCloud')],
+  cardPointersFreshness: evaluateSourceFreshness({ fetchedAt: '2026-12-01T00:00:00Z', now: fixedNow, staleAfterSeconds: 3600 }),
+  financialFreshness: evaluateSourceFreshness({ available: false })
+ });
+ assert.equal(staleExpRec.entitlements[0].remainingAmountCents, 0);
+ assert.equal(staleExpRec.entitlements[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+});
