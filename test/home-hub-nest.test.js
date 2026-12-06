@@ -270,6 +270,9 @@ test('configuration validation rejects malformed options fail-closed', () => {
 
 test('normalizeNestDevice strips secrets, stream URLs, tokens, and unknown traits', () => {
   assert.equal(NEST_SDM_TRAIT_MAP['sdm.devices.traits.Temperature'], 'temperature');
+  assert.equal(Object.getPrototypeOf(NEST_SDM_TRAIT_MAP), null);
+  assert.equal(NEST_SDM_TRAIT_MAP.constructor, undefined);
+  assert.equal(NEST_SDM_TRAIT_MAP.toString, undefined);
   assert.ok(SUPPORTED_TRAITS.includes('camera_live_stream'));
   assert.ok(Object.hasOwn(SUPPORTED_COMMANDS, 'thermostat.set_range'));
 
@@ -315,6 +318,21 @@ test('normalizeNestDevice strips secrets, stream URLs, tokens, and unknown trait
   });
   assert.equal(sparse.model, 'unknown');
   assert.equal(sparse.traits.connectivity.status, 'UNKNOWN');
+
+  // Prototype property names and non-string traits are never accepted as mapped traits
+  const protoTraits = Object.create(null);
+  protoTraits.constructor = { evil: true };
+  protoTraits.toString = { evil: true };
+  protoTraits['__proto__'] = { evil: true };
+  protoTraits.temperature = { ambientTemperatureCelsius: 22 };
+  const protoSafe = normalizeNestDevice({
+    id: 'dev-proto',
+    room: 'family',
+    traits: protoTraits,
+    supportedTraits: ['constructor', 'toString', '__proto__', 123, null, 'humidity']
+  });
+  assert.deepEqual(protoSafe.supportedTraits, ['humidity', 'temperature']);
+  assert.deepEqual(Object.keys(protoSafe.traits), ['temperature']);
 
   assert.throws(() => normalizeNestDevice(null), /Invalid device record/);
   assert.throws(() => normalizeNestDevice({ id: 'bad/id', room: 'family' }), /Invalid device record/);
@@ -650,6 +668,409 @@ test('idempotency, concurrent deduplication, and conflicting requestId detection
   assert.equal(postConflict.code, 'idempotency_conflict');
 });
 
+test('atomic control claims prevent cross-adapter and delayed-lookup double dispatch', async () => {
+  // Shared durable store between two adapter instances
+  const sharedControls = new Map();
+  const sharedStore = {
+    async claimControl(id, fingerprint) {
+      const existing = sharedControls.get(id);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) return { status: 'conflict' };
+        if (existing.status === 'completed') {
+          return { status: 'completed', fingerprint: existing.fingerprint, result: existing.result };
+        }
+        return { status: 'in_progress', fingerprint: existing.fingerprint };
+      }
+      sharedControls.set(id, { status: 'in_progress', fingerprint });
+      return { status: 'claimed' };
+    },
+    async setControl(id, entry) {
+      sharedControls.set(id, { status: 'completed', fingerprint: entry.fingerprint, result: entry.result });
+    },
+    async releaseControl(id, fingerprint) {
+      const existing = sharedControls.get(id);
+      if (existing && existing.status === 'in_progress' && existing.fingerprint === fingerprint) {
+        sharedControls.delete(id);
+      }
+    },
+    consumeConsent: async () => true,
+    acceptEvent: async () => ({ status: 'accepted' })
+  };
+
+  let sharedExecCount = 0;
+  let markStarted;
+  const execStarted = new Promise(resolve => {
+    markStarted = resolve;
+  });
+  let finishExec;
+  const execGate = new Promise(resolve => {
+    finishExec = resolve;
+  });
+  const sharedProvider = {
+    async executeCommand() {
+      sharedExecCount++;
+      markStarted();
+      await execGate;
+      return { ok: true };
+    }
+  };
+
+  const hA = createHarness({ provider: sharedProvider, options: { store: sharedStore } });
+  const hB = createHarness({ provider: sharedProvider, options: { store: sharedStore } });
+
+  const req = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_heat',
+    params: { heatCelsius: 21 },
+    requestId: 'req-cross-1',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_heat', requestId: 'req-cross-1' }
+  };
+
+  const firstPromise = hA.adapter.executeControl('sess-owner', req);
+  await execStarted;
+
+  // Second adapter sharing the store sees in_progress and does NOT dispatch again
+  const crossInFlight = await hB.adapter.executeControl('sess-owner', req);
+  assert.equal(crossInFlight.ok, false);
+  assert.equal(crossInFlight.code, 'in_progress');
+  assert.equal(crossInFlight.retryable, true);
+  assert.equal(sharedExecCount, 1);
+
+  // Conflicting params on second adapter fail closed with idempotency_conflict
+  const crossConflict = await hB.adapter.executeControl('sess-owner', {
+    ...req,
+    params: { heatCelsius: 23 }
+  });
+  assert.equal(crossConflict.ok, false);
+  assert.equal(crossConflict.code, 'idempotency_conflict');
+  assert.equal(sharedExecCount, 1);
+
+  finishExec();
+  const firstRes = await firstPromise;
+  assert.equal(firstRes.ok, true);
+  assert.equal(firstRes.replayed, false);
+
+  // After completion, second adapter replays the stored receipt without dispatching
+  const crossReplay = await hB.adapter.executeControl('sess-owner', req);
+  assert.equal(crossReplay.ok, true);
+  assert.equal(crossReplay.replayed, true);
+  assert.equal(sharedExecCount, 1);
+
+  // Same-tick concurrent calls on the default bounded store coalesce via atomic claimControl
+  const hSameTick = createHarness();
+  const sameTickReq = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_mode',
+    params: { mode: 'COOL' },
+    requestId: 'req-same-tick-1',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId: 'req-same-tick-1' }
+  };
+  const [tickA, tickB] = await Promise.all([
+    hSameTick.adapter.executeControl('sess-owner', sameTickReq),
+    hSameTick.adapter.executeControl('sess-owner', sameTickReq)
+  ]);
+  assert.equal(tickA.ok, true);
+  assert.equal(tickB.ok, true);
+  assert.equal([tickA, tickB].filter(r => r.replayed === false).length, 1);
+  assert.equal([tickA, tickB].filter(r => r.replayed === true).length, 1);
+  assert.equal(hSameTick.calls.execute, 1);
+
+  // Delayed claimControl within a single adapter resuming after first call finishes cannot redispatch
+  let claimCall = 0;
+  let releaseDelayedClaim;
+  const delayedClaimGate = new Promise(resolve => {
+    releaseDelayedClaim = resolve;
+  });
+  let markDelayedClaimEntered;
+  const delayedClaimEntered = new Promise(resolve => {
+    markDelayedClaimEntered = resolve;
+  });
+  let delayedExecCalls = 0;
+  const hDelayed = createHarness({
+    provider: {
+      async executeCommand() {
+        delayedExecCalls++;
+        return { ok: true };
+      }
+    },
+    options: {
+      store: {
+        async claimControl() {
+          claimCall++;
+          if (claimCall === 1) {
+            markDelayedClaimEntered();
+            await delayedClaimGate;
+            // Even if a broken store returned claimed late, local receipt stops redispatch
+            return { status: 'claimed' };
+          }
+          return { status: 'claimed' };
+        },
+        async setControl() {
+          throw Error('write failed');
+        },
+        async releaseControl() {},
+        consumeConsent: async () => true,
+        acceptEvent: async () => ({ status: 'accepted' })
+      }
+    }
+  });
+  const delayedReq = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_mode',
+    params: { mode: 'HEAT' },
+    requestId: 'req-delayed-race',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId: 'req-delayed-race' }
+  };
+  const slowCall = hDelayed.adapter.executeControl('sess-owner', delayedReq);
+  await delayedClaimEntered;
+  const fastCall = await hDelayed.adapter.executeControl('sess-owner', delayedReq);
+  assert.equal(fastCall.ok, true);
+  assert.equal(fastCall.replayed, false);
+  assert.equal(delayedExecCalls, 1);
+  releaseDelayedClaim();
+  const slowRes = await slowCall;
+  assert.equal(slowRes.ok, true);
+  assert.equal(slowRes.replayed, true);
+  assert.equal(delayedExecCalls, 1);
+
+  // Malformed claimControl responses fail closed with storage_unavailable
+  for (const badClaim of [null, { status: 'unknown_status' }]) {
+    const hBadClaim = createHarness({
+      options: {
+        store: {
+          claimControl: async () => badClaim,
+          setControl: async () => {},
+          releaseControl: async () => {},
+          consumeConsent: async () => true,
+          acceptEvent: async () => ({ status: 'accepted' })
+        }
+      }
+    });
+    const res = await hBadClaim.adapter.executeControl('sess-owner', {
+      deviceId: 'nest-thermostat-living',
+      command: 'thermostat.set_mode',
+      params: { mode: 'OFF' },
+      requestId: 'req-bad-claim',
+      approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId: 'req-bad-claim' }
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'storage_unavailable');
+    assert.equal(hBadClaim.calls.execute, 0);
+  }
+
+  // Pre-dispatch rejection releases claim so same requestId can succeed later; failing releaseControl fails safe
+  let shouldReject = true;
+  const hRelease = createHarness({
+    provider: {
+      async executeCommand() {
+        hRelease.calls.execute++;
+        if (shouldReject) {
+          throw Object.assign(Error('offline before dispatch'), { code: 'device_offline', executed: false });
+        }
+        return { ok: true };
+      }
+    }
+  });
+  const releaseReq = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_mode',
+    params: { mode: 'HEAT' },
+    requestId: 'req-release-1',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId: 'req-release-1' }
+  };
+  const firstOff = await hRelease.adapter.executeControl('sess-owner', releaseReq);
+  assert.equal(firstOff.code, 'device_offline');
+  shouldReject = false;
+  const retryAfterRelease = await hRelease.adapter.executeControl('sess-owner', releaseReq);
+  assert.equal(retryAfterRelease.ok, true);
+  assert.equal(retryAfterRelease.replayed, false);
+  assert.equal(hRelease.calls.execute, 2);
+
+  // Failing releaseControl on pre-dispatch cancel/reject still returns safe error
+  const releaseAbort = new AbortController();
+  const hReleaseFail = createHarness({
+    provider: {
+      async executeCommand() {
+        throw Object.assign(Error('rejected'), { executed: false });
+      }
+    },
+    options: {
+      store: {
+        claimControl: async () => ({ status: 'claimed' }),
+        setControl: async () => {},
+        releaseControl: async () => {
+          throw Error('release failed');
+        },
+        consumeConsent: async () => true,
+        acceptEvent: async () => ({ status: 'accepted' })
+      }
+    }
+  });
+  assert.equal(
+    (await hReleaseFail.adapter.executeControl('sess-owner', releaseReq)).code,
+    'provider_rejected'
+  );
+  releaseAbort.abort();
+  const hReleaseCancelFail = createHarness({
+    options: {
+      verifyApproval: async () => true,
+      store: {
+        claimControl: async () => ({ status: 'claimed' }),
+        setControl: async () => {},
+        releaseControl: async () => {
+          throw Error('release failed');
+        },
+        consumeConsent: async () => true,
+        acceptEvent: async () => ({ status: 'accepted' })
+      }
+    }
+  });
+  assert.equal(
+    (await hReleaseCancelFail.adapter.executeControl('sess-owner', { ...releaseReq, signal: releaseAbort.signal })).code,
+    'cancelled'
+  );
+});
+
+test('control receipt persistence failures retain local tombstones and bounded control store fails closed at capacity', async () => {
+  // Store whose claimControl always grants a claim and setControl always rejects
+  let setFailCalls = 0;
+  const writeFailingStore = () => ({
+    claimControl: async () => ({ status: 'claimed' }),
+    setControl: async () => {
+      setFailCalls++;
+      throw Error('receipt write failed');
+    },
+    releaseControl: async () => {},
+    consumeConsent: async () => true,
+    acceptEvent: async () => ({ status: 'accepted' })
+  });
+
+  // Executed control whose setControl fails retains a local receipt so retries cannot repeat the mutation
+  const hExecFail = createHarness({ options: { store: writeFailingStore() } });
+  const execReq = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_mode',
+    params: { mode: 'COOL' },
+    requestId: 'req-local-exec',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId: 'req-local-exec' }
+  };
+  const execFirst = await hExecFail.adapter.executeControl('sess-owner', execReq);
+  assert.equal(execFirst.ok, true);
+  assert.equal(execFirst.replayed, false);
+  assert.equal(hExecFail.calls.execute, 1);
+
+  const execReplay = await hExecFail.adapter.executeControl('sess-owner', execReq);
+  assert.equal(execReplay.ok, true);
+  assert.equal(execReplay.replayed, true);
+  assert.equal(hExecFail.calls.execute, 1);
+
+  const execConflict = await hExecFail.adapter.executeControl('sess-owner', {
+    ...execReq,
+    params: { mode: 'HEAT' }
+  });
+  assert.equal(execConflict.ok, false);
+  assert.equal(execConflict.code, 'idempotency_conflict');
+  assert.equal(hExecFail.calls.execute, 1);
+
+  // Uncertain outcome whose setControl fails retains a local tombstone so retries cannot redispatch
+  let uncertainExecs = 0;
+  const hUncertainFail = createHarness({
+    provider: {
+      async executeCommand() {
+        uncertainExecs++;
+        throw Error('network dropped after send');
+      }
+    },
+    options: { store: writeFailingStore() }
+  });
+  const uncertainReq = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_heat',
+    params: { heatCelsius: 21 },
+    requestId: 'req-local-uncertain',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_heat', requestId: 'req-local-uncertain' }
+  };
+  const uncFirst = await hUncertainFail.adapter.executeControl('sess-owner', uncertainReq);
+  assert.equal(uncFirst.ok, false);
+  assert.equal(uncFirst.code, 'uncertain_outcome');
+  assert.equal(uncertainExecs, 1);
+
+  const uncReplay = await hUncertainFail.adapter.executeControl('sess-owner', uncertainReq);
+  assert.equal(uncReplay.ok, false);
+  assert.equal(uncReplay.code, 'uncertain_outcome');
+  assert.equal(uncReplay.replayed, true);
+  assert.equal(uncertainExecs, 1);
+  assert.equal(setFailCalls, 2);
+
+  // Default bounded control store fails closed at 500 entries without evicting prior receipts or uncertain tombstones
+  let failFirstControl = true;
+  const hCap = createHarness({
+    provider: {
+      async executeCommand() {
+        hCap.calls.execute++;
+        if (failFirstControl) {
+          failFirstControl = false;
+          throw Error('post-dispatch fault');
+        }
+        return { ok: true };
+      }
+    }
+  });
+
+  const firstUncertainReq = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_mode',
+    params: { mode: 'HEAT' },
+    requestId: 'req-cap-0',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId: 'req-cap-0' }
+  };
+  assert.equal((await hCap.adapter.executeControl('sess-owner', firstUncertainReq)).code, 'uncertain_outcome');
+
+  for (let i = 1; i < 500; i++) {
+    const requestId = `req-cap-${i}`;
+    const res = await hCap.adapter.executeControl('sess-owner', {
+      deviceId: 'nest-thermostat-living',
+      command: 'thermostat.set_mode',
+      params: { mode: 'HEAT' },
+      requestId,
+      approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId }
+    });
+    assert.equal(res.ok, true);
+  }
+  assert.equal(hCap.calls.execute, 500);
+
+  // 501st distinct control fails closed instead of evicting req-cap-0
+  const overflowCtrl = await hCap.adapter.executeControl('sess-owner', {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_mode',
+    params: { mode: 'HEAT' },
+    requestId: 'req-cap-500',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId: 'req-cap-500' }
+  });
+  assert.equal(overflowCtrl.ok, false);
+  assert.equal(overflowCtrl.code, 'storage_unavailable');
+  assert.equal(hCap.calls.execute, 500);
+
+  // Original uncertain_outcome tombstone is still retained and replayed (never redispatched)
+  const cap0Replay = await hCap.adapter.executeControl('sess-owner', firstUncertainReq);
+  assert.equal(cap0Replay.ok, false);
+  assert.equal(cap0Replay.code, 'uncertain_outcome');
+  assert.equal(cap0Replay.replayed, true);
+  assert.equal(hCap.calls.execute, 500);
+
+  // Original successful receipt is also retained
+  const cap1Replay = await hCap.adapter.executeControl('sess-owner', {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_mode',
+    params: { mode: 'HEAT' },
+    requestId: 'req-cap-1',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId: 'req-cap-1' }
+  });
+  assert.equal(cap1Replay.ok, true);
+  assert.equal(cap1Replay.replayed, true);
+  assert.equal(hCap.calls.execute, 500);
+});
+
 test('retries cover transient reads and safe pre-dispatch errors, while uncertain controls never auto-resend', async () => {
   // Read retries succeed after two transient 503/429 responses
   let readAttempts = 0;
@@ -787,10 +1208,10 @@ test('cancellation via AbortSignal and default sleep backoff behave cleanly', as
   // Cancel before executeCommand after getDevice succeeds -> cancelled (not uncertain)
   const preExecAbort = new AbortController();
   const hPreExec = createHarness({
-    provider: {
-      async getDevice(id) {
+    options: {
+      verifyApproval: async () => {
         preExecAbort.abort();
-        return hPreExec.devices.get(id);
+        return true;
       }
     }
   });
@@ -804,7 +1225,133 @@ test('cancellation via AbortSignal and default sleep backoff behave cleanly', as
   });
   assert.equal(cancelledPreExec.ok, false);
   assert.equal(cancelledPreExec.code, 'cancelled');
+  assert.equal(cancelledPreExec.error, 'Request cancelled before dispatch');
   assert.equal(hPreExec.calls.execute, 0);
+
+  // Read whose provider ignores signal settles immediately with cancelled on abort (well before timeoutMs)
+  const readAbort = new AbortController();
+  let markReadStarted;
+  const readStarted = new Promise(resolve => {
+    markReadStarted = resolve;
+  });
+  let resolveIgnoredRead;
+  let readChildSignal;
+  let readCalls = 0;
+  const hIgnoredRead = createHarness({
+    options: { timeoutMs: 2000 },
+    provider: {
+      getDevice(_id, ctx) {
+        readCalls++;
+        readChildSignal = ctx.signal;
+        markReadStarted();
+        return new Promise(resolve => {
+          resolveIgnoredRead = resolve;
+        });
+      }
+    }
+  });
+  const readStart = Date.now();
+  const readPromise = hIgnoredRead.adapter.getDeviceStatus('sess-owner', {
+    deviceId: 'nest-thermostat-living',
+    signal: readAbort.signal
+  });
+  await readStarted;
+  readAbort.abort();
+  const cancelledRead = await readPromise;
+  assert.equal(cancelledRead.ok, false);
+  assert.equal(cancelledRead.code, 'cancelled');
+  assert.equal(readChildSignal.aborted, true);
+  assert.equal(readCalls, 1);
+  assert.ok(Date.now() - readStart < 1000);
+  resolveIgnoredRead(thermostatFixture());
+
+  // Media call whose provider ignores signal settles immediately with cancelled on abort
+  const mediaAbort = new AbortController();
+  let markMediaStarted;
+  const mediaStarted = new Promise(resolve => {
+    markMediaStarted = resolve;
+  });
+  let rejectIgnoredMedia;
+  let mediaChildSignal;
+  const hIgnoredMedia = createHarness({
+    options: { timeoutMs: 2000 },
+    provider: {
+      getMedia(_req, ctx) {
+        mediaChildSignal = ctx.signal;
+        markMediaStarted();
+        return new Promise((_, reject) => {
+          rejectIgnoredMedia = reject;
+        });
+      }
+    }
+  });
+  const mediaStart = Date.now();
+  const mediaPromise = hIgnoredMedia.adapter.requestCameraMedia('sess-owner', {
+    deviceId: 'nest-cam-porch',
+    mediaKind: 'snapshot',
+    requestId: 'req-media-abort',
+    signal: mediaAbort.signal
+  });
+  await mediaStarted;
+  mediaAbort.abort();
+  const cancelledMedia = await mediaPromise;
+  assert.equal(cancelledMedia.ok, false);
+  assert.equal(cancelledMedia.code, 'cancelled');
+  assert.equal(mediaChildSignal.aborted, true);
+  assert.ok(Date.now() - mediaStart < 1000);
+  // Late provider rejection after cancellation must not surface as an unhandled rejection
+  rejectIgnoredMedia(Error('late provider failure'));
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Already-dispatched executeControl whose provider ignores signal settles immediately as uncertain_outcome
+  const execAbort = new AbortController();
+  let markExecStarted;
+  const execStarted = new Promise(resolve => {
+    markExecStarted = resolve;
+  });
+  let resolveIgnoredExec;
+  let execChildSignal;
+  let execCalls = 0;
+  const hIgnoredExec = createHarness({
+    options: { timeoutMs: 2000 },
+    provider: {
+      executeCommand(_req, ctx) {
+        execCalls++;
+        execChildSignal = ctx.signal;
+        markExecStarted();
+        return new Promise(resolve => {
+          resolveIgnoredExec = resolve;
+        });
+      }
+    }
+  });
+  const execReq = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_eco',
+    params: { mode: 'OFF' },
+    requestId: 'req-abort-inflight',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_eco', requestId: 'req-abort-inflight' },
+    signal: execAbort.signal
+  };
+  const execStart = Date.now();
+  const execPromise = hIgnoredExec.adapter.executeControl('sess-owner', execReq);
+  await execStarted;
+  execAbort.abort();
+  const abortedExec = await execPromise;
+  assert.equal(abortedExec.ok, false);
+  assert.equal(abortedExec.code, 'uncertain_outcome');
+  assert.equal(abortedExec.retryable, false);
+  assert.equal(execChildSignal.aborted, true);
+  assert.equal(execCalls, 1);
+  assert.ok(Date.now() - execStart < 1000);
+  resolveIgnoredExec({ ok: true });
+
+  // Replaying the same requestId preserves uncertain_outcome without re-dispatching
+  const abortedReplay = await hIgnoredExec.adapter.executeControl('sess-owner', { ...execReq, signal: undefined });
+  assert.equal(abortedReplay.ok, false);
+  assert.equal(abortedReplay.code, 'uncertain_outcome');
+  assert.equal(abortedReplay.replayed, true);
+  assert.equal(execCalls, 1);
 });
 
 test('offline devices degrade safely on reads, block controls, and recover once online', async () => {
@@ -1015,12 +1562,171 @@ test('camera media blocks unconsented AI access, enforces single-use consent, an
   );
 });
 
+test('camera media consent rechecks expiry across async hooks and retains unexpired IDs at capacity', async () => {
+  // Token expiring while verifyMediaConsent is pending must be denied without calling provider
+  let hVerifyExp;
+  hVerifyExp = createHarness({
+    options: {
+      verifyMediaConsent: async () => {
+        hVerifyExp.advance(60_000);
+        return true;
+      }
+    }
+  });
+  const expiredInVerify = await hVerifyExp.adapter.requestCameraMedia('sess-ai', {
+    deviceId: 'nest-cam-porch',
+    mediaKind: 'snapshot',
+    purpose: 'ai_analysis',
+    requestId: 'm-exp-verify',
+    consent: {
+      consentId: 'cons-exp-verify',
+      deviceId: 'nest-cam-porch',
+      mediaKind: 'snapshot',
+      purpose: 'ai_analysis',
+      expiresAt: BASE_TIME + 30_000,
+      ownerApproved: true
+    }
+  });
+  assert.equal(expiredInVerify.ok, false);
+  assert.equal(expiredInVerify.code, 'media_consent_required');
+  assert.equal(hVerifyExp.calls.media, 0);
+
+  // Token expiring while consumeConsent is pending must be denied before provider.getMedia
+  let hConsumeExp;
+  let seenConsumeArgs = null;
+  hConsumeExp = createHarness({
+    options: {
+      store: {
+        claimControl: async () => ({ status: 'claimed' }),
+        setControl: async () => {},
+        releaseControl: async () => {},
+        consumeConsent: async (id, expiresAt, currentTime) => {
+          seenConsumeArgs = { id, expiresAt, currentTime };
+          hConsumeExp.advance(60_000);
+          return true;
+        },
+        acceptEvent: async () => ({ status: 'accepted' })
+      }
+    }
+  });
+  const expiredInConsume = await hConsumeExp.adapter.requestCameraMedia('sess-ai', {
+    deviceId: 'nest-cam-porch',
+    mediaKind: 'snapshot',
+    purpose: 'ai_analysis',
+    requestId: 'm-exp-consume',
+    consent: {
+      consentId: 'cons-exp-consume',
+      deviceId: 'nest-cam-porch',
+      mediaKind: 'snapshot',
+      purpose: 'ai_analysis',
+      expiresAt: BASE_TIME + 30_000,
+      ownerApproved: true
+    }
+  });
+  assert.equal(expiredInConsume.ok, false);
+  assert.equal(expiredInConsume.code, 'media_consent_required');
+  assert.equal(hConsumeExp.calls.media, 0);
+  assert.deepEqual(seenConsumeArgs, {
+    id: 'cons-exp-consume',
+    expiresAt: BASE_TIME + 30_000,
+    currentTime: BASE_TIME
+  });
+
+  // Default consent store fails closed at 500 unexpired tokens without evicting live consent IDs
+  const hCap = createHarness();
+  for (let i = 0; i < 500; i++) {
+    const res = await hCap.adapter.requestCameraMedia('sess-ai', {
+      deviceId: 'nest-cam-porch',
+      mediaKind: 'snapshot',
+      purpose: 'ai_analysis',
+      requestId: `m-cap-${i}`,
+      consent: {
+        consentId: `cons-cap-${i}`,
+        deviceId: 'nest-cam-porch',
+        mediaKind: 'snapshot',
+        purpose: 'ai_analysis',
+        expiresAt: BASE_TIME + 60_000,
+        ownerApproved: true
+      }
+    });
+    assert.equal(res.ok, true);
+  }
+  assert.equal(hCap.calls.media, 500);
+
+  // 501st distinct unexpired token fails closed instead of evicting cons-cap-0
+  const overflowConsent = await hCap.adapter.requestCameraMedia('sess-ai', {
+    deviceId: 'nest-cam-porch',
+    mediaKind: 'snapshot',
+    purpose: 'ai_analysis',
+    requestId: 'm-cap-500',
+    consent: {
+      consentId: 'cons-cap-500',
+      deviceId: 'nest-cam-porch',
+      mediaKind: 'snapshot',
+      purpose: 'ai_analysis',
+      expiresAt: BASE_TIME + 60_000,
+      ownerApproved: true
+    }
+  });
+  assert.equal(overflowConsent.ok, false);
+  assert.equal(overflowConsent.code, 'storage_unavailable');
+  assert.equal(hCap.calls.media, 500);
+
+  // Replaying cons-cap-0 while still unexpired is STILL denied (was never evicted)
+  const replayFirst = await hCap.adapter.requestCameraMedia('sess-ai', {
+    deviceId: 'nest-cam-porch',
+    mediaKind: 'snapshot',
+    purpose: 'ai_analysis',
+    requestId: 'm-cap-0-replay',
+    consent: {
+      consentId: 'cons-cap-0',
+      deviceId: 'nest-cam-porch',
+      mediaKind: 'snapshot',
+      purpose: 'ai_analysis',
+      expiresAt: BASE_TIME + 60_000,
+      ownerApproved: true
+    }
+  });
+  assert.equal(replayFirst.ok, false);
+  assert.equal(replayFirst.code, 'media_consent_required');
+  assert.equal(hCap.calls.media, 500);
+
+  // Once prior tokens expire, expired tombstones are pruned and a fresh token succeeds
+  hCap.advance(60_000);
+  const afterExpiry = await hCap.adapter.requestCameraMedia('sess-ai', {
+    deviceId: 'nest-cam-porch',
+    mediaKind: 'snapshot',
+    purpose: 'ai_analysis',
+    requestId: 'm-cap-after-expiry',
+    consent: {
+      consentId: 'cons-cap-fresh',
+      deviceId: 'nest-cam-porch',
+      mediaKind: 'snapshot',
+      purpose: 'ai_analysis',
+      expiresAt: BASE_TIME + 120_000,
+      ownerApproved: true
+    }
+  });
+  assert.equal(afterExpiry.ok, true);
+  assert.equal(hCap.calls.media, 501);
+});
+
 test('ingestEvent rejects stale, future-skewed, out-of-order, duplicate, and unsupported events and strips media', async () => {
   const h = createHarness();
 
-  // Invalid payloads
+  // Invalid payloads and prototype-property trait names fail closed
   assert.equal((await h.adapter.ingestEvent(null)).code, 'invalid_event');
   assert.equal((await h.adapter.ingestEvent({ eventId: 'e1', deviceId: 'nest-cam-porch', trait: 'unknown_trait', timestamp: BASE_TIME })).code, 'unsupported_trait');
+  for (const protoTrait of ['constructor', 'toString', '__proto__']) {
+    const res = await h.adapter.ingestEvent({
+      eventId: `evt-proto-${protoTrait}`,
+      deviceId: 'nest-cam-porch',
+      trait: protoTrait,
+      timestamp: BASE_TIME
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'unsupported_trait');
+  }
 
   // Stale event (older than 5 min maxEventAgeMs)
   const stale = await h.adapter.ingestEvent({
@@ -1051,7 +1757,7 @@ test('ingestEvent rejects stale, future-skewed, out-of-order, duplicate, and uns
   });
   assert.equal(badTs.code, 'stale_event');
 
-  // Valid camera motion event strips sensitive URLs/tokens and keeps media unexposed
+  // Valid camera motion event applies strict allowlist, stripping URLs/secrets even in benign keys
   const camEvt = await h.adapter.ingestEvent({
     eventId: 'evt-cam-1',
     deviceId: 'nest-cam-porch',
@@ -1061,6 +1767,7 @@ test('ingestEvent rejects stale, future-skewed, out-of-order, duplicate, and uns
       eventSessionId: 'sess-123',
       confidence: 0.92,
       active: true,
+      description: 'rtsps://private.example/stream?token=secret',
       imageUrl: 'https://private.example/frame.jpg',
       accessToken: 'secret-token',
       nestedIgnored: { a: 1 }
@@ -1071,7 +1778,67 @@ test('ingestEvent rejects stale, future-skewed, out-of-order, duplicate, and uns
   assert.equal(camEvt.event.hasMedia, true);
   assert.equal(camEvt.event.mediaExposed, false);
   assert.deepEqual(camEvt.event.data, { eventSessionId: 'sess-123', confidence: 0.92, active: true });
-  assert.doesNotMatch(JSON.stringify(camEvt), /private\.example|secret-token/);
+  assert.doesNotMatch(JSON.stringify(camEvt), /private\.example|secret-token|rtsps:\/\/|token=secret/);
+
+  // Trait-specific allowlists and string validators strip non-allowlisted keys and unsafe strings
+  const traitCases = [
+    ['connectivity', { status: 'ONLINE', description: 'https://private.example/x' }, { status: 'ONLINE' }],
+    ['temperature', { ambientTemperatureCelsius: 21.5, description: 'rtsps://secret' }, { ambientTemperatureCelsius: 21.5 }],
+    ['humidity', { ambientHumidityPercent: 45, note: 'token=abc' }, { ambientHumidityPercent: 45 }],
+    ['thermostat_mode', { mode: 'HEAT', extra: 'x' }, { mode: 'HEAT' }],
+    ['thermostat_hvac', { status: 'HEATING', extra: 'x' }, { status: 'HEATING' }],
+    ['thermostat_eco', { mode: 'MANUAL_ECO', heatCelsius: 16, coolCelsius: 27, extra: 'x' }, { mode: 'MANUAL_ECO', heatCelsius: 16, coolCelsius: 27 }],
+    ['thermostat_setpoint', { heatCelsius: 20, coolCelsius: 25, extra: 'x' }, { heatCelsius: 20, coolCelsius: 25 }],
+    ['fan', { timerMode: 'ON', timerTimeout: '2026-12-06T23:30:00Z', extra: 'x' }, { timerMode: 'ON', timerTimeout: '2026-12-06T23:30:00Z' }],
+    ['info', { customName: '  Living Room  ', description: 'https://evil.example' }, { customName: 'Living Room' }],
+    ['alexa_routine', { routineId: 'bedtime-1', status: 'triggered', extra: 'secret' }, { routineId: 'bedtime-1', status: 'triggered' }],
+    ['alexa_announcement', { status: 'sent', message: 'Private family announcement' }, { status: 'sent' }]
+  ];
+  let caseOffset = 0;
+  for (const [trait, data, expected] of traitCases) {
+    caseOffset++;
+    const res = await h.adapter.ingestEvent({
+      eventId: `evt-allow-${caseOffset}`,
+      deviceId: 'nest-thermostat-living',
+      trait,
+      timestamp: BASE_TIME - 5000 + caseOffset,
+      data
+    });
+    assert.equal(res.ok, true, `expected ${trait} event accepted`);
+    assert.deepEqual(res.event.data, expected, `unexpected sanitized data for ${trait}`);
+  }
+
+  // Unsafe strings in retained fields (URLs/schemes/tokens/control chars) and invalid values are dropped
+  const unsafeStrings = [
+    ['info', { customName: 'rtsps://private.example/stream?token=secret' }],
+    ['info', { customName: 'data:image/png;base64,AAAA' }],
+    ['info', { customName: 'Room\nInjected' }],
+    ['info', { customName: 123 }],
+    ['fan', { timerMode: 'INVALID', timerTimeout: 'rtsps://private.example/fan' }],
+    ['camera_motion', { eventSessionId: 'bad id', confidence: 1.5, active: 'yes', description: 'https://private.example' }],
+    ['connectivity', { status: 'MAYBE' }],
+    ['temperature', { ambientTemperatureCelsius: NaN }],
+    ['humidity', { ambientHumidityPercent: Infinity }],
+    ['thermostat_mode', { mode: 'TURBO' }],
+    ['thermostat_hvac', { status: 'MELTING' }],
+    ['thermostat_eco', { mode: 'BAD', heatCelsius: '20', coolCelsius: NaN }],
+    ['thermostat_setpoint', { heatCelsius: NaN, coolCelsius: Infinity }],
+    ['alexa_routine', { routineId: 'bad id', status: 'unknown' }],
+    ['alexa_announcement', { status: 'queued', message: 'secret' }],
+    ['camera_event_image', null]
+  ];
+  for (const [trait, data] of unsafeStrings) {
+    caseOffset++;
+    const res = await h.adapter.ingestEvent({
+      eventId: `evt-unsafe-${caseOffset}`,
+      deviceId: 'nest-thermostat-2020',
+      trait,
+      timestamp: BASE_TIME - 5000 + caseOffset,
+      data
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.event.data, {}, `expected empty sanitized data for unsafe ${trait}`);
+  }
 
   // Duplicate eventId rejected
   const dup = await h.adapter.ingestEvent({
@@ -1101,6 +1868,202 @@ test('ingestEvent rejects stale, future-skewed, out-of-order, duplicate, and uns
     timestamp: BASE_TIME - 2_000
   });
   assert.equal(newer.ok, true);
+
+  // Concurrent duplicate deliveries accept exactly one and reject the duplicate
+  const dupPayload = {
+    eventId: 'evt-concurrent-dup',
+    deviceId: 'nest-cam-porch',
+    trait: 'camera_motion',
+    timestamp: BASE_TIME - 1_000,
+    data: { eventSessionId: 'sess-conc', active: true }
+  };
+  const concurrentDupResults = await Promise.all([
+    h.adapter.ingestEvent(dupPayload),
+    h.adapter.ingestEvent(dupPayload)
+  ]);
+  assert.equal(concurrentDupResults.filter(r => r.ok === true).length, 1);
+  assert.equal(concurrentDupResults.filter(r => r.code === 'duplicate_event').length, 1);
+
+  // Concurrent out-of-order deliveries never regress the watermark
+  const [concNewer, concOlder] = await Promise.all([
+    h.adapter.ingestEvent({
+      eventId: 'evt-conc-new',
+      deviceId: 'nest-cam-porch',
+      trait: 'doorbell_chime',
+      timestamp: BASE_TIME - 1_000
+    }),
+    h.adapter.ingestEvent({
+      eventId: 'evt-conc-old',
+      deviceId: 'nest-cam-porch',
+      trait: 'doorbell_chime',
+      timestamp: BASE_TIME - 3_000
+    })
+  ]);
+  assert.equal(concNewer.ok, true);
+  assert.equal(concOlder.ok, false);
+  assert.equal(concOlder.code, 'stale_event');
+  // Intermediate timestamp after concurrent burst is also rejected (watermark stayed at BASE_TIME - 1_000)
+  const concMid = await h.adapter.ingestEvent({
+    eventId: 'evt-conc-mid',
+    deviceId: 'nest-cam-porch',
+    trait: 'doorbell_chime',
+    timestamp: BASE_TIME - 2_000
+  });
+  assert.equal(concMid.ok, false);
+  assert.equal(concMid.code, 'stale_event');
+
+  // Async custom store concurrent deliveries remain serialized so duplicates and watermark regressions cannot occur
+  const asyncEvents = new Set();
+  const asyncWatermarks = new Map();
+  const hAsyncStore = createHarness({
+    options: {
+      store: {
+        claimControl: async () => ({ status: 'claimed' }),
+        setControl: async () => {},
+        releaseControl: async () => {},
+        consumeConsent: async () => true,
+        acceptEvent: async ({ eventId, watermarkKey, timestamp }) => {
+          const seen = asyncEvents.has(eventId);
+          await Promise.resolve();
+          if (seen) return { status: 'duplicate' };
+          const last = asyncWatermarks.get(watermarkKey) ?? null;
+          await Promise.resolve();
+          if (last !== null && timestamp <= last) return { status: 'stale' };
+          asyncEvents.add(eventId);
+          asyncWatermarks.set(watermarkKey, timestamp);
+          return { status: 'accepted' };
+        }
+      }
+    }
+  });
+  const [asyncDup1, asyncDup2] = await Promise.all([
+    hAsyncStore.adapter.ingestEvent({
+      eventId: 'evt-async-dup',
+      deviceId: 'nest-cam-porch',
+      trait: 'camera_sound',
+      timestamp: BASE_TIME - 1_000
+    }),
+    hAsyncStore.adapter.ingestEvent({
+      eventId: 'evt-async-dup',
+      deviceId: 'nest-cam-porch',
+      trait: 'camera_sound',
+      timestamp: BASE_TIME - 1_000
+    })
+  ]);
+  assert.equal([asyncDup1, asyncDup2].filter(r => r.ok === true).length, 1);
+  assert.equal([asyncDup1, asyncDup2].filter(r => r.code === 'duplicate_event').length, 1);
+
+  const [asyncNew, asyncOld] = await Promise.all([
+    hAsyncStore.adapter.ingestEvent({
+      eventId: 'evt-async-new',
+      deviceId: 'nest-thermostat-living',
+      trait: 'humidity',
+      timestamp: BASE_TIME - 500
+    }),
+    hAsyncStore.adapter.ingestEvent({
+      eventId: 'evt-async-old',
+      deviceId: 'nest-thermostat-living',
+      trait: 'humidity',
+      timestamp: BASE_TIME - 2_000
+    })
+  ]);
+  assert.equal(asyncNew.ok, true);
+  assert.equal(asyncOld.code, 'stale_event');
+  assert.equal(asyncWatermarks.get('nest-thermostat-living:humidity'), BASE_TIME - 500);
+
+  // Transient acceptEvent failure returns storage_unavailable and does not poison subsequent events
+  let throwOnce = true;
+  const hFlakyEventStore = createHarness({
+    options: {
+      store: {
+        claimControl: async () => ({ status: 'claimed' }),
+        setControl: async () => {},
+        releaseControl: async () => {},
+        consumeConsent: async () => true,
+        acceptEvent: async () => {
+          if (throwOnce) {
+            throwOnce = false;
+            throw Error('transient db glitch');
+          }
+          return { status: 'accepted' };
+        }
+      }
+    }
+  });
+  const flakyFail = await hFlakyEventStore.adapter.ingestEvent({
+    eventId: 'evt-flaky-1',
+    deviceId: 'nest-thermostat-living',
+    trait: 'temperature',
+    timestamp: BASE_TIME - 100
+  });
+  assert.equal(flakyFail.code, 'storage_unavailable');
+  const flakyRecover = await hFlakyEventStore.adapter.ingestEvent({
+    eventId: 'evt-flaky-2',
+    deviceId: 'nest-thermostat-living',
+    trait: 'temperature',
+    timestamp: BASE_TIME
+  });
+  assert.equal(flakyRecover.ok, true);
+
+  // Event store capacity exhaustion fails closed without evicting live event tombstones or watermarks
+  const hCap = createHarness();
+  for (let i = 0; i < 500; i++) {
+    const res = await hCap.adapter.ingestEvent({
+      eventId: `evt-cap-${i}`,
+      deviceId: `dev-cap-${i}`,
+      trait: 'temperature',
+      timestamp: BASE_TIME - 10_000 + i
+    });
+    assert.equal(res.ok, true);
+  }
+  // 501st live event fails closed with storage_unavailable
+  const overflowEvt = await hCap.adapter.ingestEvent({
+    eventId: 'evt-cap-overflow',
+    deviceId: 'dev-cap-0',
+    trait: 'temperature',
+    timestamp: BASE_TIME
+  });
+  assert.equal(overflowEvt.ok, false);
+  assert.equal(overflowEvt.code, 'storage_unavailable');
+  // Live tombstone evt-cap-0 was NOT evicted
+  assert.equal(
+    (await hCap.adapter.ingestEvent({
+      eventId: 'evt-cap-0',
+      deviceId: 'dev-cap-0',
+      trait: 'temperature',
+      timestamp: BASE_TIME
+    })).code,
+    'duplicate_event'
+  );
+  // Live watermark for dev-cap-0 was NOT evicted
+  assert.equal(
+    (await hCap.adapter.ingestEvent({
+      eventId: 'evt-cap-stale-check',
+      deviceId: 'dev-cap-0',
+      trait: 'temperature',
+      timestamp: BASE_TIME - 10_000
+    })).code,
+    'stale_event'
+  );
+  // After maxEventAgeMs passes, expired event tombstones are pruned, but 500 live watermarks remain protected
+  hCap.advance(301_000);
+  // New 501st watermark key still fails closed instead of evicting an existing watermark
+  const watermarkOverflow = await hCap.adapter.ingestEvent({
+    eventId: 'evt-wm-overflow',
+    deviceId: 'dev-cap-500',
+    trait: 'temperature',
+    timestamp: BASE_TIME + 301_000
+  });
+  assert.equal(watermarkOverflow.ok, false);
+  assert.equal(watermarkOverflow.code, 'storage_unavailable');
+  // Existing watermark key with a newer timestamp succeeds once expired event tombstones are pruned
+  const afterPrune = await hCap.adapter.ingestEvent({
+    eventId: 'evt-after-prune',
+    deviceId: 'dev-cap-0',
+    trait: 'temperature',
+    timestamp: BASE_TIME + 301_000
+  });
+  assert.equal(afterPrune.ok, true);
 });
 
 test('provider errors, storage failures, and failing audit sinks degrade safely without repeating mutations', async () => {
@@ -1124,20 +2087,21 @@ test('provider errors, storage failures, and failing audit sinks degrade safely 
 
   // Storage failures fail closed on reads/checks and do not repeat confirmed provider mutations
   const brokenStore = {
-    getControl: async () => {
+    claimControl: async () => {
       throw Error('db down');
     },
     setControl: async () => {
       throw Error('db down');
     },
+    releaseControl: async () => {
+      throw Error('db down');
+    },
     consumeConsent: async () => {
       throw Error('db down');
     },
-    hasEvent: async () => {
+    acceptEvent: async () => {
       throw Error('db down');
-    },
-    getWatermark: async () => null,
-    recordEvent: async () => {}
+    }
   };
   const hBrokenStore = createHarness({ options: { store: brokenStore } });
   assert.equal(
@@ -1276,31 +2240,35 @@ test('provider errors, storage failures, and failing audit sinks degrade safely 
     'media_consent_required'
   );
 
-  // If receipt persistence (setControl) fails after provider executes, return success without repeating mutation
+  // If receipt persistence (setControl) fails after provider executes, return success and retain local receipt
   let setControlCalls = 0;
   const hSetFail = createHarness({
     options: {
       store: {
-        getControl: async () => null,
+        claimControl: async () => ({ status: 'claimed' }),
         setControl: async () => {
           setControlCalls++;
           throw Error('write failed');
         },
+        releaseControl: async () => {},
         consumeConsent: async () => true,
-        hasEvent: async () => false,
-        getWatermark: async () => null,
-        recordEvent: async () => {}
+        acceptEvent: async () => ({ status: 'accepted' })
       }
     }
   });
-  const okAfterSetFail = await hSetFail.adapter.executeControl('sess-owner', {
+  const setFailReq = {
     deviceId: 'nest-thermostat-living',
     command: 'thermostat.set_mode',
     params: { mode: 'OFF' },
     requestId: 'req-set-fail',
     approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId: 'req-set-fail' }
-  });
+  };
+  const okAfterSetFail = await hSetFail.adapter.executeControl('sess-owner', setFailReq);
   assert.equal(okAfterSetFail.ok, true);
   assert.equal(setControlCalls, 1);
+  assert.equal(hSetFail.calls.execute, 1);
+  const replayAfterSetFail = await hSetFail.adapter.executeControl('sess-owner', setFailReq);
+  assert.equal(replayAfterSetFail.ok, true);
+  assert.equal(replayAfterSetFail.replayed, true);
   assert.equal(hSetFail.calls.execute, 1);
 });

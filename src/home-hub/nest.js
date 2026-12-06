@@ -9,23 +9,25 @@ export const PROVIDERS = Object.freeze({
   HOME_ASSISTANT_ALEXA: 'home-assistant-alexa'
 });
 
-export const NEST_SDM_TRAIT_MAP = Object.freeze({
-  'sdm.devices.traits.Info': 'info',
-  'sdm.devices.traits.Connectivity': 'connectivity',
-  'sdm.devices.traits.Temperature': 'temperature',
-  'sdm.devices.traits.Humidity': 'humidity',
-  'sdm.devices.traits.ThermostatMode': 'thermostat_mode',
-  'sdm.devices.traits.ThermostatHvac': 'thermostat_hvac',
-  'sdm.devices.traits.ThermostatEco': 'thermostat_eco',
-  'sdm.devices.traits.ThermostatTemperatureSetpoint': 'thermostat_setpoint',
-  'sdm.devices.traits.Fan': 'fan',
-  'sdm.devices.traits.CameraLiveStream': 'camera_live_stream',
-  'sdm.devices.traits.CameraEventImage': 'camera_event_image',
-  'sdm.devices.traits.CameraMotion': 'camera_motion',
-  'sdm.devices.traits.CameraPerson': 'camera_person',
-  'sdm.devices.traits.CameraSound': 'camera_sound',
-  'sdm.devices.traits.DoorbellChime': 'doorbell_chime'
-});
+export const NEST_SDM_TRAIT_MAP = Object.freeze(
+  Object.assign(Object.create(null), {
+    'sdm.devices.traits.Info': 'info',
+    'sdm.devices.traits.Connectivity': 'connectivity',
+    'sdm.devices.traits.Temperature': 'temperature',
+    'sdm.devices.traits.Humidity': 'humidity',
+    'sdm.devices.traits.ThermostatMode': 'thermostat_mode',
+    'sdm.devices.traits.ThermostatHvac': 'thermostat_hvac',
+    'sdm.devices.traits.ThermostatEco': 'thermostat_eco',
+    'sdm.devices.traits.ThermostatTemperatureSetpoint': 'thermostat_setpoint',
+    'sdm.devices.traits.Fan': 'fan',
+    'sdm.devices.traits.CameraLiveStream': 'camera_live_stream',
+    'sdm.devices.traits.CameraEventImage': 'camera_event_image',
+    'sdm.devices.traits.CameraMotion': 'camera_motion',
+    'sdm.devices.traits.CameraPerson': 'camera_person',
+    'sdm.devices.traits.CameraSound': 'camera_sound',
+    'sdm.devices.traits.DoorbellChime': 'doorbell_chime'
+  })
+);
 
 export const SUPPORTED_TRAITS = Object.freeze([
   ...new Set([
@@ -37,6 +39,14 @@ export const SUPPORTED_TRAITS = Object.freeze([
 
 const SUPPORTED_TRAIT_SET = new Set(SUPPORTED_TRAITS);
 const CAMERA_MEDIA_TRAITS = new Set(['camera_live_stream', 'camera_event_image']);
+const CAMERA_EVENT_TRAITS = new Set([
+  'camera_motion',
+  'camera_person',
+  'camera_sound',
+  'doorbell_chime',
+  'camera_live_stream',
+  'camera_event_image'
+]);
 const ROLES = new Set(['owner', 'parent', 'child']);
 const ROOMS = new Set(['family', 'parents', 'private', 'exterior']);
 const CHILD_ROOMS = new Set(['family', 'exterior']);
@@ -46,11 +56,32 @@ const MEDIA_KINDS = Object.freeze({
   live_stream: 'camera_live_stream'
 });
 const SAFE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
+const UNSAFE_URI_OR_SECRET = /:\/\/|\b(?:data|blob|javascript|rtsp|rtsps|http|https|ws|wss|file|ftp):|\b(?:token|secret|password|credential|auth|cookie|api[_-]?key|sig(?:nature)?)\s*[:=]|\bBearer\s+/i;
 const THERMOSTAT_MODES = new Set(['HEAT', 'COOL', 'HEATCOOL', 'OFF']);
 const ECO_MODES = new Set(['OFF', 'MANUAL_ECO']);
 const HVAC_STATUSES = new Set(['HEATING', 'COOLING', 'OFF']);
 const FAN_MODES = new Set(['ON', 'OFF']);
-const SENSITIVE_KEY = /token|secret|password|credential|auth|cookie|url|uri|endpoint|rtsp|webrtc|sdp|stream|image|clip|frame|recording|media|key/i;
+const ALEXA_ROUTINE_STATUSES = new Set(['triggered', 'completed', 'failed']);
+const ALEXA_ANNOUNCEMENT_STATUSES = new Set(['sent', 'failed']);
+
+function resolveTrait(name) {
+  if (typeof name !== 'string') return null;
+  if (Object.hasOwn(NEST_SDM_TRAIT_MAP, name)) return NEST_SDM_TRAIT_MAP[name];
+  return SUPPORTED_TRAIT_SET.has(name) ? name : null;
+}
+
+function isSafeEventLabel(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return (
+    trimmed.length > 0 &&
+    trimmed.length <= 80 &&
+    !CONTROL_CHARS.test(trimmed) &&
+    !UNSAFE_URI_OR_SECRET.test(trimmed)
+  );
+}
 
 const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const hasExactKeys = (obj, keys) =>
@@ -233,7 +264,7 @@ export function normalizeNestDevice(raw) {
   const supported = new Set();
   if (isObject(raw.traits)) {
     for (const [key, value] of Object.entries(raw.traits)) {
-      const normalized = NEST_SDM_TRAIT_MAP[key] || (SUPPORTED_TRAIT_SET.has(key) ? key : null);
+      const normalized = resolveTrait(key);
       if (!normalized) continue;
       supported.add(normalized);
       traits[normalized] = sanitizeTrait(normalized, value);
@@ -241,7 +272,7 @@ export function normalizeNestDevice(raw) {
   }
   if (Array.isArray(raw.supportedTraits)) {
     for (const key of raw.supportedTraits) {
-      const normalized = NEST_SDM_TRAIT_MAP[key] || (SUPPORTED_TRAIT_SET.has(key) ? key : null);
+      const normalized = resolveTrait(key);
       if (normalized) supported.add(normalized);
     }
   }
@@ -286,32 +317,61 @@ function uncertainRecovery() {
   });
 }
 
-function createBoundedStore(limit = 500) {
+function createBoundedStore(limit = 500, { now = () => Date.now() } = {}) {
   const controls = new Map();
-  const consents = new Set();
-  const events = new Set();
+  const consents = new Map();
+  const events = new Map();
   const watermarks = new Map();
-  const capMap = (map, key, val) => {
-    if (!map.has(key) && map.size >= limit) map.delete(map.keys().next().value);
-    map.set(key, val);
-  };
-  const capSet = (set, key) => {
-    if (!set.has(key) && set.size >= limit) set.delete(set.values().next().value);
-    set.add(key);
-  };
   return {
-    getControl: id => controls.get(id) ?? null,
-    setControl: (id, entry) => { capMap(controls, id, entry); },
-    consumeConsent: id => {
+    claimControl: (id, fingerprint) => {
+      const existing = controls.get(id);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) return { status: 'conflict' };
+        if (existing.status === 'completed') {
+          return { status: 'completed', fingerprint: existing.fingerprint, result: existing.result };
+        }
+        return { status: 'in_progress', fingerprint: existing.fingerprint };
+      }
+      if (controls.size >= limit) return { status: 'capacity_exhausted' };
+      controls.set(id, { status: 'in_progress', fingerprint });
+      return { status: 'claimed' };
+    },
+    setControl: (id, entry) => {
+      if (!controls.has(id) && controls.size >= limit) {
+        throw Object.assign(Error('Control store capacity exhausted'), { code: 'capacity_exhausted' });
+      }
+      controls.set(id, { status: 'completed', fingerprint: entry.fingerprint, result: entry.result });
+    },
+    releaseControl: (id, fingerprint) => {
+      const existing = controls.get(id);
+      if (existing && existing.status === 'in_progress' && (fingerprint === undefined || existing.fingerprint === fingerprint)) {
+        controls.delete(id);
+      }
+    },
+    consumeConsent: (id, expiresAt, currentTime = now()) => {
+      for (const [consentId, consentExpiresAt] of consents) {
+        if (consentExpiresAt <= currentTime) consents.delete(consentId);
+      }
       if (consents.has(id)) return false;
-      capSet(consents, id);
+      if (consents.size >= limit) {
+        throw Object.assign(Error('Consent store capacity exhausted'), { code: 'capacity_exhausted' });
+      }
+      consents.set(id, Number.isSafeInteger(expiresAt) ? expiresAt : Infinity);
       return true;
     },
-    hasEvent: id => events.has(id),
-    getWatermark: key => watermarks.get(key) ?? null,
-    recordEvent: (id, key, ts) => {
-      capSet(events, id);
-      capMap(watermarks, key, ts);
+    acceptEvent: ({ eventId, watermarkKey, timestamp, minTimestamp }) => {
+      for (const [id, recordedAt] of events) {
+        if (recordedAt < minTimestamp) events.delete(id);
+      }
+      if (events.has(eventId)) return { status: 'duplicate' };
+      const lastTs = watermarks.get(watermarkKey) ?? null;
+      if (lastTs !== null && timestamp <= lastTs) return { status: 'stale' };
+      if (events.size >= limit || (!watermarks.has(watermarkKey) && watermarks.size >= limit)) {
+        return { status: 'capacity_exhausted' };
+      }
+      events.set(eventId, timestamp);
+      watermarks.set(watermarkKey, timestamp);
+      return { status: 'accepted' };
     }
   };
 }
@@ -335,14 +395,46 @@ function defaultSleep(ms, signal) {
   });
 }
 
-function sanitizeEventPayload(payload) {
+function sanitizeEventPayload(trait, payload) {
   if (!isObject(payload)) return Object.freeze({});
   const safe = {};
-  for (const [k, v] of Object.entries(payload)) {
-    if (SENSITIVE_KEY.test(k)) continue;
-    if (typeof v === 'string' && v.length <= 160) safe[k] = v;
-    else if (typeof v === 'number' && Number.isFinite(v)) safe[k] = v;
-    else if (typeof v === 'boolean') safe[k] = v;
+  if (trait === 'connectivity') {
+    if (payload.status === 'ONLINE' || payload.status === 'OFFLINE') safe.status = payload.status;
+  } else if (trait === 'temperature') {
+    if (isFiniteNumber(payload.ambientTemperatureCelsius)) {
+      safe.ambientTemperatureCelsius = payload.ambientTemperatureCelsius;
+    }
+  } else if (trait === 'humidity') {
+    if (isFiniteNumber(payload.ambientHumidityPercent)) {
+      safe.ambientHumidityPercent = payload.ambientHumidityPercent;
+    }
+  } else if (trait === 'thermostat_mode') {
+    if (THERMOSTAT_MODES.has(payload.mode)) safe.mode = payload.mode;
+  } else if (trait === 'thermostat_hvac') {
+    if (HVAC_STATUSES.has(payload.status)) safe.status = payload.status;
+  } else if (trait === 'thermostat_eco') {
+    if (ECO_MODES.has(payload.mode)) safe.mode = payload.mode;
+    if (isFiniteNumber(payload.heatCelsius)) safe.heatCelsius = payload.heatCelsius;
+    if (isFiniteNumber(payload.coolCelsius)) safe.coolCelsius = payload.coolCelsius;
+  } else if (trait === 'thermostat_setpoint') {
+    if (isFiniteNumber(payload.heatCelsius)) safe.heatCelsius = payload.heatCelsius;
+    if (isFiniteNumber(payload.coolCelsius)) safe.coolCelsius = payload.coolCelsius;
+  } else if (trait === 'fan') {
+    if (FAN_MODES.has(payload.timerMode)) safe.timerMode = payload.timerMode;
+    if (typeof payload.timerTimeout === 'string' && ISO_TIMESTAMP.test(payload.timerTimeout)) {
+      safe.timerTimeout = payload.timerTimeout;
+    }
+  } else if (trait === 'info') {
+    if (isSafeEventLabel(payload.customName)) safe.customName = payload.customName.trim();
+  } else if (CAMERA_EVENT_TRAITS.has(trait)) {
+    if (isSafeId(payload.eventSessionId)) safe.eventSessionId = payload.eventSessionId;
+    if (inRange(payload.confidence, 0, 1)) safe.confidence = payload.confidence;
+    if (typeof payload.active === 'boolean') safe.active = payload.active;
+  } else if (trait === 'alexa_routine') {
+    if (isSafeId(payload.routineId)) safe.routineId = payload.routineId;
+    if (ALEXA_ROUTINE_STATUSES.has(payload.status)) safe.status = payload.status;
+  } else if (trait === 'alexa_announcement') {
+    if (ALEXA_ANNOUNCEMENT_STATUSES.has(payload.status)) safe.status = payload.status;
   }
   return Object.freeze(safe);
 }
@@ -428,20 +520,20 @@ export function createHomeHubNestAdapter({
     throw Error('Invalid Home Hub Nest configuration');
   }
 
-  const backingStore = store ?? createBoundedStore();
+  const backingStore = store ?? createBoundedStore(500, { now });
   if (
     !isObject(backingStore) ||
-    typeof backingStore.getControl !== 'function' ||
+    typeof backingStore.claimControl !== 'function' ||
     typeof backingStore.setControl !== 'function' ||
+    typeof backingStore.releaseControl !== 'function' ||
     typeof backingStore.consumeConsent !== 'function' ||
-    typeof backingStore.hasEvent !== 'function' ||
-    typeof backingStore.getWatermark !== 'function' ||
-    typeof backingStore.recordEvent !== 'function'
+    typeof backingStore.acceptEvent !== 'function'
   ) {
     throw Error('Invalid Home Hub Nest configuration');
   }
 
   const inFlightControls = new Map();
+  const localControlReceipts = new Map();
 
   async function emitAudit(fields) {
     if (!audit) return;
@@ -493,8 +585,7 @@ export function createHomeHubNestAdapter({
     }
     const controller = new AbortController();
     let timedOut = false;
-    const onParentAbort = () => controller.abort();
-    signal?.addEventListener('abort', onParentAbort, { once: true });
+    let onParentAbort;
     let timer;
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
@@ -503,18 +594,29 @@ export function createHomeHubNestAdapter({
         reject(Object.assign(Error('Provider timeout'), { code: 'timeout' }));
       }, timeoutMs);
     });
+    const providerPromise = Promise.resolve().then(() => fn({ signal: controller.signal }));
+    providerPromise.catch(() => {});
+    const racers = [providerPromise, timeoutPromise];
+    if (signal) {
+      racers.push(
+        new Promise((_, reject) => {
+          onParentAbort = () => {
+            controller.abort();
+            reject(Object.assign(Error('Cancelled'), { code: 'cancelled' }));
+          };
+          signal.addEventListener('abort', onParentAbort, { once: true });
+        })
+      );
+    }
     try {
-      return await Promise.race([
-        Promise.resolve().then(() => fn({ signal: controller.signal })),
-        timeoutPromise
-      ]);
+      return await Promise.race(racers);
     } catch (err) {
       if (timedOut) throw Object.assign(Error('Provider timeout'), { code: 'timeout' });
       if (signal?.aborted) throw Object.assign(Error('Cancelled'), { code: 'cancelled' });
       throw err;
     } finally {
       clearTimeout(timer);
-      signal?.removeEventListener('abort', onParentAbort);
+      if (onParentAbort) signal.removeEventListener('abort', onParentAbort);
     }
   }
 
@@ -570,6 +672,13 @@ export function createHomeHubNestAdapter({
       .filter(([, spec]) => alexaBridgeEnabled || spec.provider === PROVIDERS.NEST_SDM)
       .map(([name]) => name)
   );
+
+  let eventAcceptChain = Promise.resolve();
+  function runAtomicEventAccept(args) {
+    const next = eventAcceptChain.then(() => backingStore.acceptEvent(args));
+    eventAcceptChain = next.catch(() => {});
+    return next;
+  }
 
   return Object.freeze({
     isEnabled: () => true,
@@ -743,35 +852,40 @@ export function createHomeHubNestAdapter({
       }
 
       const fingerprint = JSON.stringify({ memberId: member.id, deviceId, command, params: normalizedParams });
-      let existing;
-      try {
-        existing = await backingStore.getControl(requestId);
-      } catch {
-        await emitAudit({ operation: 'execute_control', outcome: 'error', code: 'storage_unavailable', member, deviceId, room: device.room, command, requestId, provider: spec.provider });
-        return Object.freeze({ ok: false, code: 'storage_unavailable', error: 'Idempotency store unavailable' });
-      }
-      if (existing) {
-        if (existing.fingerprint !== fingerprint) {
-          await emitAudit({ operation: 'execute_control', outcome: 'denied', code: 'idempotency_conflict', member, deviceId, room: device.room, command, requestId, provider: spec.provider });
-          return Object.freeze({ ok: false, code: 'idempotency_conflict', error: 'Request ID already used with different parameters' });
-        }
-        await emitAudit({ operation: 'execute_control', outcome: existing.result.ok ? 'allowed' : 'error', code: existing.result.code ?? 'ok', member, deviceId, room: device.room, command, requestId, provider: spec.provider, replayed: true });
-        return Object.freeze({ ...existing.result, replayed: true });
-      }
+      const auditBase = { operation: 'execute_control', member, deviceId, room: device.room, command, requestId, provider: spec.provider };
 
-      const active = inFlightControls.get(requestId);
-      if (active) {
-        if (active.fingerprint !== fingerprint) {
-          await emitAudit({ operation: 'execute_control', outcome: 'denied', code: 'idempotency_conflict', member, deviceId, room: device.room, command, requestId, provider: spec.provider });
-          return Object.freeze({ ok: false, code: 'idempotency_conflict', error: 'Request ID already in progress with different parameters' });
+      const resolveLocalControl = () => {
+        const localExisting = localControlReceipts.get(requestId);
+        if (localExisting) {
+          if (localExisting.fingerprint !== fingerprint) {
+            return emitAudit({ ...auditBase, outcome: 'denied', code: 'idempotency_conflict' }).then(() =>
+              Object.freeze({ ok: false, code: 'idempotency_conflict', error: 'Request ID already used with different parameters' })
+            );
+          }
+          return emitAudit({ ...auditBase, outcome: localExisting.result.ok ? 'allowed' : 'error', code: localExisting.result.code ?? 'ok', replayed: true }).then(() =>
+            Object.freeze({ ...localExisting.result, replayed: true })
+          );
         }
-        const shared = await active.promise;
-        await emitAudit({ operation: 'execute_control', outcome: shared.ok ? 'allowed' : 'error', code: shared.code ?? 'ok', member, deviceId, room: device.room, command, requestId, provider: spec.provider, replayed: true });
-        return Object.freeze({ ...shared, replayed: true });
-      }
+        const active = inFlightControls.get(requestId);
+        if (active) {
+          if (active.fingerprint !== fingerprint) {
+            return emitAudit({ ...auditBase, outcome: 'denied', code: 'idempotency_conflict' }).then(() =>
+              Object.freeze({ ok: false, code: 'idempotency_conflict', error: 'Request ID already in progress with different parameters' })
+            );
+          }
+          return active.promise.then(async shared => {
+            await emitAudit({ ...auditBase, outcome: shared.ok ? 'allowed' : 'error', code: shared.code ?? 'ok', replayed: true });
+            return Object.freeze({ ...shared, replayed: true });
+          });
+        }
+        return null;
+      };
+
+      const earlyLocal = resolveLocalControl();
+      if (earlyLocal) return earlyLocal;
 
       if (!device.online) {
-        await emitAudit({ operation: 'execute_control', outcome: 'error', code: 'device_offline', member, deviceId, room: device.room, command, requestId, provider: spec.provider });
+        await emitAudit({ ...auditBase, outcome: 'error', code: 'device_offline' });
         return Object.freeze({
           ok: false,
           code: 'device_offline',
@@ -779,6 +893,38 @@ export function createHomeHubNestAdapter({
           error: 'Device is offline; command was not sent',
           recovery: offlineRecovery(device)
         });
+      }
+
+      let claim;
+      try {
+        claim = await backingStore.claimControl(requestId, fingerprint);
+      } catch {
+        await emitAudit({ ...auditBase, outcome: 'error', code: 'storage_unavailable' });
+        return Object.freeze({ ok: false, code: 'storage_unavailable', error: 'Idempotency store unavailable' });
+      }
+
+      const postClaimLocal = resolveLocalControl();
+      if (postClaimLocal) return postClaimLocal;
+
+      if (!isObject(claim)) {
+        await emitAudit({ ...auditBase, outcome: 'error', code: 'storage_unavailable' });
+        return Object.freeze({ ok: false, code: 'storage_unavailable', error: 'Idempotency store unavailable' });
+      }
+      if (claim.status === 'conflict') {
+        await emitAudit({ ...auditBase, outcome: 'denied', code: 'idempotency_conflict' });
+        return Object.freeze({ ok: false, code: 'idempotency_conflict', error: 'Request ID already used with different parameters' });
+      }
+      if (claim.status === 'completed' && isObject(claim.result)) {
+        await emitAudit({ ...auditBase, outcome: claim.result.ok ? 'allowed' : 'error', code: claim.result.code ?? 'ok', replayed: true });
+        return Object.freeze({ ...claim.result, replayed: true });
+      }
+      if (claim.status === 'in_progress') {
+        await emitAudit({ ...auditBase, outcome: 'error', code: 'in_progress' });
+        return Object.freeze({ ok: false, code: 'in_progress', retryable: true, error: 'Control request is already in progress' });
+      }
+      if (claim.status !== 'claimed') {
+        await emitAudit({ ...auditBase, outcome: 'error', code: 'storage_unavailable' });
+        return Object.freeze({ ok: false, code: 'storage_unavailable', error: 'Idempotency store unavailable' });
       }
 
       const run = (async () => {
@@ -812,18 +958,29 @@ export function createHomeHubNestAdapter({
           try {
             await backingStore.setControl(requestId, { fingerprint, result });
           } catch {
-            // Provider succeeded; do not repeat mutation if receipt persistence fails.
+            // Retain a local receipt so retries cannot repeat the mutation if persistence fails.
+            localControlReceipts.set(requestId, { fingerprint, result });
           }
-          await emitAudit({ operation: 'execute_control', outcome: 'allowed', code: 'ok', member, deviceId, room: device.room, command, requestId, provider: spec.provider });
+          await emitAudit({ ...auditBase, outcome: 'allowed', code: 'ok' });
           return result;
         } catch (err) {
           if (err?.preDispatch === true && err?.code === 'cancelled') {
-            await emitAudit({ operation: 'execute_control', outcome: 'error', code: 'cancelled', member, deviceId, room: device.room, command, requestId, provider: spec.provider });
+            try {
+              await backingStore.releaseControl(requestId, fingerprint);
+            } catch {
+              // Fail closed by leaving the claim intact if release fails.
+            }
+            await emitAudit({ ...auditBase, outcome: 'error', code: 'cancelled' });
             return Object.freeze({ ok: false, code: 'cancelled', error: 'Request cancelled before dispatch' });
           }
           if (err?.executed === false) {
+            try {
+              await backingStore.releaseControl(requestId, fingerprint);
+            } catch {
+              // Fail closed by leaving the claim intact if release fails.
+            }
             const code = err?.code === 'device_offline' ? 'device_offline' : 'provider_rejected';
-            await emitAudit({ operation: 'execute_control', outcome: 'error', code, member, deviceId, room: device.room, command, requestId, provider: spec.provider });
+            await emitAudit({ ...auditBase, outcome: 'error', code });
             return Object.freeze({
               ok: false,
               code,
@@ -843,9 +1000,10 @@ export function createHomeHubNestAdapter({
           try {
             await backingStore.setControl(requestId, { fingerprint, result: uncertain });
           } catch {
-            // Best-effort uncertain receipt persistence.
+            // Retain a local tombstone so retries cannot redispatch after uncertain persistence failure.
+            localControlReceipts.set(requestId, { fingerprint, result: uncertain });
           }
-          await emitAudit({ operation: 'execute_control', outcome: 'error', code: 'uncertain_outcome', member, deviceId, room: device.room, command, requestId, provider: spec.provider });
+          await emitAudit({ ...auditBase, outcome: 'error', code: 'uncertain_outcome' });
           return uncertain;
         } finally {
           inFlightControls.delete(requestId);
@@ -915,7 +1073,7 @@ export function createHomeHubNestAdapter({
             verified = false;
           }
         }
-        if (!verified) {
+        if (!verified || consent.expiresAt <= now()) {
           await emitAudit({ operation: 'camera_media', outcome: 'denied', code: 'media_consent_required', member, deviceId, room: device.room, requestId, provider: device.provider });
           return Object.freeze({ ok: false, code: 'media_consent_required', error: 'Explicit per-use consent is required for AI access to camera media' });
         }
@@ -938,7 +1096,7 @@ export function createHomeHubNestAdapter({
       if (aiAccess) {
         let consumed;
         try {
-          consumed = (await backingStore.consumeConsent(consent.consentId)) === true;
+          consumed = (await backingStore.consumeConsent(consent.consentId, consent.expiresAt, now())) === true;
         } catch {
           await emitAudit({ operation: 'camera_media', outcome: 'error', code: 'storage_unavailable', member, deviceId, room: device.room, requestId, provider: device.provider });
           return Object.freeze({ ok: false, code: 'storage_unavailable', error: 'Consent store unavailable' });
@@ -946,6 +1104,10 @@ export function createHomeHubNestAdapter({
         if (!consumed) {
           await emitAudit({ operation: 'camera_media', outcome: 'denied', code: 'media_consent_required', member, deviceId, room: device.room, requestId, provider: device.provider });
           return Object.freeze({ ok: false, code: 'media_consent_required', error: 'Per-use camera media consent has already been used' });
+        }
+        if (consent.expiresAt <= now()) {
+          await emitAudit({ operation: 'camera_media', outcome: 'denied', code: 'media_consent_required', member, deviceId, room: device.room, requestId, provider: device.provider });
+          return Object.freeze({ ok: false, code: 'media_consent_required', error: 'Per-use camera media consent has expired' });
         }
       }
       try {
@@ -976,7 +1138,7 @@ export function createHomeHubNestAdapter({
       if (!isObject(event) || !isSafeId(event.eventId) || !isSafeId(event.deviceId) || typeof event.trait !== 'string') {
         return Object.freeze({ ok: false, code: 'invalid_event', error: 'Invalid event payload' });
       }
-      const normalizedTrait = NEST_SDM_TRAIT_MAP[event.trait] || (SUPPORTED_TRAIT_SET.has(event.trait) ? event.trait : null);
+      const normalizedTrait = resolveTrait(event.trait);
       if (!normalizedTrait) {
         await emitAudit({ operation: 'ingest_event', outcome: 'denied', code: 'unsupported_trait', deviceId: event.deviceId, requestId: event.eventId });
         return Object.freeze({ ok: false, code: 'unsupported_trait', error: 'Event trait is not supported' });
@@ -988,26 +1150,31 @@ export function createHomeHubNestAdapter({
         return Object.freeze({ ok: false, code: 'stale_event', error: 'Event timestamp is stale or out of range' });
       }
       const watermarkKey = `${event.deviceId}:${normalizedTrait}`;
+      let outcome;
       try {
-        if ((await backingStore.hasEvent(event.eventId)) === true) {
-          await emitAudit({ operation: 'ingest_event', outcome: 'ignored', code: 'duplicate_event', deviceId: event.deviceId, requestId: event.eventId, replayed: true });
-          return Object.freeze({ ok: false, code: 'duplicate_event', error: 'Duplicate event ignored' });
-        }
-        const lastTs = await backingStore.getWatermark(watermarkKey);
-        if (lastTs !== null && ts <= lastTs) {
-          await emitAudit({ operation: 'ingest_event', outcome: 'denied', code: 'stale_event', deviceId: event.deviceId, requestId: event.eventId });
-          return Object.freeze({ ok: false, code: 'stale_event', error: 'Out-of-order stale event rejected' });
-        }
-        await backingStore.recordEvent(event.eventId, watermarkKey, ts);
+        outcome = await runAtomicEventAccept({
+          eventId: event.eventId,
+          watermarkKey,
+          timestamp: ts,
+          minTimestamp: currentTime - maxEventAgeMs
+        });
       } catch {
+        outcome = null;
+      }
+      if (outcome?.status === 'duplicate') {
+        await emitAudit({ operation: 'ingest_event', outcome: 'ignored', code: 'duplicate_event', deviceId: event.deviceId, requestId: event.eventId, replayed: true });
+        return Object.freeze({ ok: false, code: 'duplicate_event', error: 'Duplicate event ignored' });
+      }
+      if (outcome?.status === 'stale') {
+        await emitAudit({ operation: 'ingest_event', outcome: 'denied', code: 'stale_event', deviceId: event.deviceId, requestId: event.eventId });
+        return Object.freeze({ ok: false, code: 'stale_event', error: 'Out-of-order stale event rejected' });
+      }
+      if (outcome?.status !== 'accepted') {
         await emitAudit({ operation: 'ingest_event', outcome: 'error', code: 'storage_unavailable', deviceId: event.deviceId, requestId: event.eventId });
         return Object.freeze({ ok: false, code: 'storage_unavailable', error: 'Event store unavailable' });
       }
 
-      const isCameraEvent =
-        CAMERA_MEDIA_TRAITS.has(normalizedTrait) ||
-        normalizedTrait.startsWith('camera_') ||
-        normalizedTrait === 'doorbell_chime';
+      const isCameraEvent = CAMERA_EVENT_TRAITS.has(normalizedTrait);
       const sanitized = Object.freeze({
         eventId: event.eventId,
         deviceId: event.deviceId,
@@ -1015,7 +1182,7 @@ export function createHomeHubNestAdapter({
         timestamp: ts,
         hasMedia: isCameraEvent,
         mediaExposed: false,
-        data: sanitizeEventPayload(event.data)
+        data: sanitizeEventPayload(normalizedTrait, event.data)
       });
       await emitAudit({ operation: 'ingest_event', outcome: 'allowed', code: 'ok', deviceId: event.deviceId, requestId: event.eventId });
       return Object.freeze({ ok: true, accepted: true, event: sanitized });
