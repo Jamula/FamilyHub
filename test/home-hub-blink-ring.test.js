@@ -1645,3 +1645,219 @@ test('audit entries strip secrets and camera media and audit sink failures never
   assert.doesNotMatch(serialized, /bearer|https?:\/\/|data:image|mediaId|token|secret/i);
  }
 });
+
+test('review regressions: own-property lookups, HTTP-date Retry-After, boolean online, immutable device snapshot, reconcile policy, and consent release on failure', async () => {
+ // 1. Own-property lookup blocks prototype keys like toString / constructor without throwing
+ assert.equal(evaluateCapability({ provider: 'toString', capability: CAPABILITIES.STATUS_READ }).code, 'provider_unsupported');
+ assert.equal(evaluateCapability({ provider: PROVIDERS.BLINK, route: 'constructor', capability: CAPABILITIES.STATUS_READ }).code, 'route_unsupported');
+ assert.equal(evaluateCapability({ provider: PROVIDERS.BLINK, route: ROUTES.HOME_ASSISTANT, capability: 'valueOf' }).code, 'capability_unsupported');
+ const protoRouteFixture = createFixture({
+  resolveDevice: async () => ({
+   id: 'bad-route-dev',
+   provider: PROVIDERS.BLINK,
+   route: 'toString',
+   room: 'family',
+   approvedCapabilities: [CAPABILITIES.STATUS_READ]
+  })
+ });
+ assert.equal((await protoRouteFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'bad-route-dev' })).code, 'route_unsupported');
+
+ // 2. Retry-After HTTP-date header is honored on 429 and 503 (no immediate retry) and supports Headers.get
+ let httpDateCalls = 0;
+ let httpDateErr;
+ const dateFixture = createFixture({
+  providers: {
+   ring: {
+    async getStatus() {
+     httpDateCalls++;
+     throw httpDateErr;
+    }
+   }
+  }
+ });
+ const futureDate = new Date(dateFixture.now() + 45_000).toUTCString();
+ httpDateErr = { status: 429, headers: new Headers({ 'Retry-After': futureDate }) };
+ const r429 = await dateFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front' });
+ assert.equal(r429.ok, false);
+ assert.equal(r429.code, 'provider_throttled');
+ assert.equal(r429.attempts, 1);
+ assert.equal(r429.retryAfterMs, 45_000);
+ dateFixture.advance(20_000);
+ const stillThrottled = await dateFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front' });
+ assert.equal(stillThrottled.code, 'provider_throttled');
+ assert.equal(stillThrottled.attempts, 0);
+ assert.equal(stillThrottled.retryAfterMs, 25_000);
+
+ // 503 with future HTTP-date does not retry immediately
+ dateFixture.advance(30_000);
+ const futureDate2 = new Date(dateFixture.now() + 25_000).toUTCString();
+ httpDateErr = { status: 503, headers: { 'Retry-After': futureDate2 } };
+ const r503Date = await dateFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front' });
+ assert.equal(r503Date.ok, false);
+ assert.equal(r503Date.code, 'provider_throttled');
+ assert.equal(r503Date.attempts, 1);
+ assert.equal(r503Date.retryAfterMs, 25_000);
+ assert.equal(httpDateCalls, 2);
+
+ // Blank or past HTTP-date is treated as no throttling hint
+ dateFixture.advance(30_000);
+ httpDateErr = { status: 503, headers: { 'retry-after': '   ' } };
+ const rBlank = await dateFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'ring-front' });
+ assert.equal(rBlank.code, 'provider_unavailable');
+ assert.equal(rBlank.attempts, 2);
+
+ // 3. Non-boolean online values are preserved as null instead of coerced
+ let rawOnlineValue = 'false';
+ const onlineFixture = createFixture({
+  retryPolicy: { maxAttempts: 1, minPollIntervalMs: 0 },
+  providers: {
+   blink: {
+    async getStatus() {
+     return { online: rawOnlineValue, observedAt: onlineFixture.now() - 1_000 };
+    }
+   }
+  }
+ });
+ assert.equal((await onlineFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).status.online, null);
+ rawOnlineValue = 'offline';
+ assert.equal((await onlineFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).status.online, null);
+ rawOnlineValue = undefined;
+ assert.equal((await onlineFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).status.online, null);
+ rawOnlineValue = false;
+ assert.equal((await onlineFixture.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'blink-porch' })).status.online, false);
+
+ // 4. Mutating resolver's device object while approval waits cannot redirect dispatch
+ const mutableDevice = {
+  id: 'ring-front',
+  provider: PROVIDERS.RING,
+  route: ROUTES.HOME_ASSISTANT,
+  room: 'family',
+  entityDomains: { [CAPABILITIES.CONTROL_SIREN]: 'siren' },
+  approvedCapabilities: [CAPABILITIES.CONTROL_SIREN]
+ };
+ let approvalReady;
+ const approvalReadyPromise = new Promise(r => { approvalReady = r; });
+ let finishApproval;
+ const approvalWait = new Promise(r => { finishApproval = r; });
+ const dispatchedTo = [];
+ const immutDevFixture = createFixture({
+  resolveDevice: async () => mutableDevice,
+  verifyControlApproval: async ctx => {
+   approvalReady();
+   await approvalWait;
+   return ctx.provider === PROVIDERS.RING && ctx.room === 'family';
+  },
+  providers: {
+   ring: {
+    async control({ device }) {
+     dispatchedTo.push({ adapter: 'ring', provider: device.provider, room: device.room });
+     return { state: 'siren_on' };
+    }
+   },
+   blink: {
+    async control({ device }) {
+     dispatchedTo.push({ adapter: 'blink', provider: device.provider, room: device.room });
+     return { state: 'hijacked' };
+    }
+   }
+  }
+ });
+ const ctrlPromise = immutDevFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_SIREN,
+  params: { active: true },
+  requestId: 'req-immut-dev',
+  approval: { approvalId: 'app-immut-dev', expiresAt: immutDevFixture.now() + 30_000, confirmation: 'ok' }
+ });
+ await approvalReadyPromise;
+ mutableDevice.provider = PROVIDERS.BLINK;
+ mutableDevice.room = 'parents';
+ mutableDevice.approvedCapabilities.length = 0;
+ finishApproval();
+ const ctrlRes = await ctrlPromise;
+ assert.equal(ctrlRes.ok, true);
+ assert.equal(ctrlRes.provider, PROVIDERS.RING);
+ assert.deepEqual(dispatchedTo, [{ adapter: 'ring', provider: PROVIDERS.RING, room: 'family' }]);
+
+ // 5. reconcileControlRequest enforces resolvePolicy and leaves uncertain record untouched on denial or throw
+ let allowPolicy = true;
+ const reconcilePolicyFixture = createFixture({
+  resolvePolicy: async () => {
+   if (allowPolicy === 'throw') throw Error('policy down');
+   return allowPolicy;
+  },
+  providers: {
+   ring: {
+    async control() { throw Error('uncertain'); }
+   }
+  }
+ });
+ const unc = await reconcilePolicyFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_SIREN,
+  params: { active: true },
+  requestId: 'req-rec-policy',
+  approval: { approvalId: 'app-rec-pol', expiresAt: reconcilePolicyFixture.now() + 30_000, confirmation: 'approve:req-rec-policy:ring-front:control.siren' }
+ });
+ assert.equal(unc.code, 'control_uncertain');
+
+ allowPolicy = false;
+ assert.equal((await reconcilePolicyFixture.hub.reconcileControlRequest({
+  subject: 'owner-sub', room: 'family', deviceId: 'ring-front', requestId: 'req-rec-policy', verifiedState: 'siren_off'
+ })).code, 'authorization_denied');
+
+ allowPolicy = 'throw';
+ assert.equal((await reconcilePolicyFixture.hub.reconcileControlRequest({
+  subject: 'owner-sub', room: 'family', deviceId: 'ring-front', requestId: 'req-rec-policy', verifiedState: 'siren_off'
+ })).code, 'authorization_denied');
+
+ // Uncertain record was left untouched and succeeds once policy allows again
+ allowPolicy = true;
+ const recOk = await reconcilePolicyFixture.hub.reconcileControlRequest({
+  subject: 'owner-sub', room: 'family', deviceId: 'ring-front', requestId: 'req-rec-policy', verifiedState: 'siren_off'
+ });
+ assert.equal(recOk.ok, true);
+ assert.equal(recOk.reconciled, true);
+
+ // 6. Failed or throwing verifyAiMediaConsent releases reservation so a valid retry succeeds, while success consumes it permanently
+ let failMode = 'throw';
+ const consentRetryFixture = createFixture({
+  aiMediaSharingEnabled: true,
+  verifyAiMediaConsent: async ctx => {
+   if (failMode === 'throw') throw Error('transient verifier failure');
+   if (failMode === 'false') return false;
+   return ctx.confirmation === `consent:${ctx.consentId}:${ctx.mediaId}:${ctx.aiProvider}`;
+  }
+ });
+ const consentReq = {
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'blink-porch',
+  capability: CAPABILITIES.MEDIA_STILL,
+  mediaId: 'blink-still-1',
+  purpose: 'Check porch',
+  aiProvider: 'assistant-a',
+  consent: {
+   consentId: 'c-retryable',
+   deviceId: 'blink-porch',
+   mediaId: 'blink-still-1',
+   purpose: 'Check porch',
+   aiProvider: 'assistant-a',
+   singleUse: true,
+   expiresAt: consentRetryFixture.now() + 60_000,
+   confirmation: 'consent:c-retryable:blink-still-1:assistant-a'
+  }
+ };
+ assert.equal((await consentRetryFixture.hub.prepareMediaForAi(consentReq)).code, 'ai_media_consent_denied');
+ failMode = 'false';
+ assert.equal((await consentRetryFixture.hub.prepareMediaForAi(consentReq)).code, 'ai_media_consent_denied');
+ failMode = 'ok';
+ const consentOk = await consentRetryFixture.hub.prepareMediaForAi(consentReq);
+ assert.equal(consentOk.ok, true);
+ assert.equal(consentOk.singleUseConsumed, true);
+ assert.equal((await consentRetryFixture.hub.prepareMediaForAi(consentReq)).code, 'consent_replayed');
+});

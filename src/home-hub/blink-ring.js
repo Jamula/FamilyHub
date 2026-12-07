@@ -298,15 +298,45 @@ function snapshotControlParams(params){
  return cloneImmutableValue(params,new Set());
 }
 
+function snapshotDevice(raw){
+ if(!isPlainObject(raw))return null;
+ let approvedCapabilities=null;
+ if(Array.isArray(raw.approvedCapabilities)){
+  approvedCapabilities=Object.freeze(raw.approvedCapabilities.filter(c=>typeof c==='string'));
+ }else if(raw.approvedCapabilities instanceof Set){
+  approvedCapabilities=Object.freeze(Array.from(raw.approvedCapabilities).filter(c=>typeof c==='string'));
+ }
+ let entityDomains;
+ if(isPlainObject(raw.entityDomains)){
+  const domains={};
+  for(const key of Object.keys(raw.entityDomains)){
+   if(typeof raw.entityDomains[key]==='string')domains[key]=raw.entityDomains[key];
+  }
+  entityDomains=Object.freeze(domains);
+ }
+ return Object.freeze({
+  id:raw.id,
+  provider:raw.provider,
+  route:raw.route||ROUTES.HOME_ASSISTANT,
+  room:raw.room,
+  model:typeof raw.model==='string'?raw.model:undefined,
+  subscriptionActive:raw.subscriptionActive===true,
+  syncModulePaired:raw.syncModulePaired===true,
+  armableGroup:raw.armableGroup===true,
+  approvedCapabilities,
+  entityDomains
+ });
+}
+
 export function evaluateCapability({provider,route=ROUTES.HOME_ASSISTANT,capability,device={}}={}){
- const providerEntry=CAPABILITY_MATRIX[provider];
- if(!providerEntry){
+ if(typeof provider!=='string'||!Object.hasOwn(CAPABILITY_MATRIX,provider)){
   return Object.freeze({supported:false,code:'provider_unsupported',reason:'Unknown camera provider'});
  }
- const routeEntry=providerEntry[route];
- if(!routeEntry){
+ const providerEntry=CAPABILITY_MATRIX[provider];
+ if(typeof route!=='string'||!Object.hasOwn(providerEntry,route)){
   return Object.freeze({supported:false,code:'route_unsupported',reason:'Unsupported integration route'});
  }
+ const routeEntry=providerEntry[route];
  if(routeEntry.ineligibleReason){
   return Object.freeze({
    supported:false,
@@ -315,10 +345,10 @@ export function evaluateCapability({provider,route=ROUTES.HOME_ASSISTANT,capabil
    cloudDependent:routeEntry.cloudDependent
   });
  }
- const spec=routeEntry.capabilities[capability];
- if(!spec){
+ if(typeof capability!=='string'||!Object.hasOwn(routeEntry.capabilities,capability)){
   return Object.freeze({supported:false,code:'capability_unsupported',reason:'Unknown capability'});
  }
+ const spec=routeEntry.capabilities[capability];
  if(!spec.supported){
   return Object.freeze({
    supported:false,
@@ -349,7 +379,7 @@ export function evaluateCapability({provider,route=ROUTES.HOME_ASSISTANT,capabil
  }
  if(provider===PROVIDERS.RING&&route===ROUTES.HOME_ASSISTANT&&Object.hasOwn(HA_2026_11_RING_DOMAINS,capability)){
   const expectedDomain=HA_2026_11_RING_DOMAINS[capability];
-  const configuredDomain=device?.entityDomains?.[capability];
+  const configuredDomain=isPlainObject(device?.entityDomains)&&Object.hasOwn(device.entityDomains,capability)?device.entityDomains[capability]:undefined;
   if(configuredDomain!==undefined&&configuredDomain!==expectedDomain){
    const deprecated=DEPRECATED_RING_DOMAINS[capability].includes(configuredDomain);
    return Object.freeze({
@@ -372,24 +402,37 @@ export function evaluateCapability({provider,route=ROUTES.HOME_ASSISTANT,capabil
  });
 }
 
-function getRetryAfterMs(err){
+function readRetryAfterHeader(headers){
+ if(!headers||typeof headers!=='object')return undefined;
+ if(typeof headers.get==='function')return headers.get('retry-after')??undefined;
+ return headers['retry-after']??headers['Retry-After'];
+}
+
+function getRetryAfterMs(err,nowMs){
  if(!err||typeof err!=='object')return 0;
  if(Number.isFinite(err.retryAfterMs)&&err.retryAfterMs>0)return Math.ceil(err.retryAfterMs);
- const rawSeconds=err.retryAfter??err.headers?.['retry-after'];
- const seconds=Number(rawSeconds);
+ const raw=err.retryAfter??readRetryAfterHeader(err.headers);
+ if(raw===undefined||raw===null)return 0;
+ const trimmed=typeof raw==='string'?raw.trim():raw;
+ if(trimmed==='')return 0;
+ const seconds=Number(trimmed);
  if(Number.isFinite(seconds)&&seconds>0)return Math.ceil(seconds*1000);
+ if(typeof trimmed==='string'&&Number.isFinite(nowMs)){
+  const parsedMs=Date.parse(trimmed);
+  if(Number.isFinite(parsedMs)&&parsedMs>nowMs)return Math.ceil(parsedMs-nowMs);
+ }
  return 0;
 }
 
-function isThrottledError(err){
+function isThrottledError(err,nowMs){
  if(!err||typeof err!=='object')return false;
- return Number(err.status??err.statusCode)===429||getRetryAfterMs(err)>0;
+ return Number(err.status??err.statusCode)===429||getRetryAfterMs(err,nowMs)>0;
 }
 
-function isRetryableError(err){
+function isRetryableError(err,nowMs){
  if(!err||typeof err!=='object')return false;
  const status=Number(err.status??err.statusCode);
- if(status===401||status===403||status===429||getRetryAfterMs(err)>0)return false;
+ if(status===401||status===403||status===429||getRetryAfterMs(err,nowMs)>0)return false;
  if(err.retryable===true)return true;
  if(err.retryable===false)return false;
  if(status===408||(status>=500&&status<=599))return true;
@@ -398,9 +441,7 @@ function isRetryableError(err){
 
 function hasApprovedCapability(device,capability){
  const approved=device?.approvedCapabilities;
- if(Array.isArray(approved))return approved.includes(capability);
- if(approved instanceof Set)return approved.has(capability);
- return false;
+ return Array.isArray(approved)&&approved.includes(capability);
 }
 
 function evaluateFreshness(observedAt,nowMs,maxStaleMs){
@@ -487,6 +528,7 @@ export function createBlinkRingHub({
  const controlLedger=new Map();
  const inFlightControls=new Map();
  const usedAiConsents=new Map();
+ const inFlightAiConsents=new Set();
 
  function emitAudit(entry){
   if(!audit)return;
@@ -524,18 +566,19 @@ export function createBlinkRingHub({
    emitAudit({actorId:member.id,role:member.role,action:capability,outcome:'denied',code:'authorization_denied',room,deviceId});
    return {ok:false,code:'authorization_denied',error:'Room access denied'};
   }
-  let device;
+  let rawDevice;
   try{
-   device=await resolveDevice(deviceId);
+   rawDevice=await resolveDevice(deviceId);
   }catch{
    emitAudit({actorId:member.id,role:member.role,action:capability,outcome:'denied',code:'device_unavailable',room,deviceId});
    return {ok:false,code:'device_unavailable',error:'Device registry unavailable'};
   }
-  if(!isPlainObject(device)||device.id!==deviceId||!ROOMS.has(device.room)||device.room!==room){
+  const device=snapshotDevice(rawDevice);
+  if(!device||device.id!==deviceId||!ROOMS.has(device.room)||device.room!==room){
    emitAudit({actorId:member.id,role:member.role,action:capability,outcome:'denied',code:'authorization_denied',room,deviceId});
    return {ok:false,code:'authorization_denied',error:'Device not available in this room'};
   }
-  const route=device.route||ROUTES.HOME_ASSISTANT;
+  const route=device.route;
   const eligibility=evaluateCapability({provider:device.provider,route,capability,device});
   if(!eligibility.supported){
    emitAudit({actorId:member.id,role:member.role,provider:device.provider,route,action:capability,outcome:'denied',code:eligibility.code,reason:eligibility.reason,room,deviceId});
@@ -569,8 +612,8 @@ export function createBlinkRingHub({
  }
 
  function recordReadFailure(deviceKey,nowMs,err){
-  const throttled=isThrottledError(err);
-  const retryAfterMs=Math.max(minPollIntervalMs,getRetryAfterMs(err));
+  const throttled=isThrottledError(err,nowMs);
+  const retryAfterMs=Math.max(minPollIntervalMs,getRetryAfterMs(err,nowMs));
   if(retryAfterMs>0){
    const until=nowMs+retryAfterMs;
    const existing=readCooldowns.get(deviceKey);
@@ -607,7 +650,7 @@ export function createBlinkRingHub({
     return {ok:true,data,attempts};
    }catch(err){
     lastErr=err;
-    if(!isRetryableError(err)||attempts>=maxAttempts)break;
+    if(!isRetryableError(err,now())||attempts>=maxAttempts)break;
    }
   }
   return {ok:false,attempts,error:lastErr};
@@ -663,7 +706,7 @@ export function createBlinkRingHub({
     const raw=outcome.data;
     const observedAt=Number.isFinite(raw.observedAt)?raw.observedAt:NaN;
     const safeStatus=Object.freeze({
-     online:Boolean(raw.online),
+     online:typeof raw.online==='boolean'?raw.online:null,
      armed:typeof raw.armed==='boolean'?raw.armed:null,
      batteryPercent:Number.isFinite(raw.batteryPercent)?raw.batteryPercent:null,
      wifiRssi:Number.isFinite(raw.wifiRssi)?raw.wifiRssi:null
@@ -1052,16 +1095,29 @@ export function createBlinkRingHub({
    emitAudit({actorId:member&&validId(member.id)?member.id:undefined,role:member?.role,action:'control.reconcile',outcome:'denied',code:'authorization_denied',room,deviceId,requestId});
    return {ok:false,code:'authorization_denied',error:'Only an owner can reconcile uncertain device control outcomes'};
   }
-  let device;
+  let rawDevice;
   try{
-   device=await resolveDevice(deviceId);
+   rawDevice=await resolveDevice(deviceId);
   }catch{
    emitAudit({actorId:member.id,role:member.role,action:'control.reconcile',outcome:'denied',code:'device_unavailable',room,deviceId,requestId});
    return {ok:false,code:'device_unavailable',error:'Device registry unavailable'};
   }
-  if(!isPlainObject(device)||device.id!==deviceId||device.room!==room){
+  const device=snapshotDevice(rawDevice);
+  if(!device||device.id!==deviceId||device.room!==room){
    emitAudit({actorId:member.id,role:member.role,action:'control.reconcile',outcome:'denied',code:'authorization_denied',room,deviceId,requestId});
    return {ok:false,code:'authorization_denied',error:'Device not available in this room'};
+  }
+  const preCheck=controlLedger.get(requestId);
+  const policyCapability=preCheck&&preCheck.uncertain&&preCheck.deviceId===deviceId&&preCheck.room===room?preCheck.capability:'control.reconcile';
+  let policyAllowed=false;
+  try{
+   policyAllowed=await resolvePolicy({member:Object.freeze({id:member.id,role:member.role}),room,device,capability:policyCapability})===true;
+  }catch{
+   policyAllowed=false;
+  }
+  if(!policyAllowed){
+   emitAudit({actorId:member.id,role:member.role,provider:device.provider,route:device.route,action:'control.reconcile',outcome:'denied',code:'authorization_denied',room,deviceId,requestId});
+   return {ok:false,code:'authorization_denied',error:'Reconciliation denied by policy'};
   }
   const existing=controlLedger.get(requestId);
   if(!existing||!existing.uncertain||existing.deviceId!==deviceId||existing.room!==room){
@@ -1129,37 +1185,44 @@ export function createBlinkRingHub({
    emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'denied',code:'ai_media_consent_required',room,deviceId,aiProvider});
    return {ok:false,code:'ai_media_consent_required',error:'Valid single-use per-item consent is required before sending camera media to AI'};
   }
-  if(usedAiConsents.has(consentSnapshot.consentId)){
+  if(usedAiConsents.has(consentSnapshot.consentId)||inFlightAiConsents.has(consentSnapshot.consentId)){
    emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'denied',code:'consent_replayed',room,deviceId,aiProvider});
    return {ok:false,code:'consent_replayed',error:'Per-use AI media consent cannot be reused'};
   }
-  // Reserve consentId synchronously before awaiting verifier to prevent concurrent replay.
-  usedAiConsents.set(consentSnapshot.consentId,{expiresAt:Math.max(consentSnapshot.expiresAt,nowMs+dedupeTtlMs)});
-  let consented=false;
+  // Reserve consentId in flight before awaiting verifier so concurrent replay is
+  // blocked, but release the reservation if verification fails or expires.
+  inFlightAiConsents.add(consentSnapshot.consentId);
   try{
-   consented=await verifyAiMediaConsent(Object.freeze({
-    consentId:consentSnapshot.consentId,
-    actorId:member.id,
-    room,
-    deviceId,
-    provider:device.provider,
-    capability,
-    mediaId,
-    purpose:trimmedPurpose,
-    aiProvider,
-    expiresAt:consentSnapshot.expiresAt,
-    confirmation:consentSnapshot.confirmation
-   }))===true;
-  }catch{
-   consented=false;
-  }
-  if(!consented){
-   emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'denied',code:'ai_media_consent_denied',room,deviceId,aiProvider});
-   return {ok:false,code:'ai_media_consent_denied',error:'Per-use AI media consent verification failed'};
-  }
-  if(consentSnapshot.expiresAt<=now()){
-   emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'denied',code:'consent_expired',room,deviceId,aiProvider});
-   return {ok:false,code:'consent_expired',error:'Per-use AI media consent expired before authorization completed'};
+   let consented=false;
+   try{
+    consented=await verifyAiMediaConsent(Object.freeze({
+     consentId:consentSnapshot.consentId,
+     actorId:member.id,
+     room,
+     deviceId,
+     provider:device.provider,
+     capability,
+     mediaId,
+     purpose:trimmedPurpose,
+     aiProvider,
+     expiresAt:consentSnapshot.expiresAt,
+     confirmation:consentSnapshot.confirmation
+    }))===true;
+   }catch{
+    consented=false;
+   }
+   if(!consented){
+    emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'denied',code:'ai_media_consent_denied',room,deviceId,aiProvider});
+    return {ok:false,code:'ai_media_consent_denied',error:'Per-use AI media consent verification failed'};
+   }
+   const verifiedAt=now();
+   if(consentSnapshot.expiresAt<=verifiedAt){
+    emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'denied',code:'consent_expired',room,deviceId,aiProvider});
+    return {ok:false,code:'consent_expired',error:'Per-use AI media consent expired before authorization completed'};
+   }
+   usedAiConsents.set(consentSnapshot.consentId,{expiresAt:Math.max(consentSnapshot.expiresAt,verifiedAt+dedupeTtlMs)});
+  }finally{
+   inFlightAiConsents.delete(consentSnapshot.consentId);
   }
   emitAudit({actorId:member.id,provider:device.provider,route,action:'ai.media.share',outcome:'allowed',room,deviceId,aiProvider});
   return Object.freeze({
