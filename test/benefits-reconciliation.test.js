@@ -1634,4 +1634,184 @@ test('per-charge grace tracking, authoritative provider reconciliation, and part
   assert.equal(walletChannelUnverified.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
   assert.equal(walletChannelUnverified.results[0].reason, 'partial_credit_wallet_channel_unverified');
   assert.equal(walletChannelUnverified.results[0].remainingCents, null);
+
+  // Partial credit + supplied receipt source degraded by rejected malformed receipt -> remainder unverified.
+  const incompleteReceipts = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [cardBenefit],
+      transactions: partialTxs,
+      receipts: [{ id: 'r-bad', merchant: 'Bistro', amountCents: -50, paymentMethod: 'wallet', receivedAt: '2026-01-12T10:00:00.000Z' }],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(incompleteReceipts.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(incompleteReceipts.results[0].reason, 'partial_credit_receipt_source_unverified');
+  assert.equal(incompleteReceipts.results[0].verifiedRedeemedCents, 500);
+  assert.equal(incompleteReceipts.results[0].remainingCents, null);
+
+  // Two distinct 500c receipts against a single reimbursed 500c charge pair 1-to-1, leaving the second unmatched.
+  const twoReceiptsOneCharge = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [cardBenefit],
+      transactions: partialTxs,
+      receipts: [
+        { id: 'r-one', merchant: 'Bistro', amountCents: 500, paymentMethod: 'card', receivedAt: '2026-01-05T10:05:00.000Z' },
+        { id: 'r-two', merchant: 'Bistro', amountCents: 500, paymentMethod: 'card', receivedAt: '2026-01-07T10:05:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(twoReceiptsOneCharge.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(twoReceiptsOneCharge.results[0].reason, 'partial_credit_with_unmatched_receipt');
+  assert.equal(twoReceiptsOneCharge.results[0].evidence.corroboratingReceipts.filter(r => r.linkedChargeId !== null).length, 1);
+  assert.equal(twoReceiptsOneCharge.results[0].evidence.corroboratingReceipts.filter(r => r.linkedChargeId === null).length, 1);
+});
+
+test('PAN-like IDs are rejected without echoing, future windows mark coverage incomplete, refunds honor amount and ownership, aggregate cross-boundary credits match, and shared credits stay unverified', async () => {
+  const engine = createEngine({ creditGraceDays: 14 });
+  const pan = '4111-1111-1111-1111';
+
+  // 1. PAN-like IDs in benefit, transaction, receipt, and providerStatus are rejected without echoing the PAN.
+  const panRes = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [
+        { id: pan, accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['shop'] },
+        { id: 'b-ok', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['shop'] }
+      ],
+      transactions: [
+        { id: pan, type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'Shop', postedAt: '2026-01-10T10:00:00.000Z' }
+      ],
+      receipts: [
+        { id: pan, merchant: 'Shop', amountCents: 1500, paymentMethod: 'wallet', receivedAt: '2026-01-10T10:00:00.000Z' }
+      ],
+      providerStatuses: [
+        { benefitId: pan, accountId: 'acct-1', state: 'unused', authoritative: true, observedAt: '2026-01-20T11:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(panRes.results[0].benefitId, null);
+  assert.equal(panRes.results[0].reason, 'prohibited_raw_card_number');
+  assert.equal(panRes.diagnostics.rejectedTransactionCount, 1);
+  assert.equal(panRes.diagnostics.rejectedReceiptCount, 1);
+  assert.equal(panRes.diagnostics.rejectedProviderStatusCount, 1);
+  assert.equal(JSON.stringify(panRes).includes('4111'), false);
+
+  // 2. Sync preceding requested window start marks coverage incomplete (never likely_unused for a future window).
+  const futureWindow = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      windowDate: '2026-02-10T00:00:00.000Z',
+      benefits: [{ id: 'b-feb', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['shop'] }],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(futureWindow.results[0].freshness.transactions.status, SOURCE_FRESHNESS.INCOMPLETE);
+  assert.equal(futureWindow.results[0].freshness.emailReceipts.status, SOURCE_FRESHNESS.INCOMPLETE);
+  assert.equal(futureWindow.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+
+  // 3. Refund heuristic picks exact amount match (1500c over 500c) and preserves unresolved excess refunds.
+  const exactRefund = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [{ id: 'b-ref', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 2000, merchants: ['shop'] }],
+      transactions: [
+        { id: 'c-500', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Shop', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'c-1500', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'Shop', postedAt: '2026-01-06T10:00:00.000Z' },
+        { id: 'r-1500', type: 'refund', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'Shop', postedAt: '2026-01-08T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(exactRefund.results[0].unreimbursedChargeCents, 500);
+  assert.deepEqual(exactRefund.results[0].evidence.postedCharges.map(c => c.id), ['c-500']);
+
+  const excessRefund = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [{ id: 'b-excess', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 2000, merchants: ['shop'] }],
+      transactions: [
+        { id: 'c-500', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Shop', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'r-1500', type: 'refund', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'Shop', postedAt: '2026-01-08T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(excessRefund.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(excessRefund.results[0].reason, 'conflicting_evidence');
+  assert.equal(excessRefund.results[0].unreimbursedChargeCents, 500);
+
+  // 4. Refund explicitly naming benefit b2 nets b2's charge, never b1's older charge.
+  const ownedRefund = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [
+        { id: 'b1', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['sharedmart'] },
+        { id: 'b2', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['sharedmart'] }
+      ],
+      transactions: [
+        { id: 'c-b1', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', benefitId: 'b1', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'c-b2', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', benefitId: 'b2', postedAt: '2026-01-06T10:00:00.000Z' },
+        { id: 'r-b2', type: 'refund', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', benefitId: 'b2', postedAt: '2026-01-08T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(ownedRefund.results[0].unreimbursedChargeCents, 1500);
+  assert.equal(ownedRefund.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(ownedRefund.results[1].unreimbursedChargeCents, 0);
+  assert.equal(ownedRefund.results[1].status, RECONCILIATION_STATUS.LIKELY_UNUSED);
+
+  // 5. Aggregate cross-boundary credit: two 750c Jan 30/31 charges + one 1500c Feb 2 credit -> Jan redeemed, Feb excluded.
+  const aggTxs = [
+    { id: 'c-j30', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 750, merchant: 'StreamCo', postedAt: '2026-01-30T10:00:00.000Z' },
+    { id: 'c-j31', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 750, merchant: 'StreamCo', postedAt: '2026-01-31T10:00:00.000Z' },
+    { id: 'cr-f02', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-02-02T10:00:00.000Z' }
+  ];
+  const aggBenefit = { id: 'b-stream', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['streamco'] };
+  const febSources = freshSources('2026-02-05T12:00:00.000Z');
+  const aggJan = await engine.reconcile(
+    { asOf: '2026-02-05T12:00:00.000Z', windowDate: '2026-01-31T00:00:00.000Z', benefits: [aggBenefit], transactions: aggTxs, sources: febSources },
+    OWNER_CTX
+  );
+  const aggFeb = await engine.reconcile(
+    { asOf: '2026-02-05T12:00:00.000Z', benefits: [aggBenefit], transactions: aggTxs, sources: febSources },
+    OWNER_CTX
+  );
+  assert.equal(aggJan.results[0].status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+  assert.equal(aggJan.results[0].reason, 'posted_credit_reimbursed_cross_boundary');
+  assert.equal(aggFeb.results[0].status, RECONCILIATION_STATUS.LIKELY_UNUSED);
+  assert.equal(aggFeb.results[0].verifiedRedeemedCents, 0);
+
+  // 6. Unlinked credit matching two same-account shared-merchant benefits is excluded from verified totals for both.
+  const sharedCredit = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [
+        { id: 'a-shared', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['sharedmart'] },
+        { id: 'b-shared', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['sharedmart'] }
+      ],
+      transactions: [
+        { id: 'cr-ambig', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', postedAt: '2026-01-10T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  for (const r of sharedCredit.results) {
+    assert.equal(r.status, RECONCILIATION_STATUS.UNVERIFIED);
+    assert.equal(r.reason, 'ambiguous_shared_merchant_activity');
+    assert.equal(r.verifiedRedeemedCents, 0);
+    assert.equal(r.remainingCents, null);
+  }
 });
