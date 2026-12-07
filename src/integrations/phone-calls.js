@@ -103,6 +103,8 @@ async function sha256Hex(value) {
 }
 
 const PAYMENT_CARD_PATTERN = /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/;
+const LABELED_FINANCIAL_CREDENTIAL_PATTERN =
+ /\b(?:(?:credit|debit|payment)\s+card(?:\s*(?:number|no|#))?|card(?:\s*(?:number|no|#))|routing(?:\s*(?:number|no|#))?|bank\s+account(?:\s*(?:number|no|#))?|account(?:\s*(?:number|no|#))|cvv|cvc|csc|ssn|pin|iban)\s*[:=#-]?\s*(?=[A-Za-z0-9\s-]*\d)[A-Za-z0-9][A-Za-z0-9\s-]{2,}/i;
 
 export function redactSensitiveText(text, extraSecrets = []) {
  if (typeof text !== 'string') return '';
@@ -118,6 +120,11 @@ export function redactSensitiveText(text, extraSecrets = []) {
   ].sort((a, b) => b.length - a.length);
   for (const secret of secrets) {
    out = out.replace(new RegExp(escapeRegex(secret), 'gi'), '[REDACTED]');
+   const compactDigits = secret.replace(/[\s-]+/g, '');
+   if (/^\d{4,}$/.test(compactDigits)) {
+    const groupedPattern = `(?<!\\d)${compactDigits.split('').join('[\\s-]?')}(?!\\d)`;
+    out = out.replace(new RegExp(groupedPattern, 'g'), '[REDACTED]');
+   }
   }
  }
  // Payment card-like numbers (13-19 digits with optional spaces or hyphens).
@@ -673,7 +680,7 @@ export function createOutboundCallWorkflow({
      };
     }
     const trimmedValue = value.trim();
-    if (PAYMENT_CARD_PATTERN.test(trimmedValue)) {
+    if (PAYMENT_CARD_PATTERN.test(trimmedValue) || LABELED_FINANCIAL_CREDENTIAL_PATTERN.test(trimmedValue)) {
      return {
       ok: false,
       code: 'payment_disclosure_blocked',

@@ -1771,3 +1771,77 @@ test('enforces completed source call, concurrent approval reservation and in-fli
  assert.equal((await firstInFlight).ok, true);
  assert.equal(capped.getDispatchCount(), 1);
 });
+
+test('redacts grouped numeric secrets and blocks labeled financial credentials in any verification field', async () => {
+ // 1. Known numeric membership ID is redacted even when formatted with spaces or hyphens.
+ assert.equal(
+  redactSensitiveText('Membership number: 9912 3456 7890 verified', ['991234567890']),
+  'Membership number: [REDACTED] verified'
+ );
+ assert.equal(
+  redactSensitiveText('Verified 9912-3456-7890 at desk', ['991234567890']),
+  'Verified [REDACTED] at desk'
+ );
+
+ const groupedFixture = createFixture({
+  dispatch: async () => ({
+   callId: 'syn-grouped-1',
+   status: 'completed',
+   summary: 'Membership number: 9912 3456 7890 matched; alt 9912-3456-7890.'
+  })
+ });
+ assert.equal(
+  (
+   await groupedFixture.approveScope({
+    approvalId: 'appr-grouped',
+    scopeSummary: 'Verify membership.',
+    allowedSensitiveFields: ['membership_id']
+   })
+  ).ok,
+  true
+ );
+ const groupedRes = await groupedFixture.workflow.executeCall('owner-session', {
+  requestId: 'req-grouped-1',
+  approvalId: 'appr-grouped',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: 'Verify membership.',
+  discloseAiIdentity: true,
+  sensitiveValues: { membership_id: '991234567890' }
+ });
+ assert.equal(groupedRes.ok, true);
+ assert.doesNotMatch(groupedRes.outcome.summary, /9912|3456|7890/);
+ const groupedAudit = await groupedFixture.workflow.getAuditLog('owner-session');
+ assert.doesNotMatch(JSON.stringify(groupedAudit.entries), /9912|3456|7890/);
+
+ // 2. Labeled financial credentials disguised inside an approved serial_number field are blocked before dispatch.
+ const financeFixture = createFixture();
+ assert.equal(
+  (
+   await financeFixture.approveScope({
+    approvalId: 'appr-serial',
+    scopeSummary: 'Verify warranty.',
+    allowedSensitiveFields: ['serial_number']
+   })
+  ).ok,
+  true
+ );
+ for (const [idx, disguised] of ['cvv: 123', 'cvc 4567', 'ssn: 123-45-6789', 'routing # 021000021', 'pin=9876'].entries()) {
+  const blocked = await financeFixture.workflow.executeCall('owner-session', {
+   requestId: `req-fin-${idx}`,
+   approvalId: 'appr-serial',
+   destinationName: 'Synthetic PCC Deli',
+   destinationNumber: '+12065550101',
+   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+   mode: CALL_MODES.DIAL_HANDOFF,
+   brief: 'Verify warranty.',
+   discloseAiIdentity: true,
+   sensitiveValues: { serial_number: disguised }
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, 'payment_disclosure_blocked');
+ }
+ assert.equal(financeFixture.getDispatchCount(), 0);
+});
