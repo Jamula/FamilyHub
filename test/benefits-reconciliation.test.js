@@ -1815,3 +1815,152 @@ test('PAN-like IDs are rejected without echoing, future windows mark coverage in
     assert.equal(r.remainingCents, null);
   }
 });
+
+test('review regressions round 3: auxiliary PAN rejection, auth-code heuristic exclusion, linked refund/credit conflicts, receipt merchant matching, and contradictory unused provider', async () => {
+  const engine = createEngine({ creditGraceDays: 14 });
+  const pan = '4111-1111-1111-1111';
+
+  // 1. PAN-like auxiliary transaction fields rejected without echoing PAN.
+  const dedupedAux = deduplicateTransactions([
+    { id: 't1', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', postedAt: '2026-01-05T10:00:00.000Z', benefitId: pan },
+    { id: 't2', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', postedAt: '2026-01-05T10:00:00.000Z', pendingTransactionId: pan },
+    { id: 't3', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', postedAt: '2026-01-05T10:00:00.000Z', authorizationCode: pan },
+    { id: 't4', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', postedAt: '2026-01-05T10:00:00.000Z', linkedChargeId: pan }
+  ]);
+  assert.equal(dedupedAux.posted.length, 0);
+  assert.equal(dedupedAux.rejected.length, 4);
+  assert.ok(dedupedAux.rejected.every(r => r.reason === 'prohibited_raw_card_number'));
+  assert.equal(JSON.stringify(dedupedAux).includes('4111'), false);
+
+  // 2. PAN-like benefit.name rejected without echoing PAN.
+  const panNameRes = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [{ id: 'safe-id', name: `Card ${pan} Dining`, accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['bistro'] }],
+      transactions: [],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(panNameRes.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(panNameRes.results[0].reason, 'prohibited_raw_card_number');
+  assert.equal(JSON.stringify(panNameRes).includes('4111'), false);
+
+  // 3. Heuristic pending-to-posted dedup excludes pairs with distinct supplied authorization codes.
+  const distinctAuth = deduplicateTransactions([
+    { id: 'p-a', type: 'charge', status: 'pending', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', authorizationCode: 'AUTH_A', authorizedAt: '2026-01-05T10:00:00.000Z' },
+    { id: 'c-b', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', authorizationCode: 'AUTH_B', postedAt: '2026-01-06T10:00:00.000Z' }
+  ]);
+  assert.equal(distinctAuth.dedupedPendingLinks.length, 0);
+  assert.equal(distinctAuth.pending.length, 1);
+  assert.equal(distinctAuth.pending[0].id, 'p-a');
+
+  // 4. Receipt with PAN-like benefitId is rejected, degrading receipt source freshness so missing tx cannot claim likely_unused.
+  const panReceiptRes = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [{ id: 'b-dining', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['bistro'] }],
+      transactions: [],
+      receipts: [{ id: 'r-pan', merchant: 'Bistro', amountCents: 500, paymentMethod: 'card', benefitId: pan, receivedAt: '2026-01-10T10:00:00.000Z' }],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(panReceiptRes.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(JSON.stringify(panReceiptRes).includes('4111'), false);
+
+  // 5. Unmatched linked refund (1500c refund linked to 500c charge) is retained as conflicting evidence.
+  const unmatchedLinkedRefund = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [{ id: 'b-dining', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 2000, merchants: ['bistro'] }],
+      transactions: [
+        { id: 'c-500', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'cr-500', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', linkedChargeId: 'c-500', postedAt: '2026-01-06T10:00:00.000Z' },
+        { id: 'ref-1500', type: 'refund', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'Bistro', linkedChargeId: 'c-500', postedAt: '2026-01-08T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(unmatchedLinkedRefund.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(unmatchedLinkedRefund.results[0].reason, 'conflicting_evidence');
+  assert.equal(unmatchedLinkedRefund.results[0].remainingCents, null);
+
+  // 6. Linked credit on an untagged charge matching two same-account shared-merchant benefits is flagged ambiguous for both.
+  const sharedLinkedCredit = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [
+        { id: 'a-shared', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['sharedmart'] },
+        { id: 'b-shared', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['sharedmart'] }
+      ],
+      transactions: [
+        { id: 'c-untagged', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'cr-linked', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', linkedChargeId: 'c-untagged', postedAt: '2026-01-06T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  for (const r of sharedLinkedCredit.results) {
+    assert.equal(r.status, RECONCILIATION_STATUS.UNVERIFIED);
+    assert.equal(r.verifiedRedeemedCents, 0);
+    assert.equal(r.remainingCents, null);
+  }
+
+  // 7. Fully refunded charge with a still-posted linked credit cannot restore likely_unused.
+  const refundedWithPostedCredit = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [{ id: 'b-dining', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['bistro'] }],
+      transactions: [
+        { id: 'c-1500', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'Bistro', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'cr-1500', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'Bistro', linkedChargeId: 'c-1500', postedAt: '2026-01-06T10:00:00.000Z' },
+        { id: 'ref-1500', type: 'refund', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'Bistro', linkedChargeId: 'c-1500', postedAt: '2026-01-08T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(refundedWithPostedCredit.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(refundedWithPostedCredit.results[0].reason, 'conflicting_evidence');
+  assert.equal(refundedWithPostedCredit.results[0].remainingCents, null);
+
+  // 8. Multi-merchant benefit does not pair a Bistro charge with a separate same-amount Cafe receipt.
+  const multiMerchantReceipt = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [{ id: 'b-multi', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['bistro', 'cafe'] }],
+      transactions: [
+        { id: 'c-bistro', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'cr-bistro', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', postedAt: '2026-01-06T10:00:00.000Z' }
+      ],
+      receipts: [
+        { id: 'r-cafe', merchant: 'Cafe', amountCents: 500, paymentMethod: 'card', receivedAt: '2026-01-06T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(multiMerchantReceipt.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(multiMerchantReceipt.results[0].reason, 'partial_credit_with_unmatched_receipt');
+  assert.equal(multiMerchantReceipt.results[0].remainingCents, null);
+
+  // 9. Fresh authoritative provider claiming state: 'unused' with positive redeemedCents is rejected as conflicting_evidence.
+  const contradictoryProvider = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [{ id: 'b-dining', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['bistro'] }],
+      transactions: [],
+      providerStatuses: [
+        { benefitId: 'b-dining', accountId: 'acct-1', state: 'unused', authoritative: true, redeemedCents: 500, observedAt: '2026-01-20T11:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(contradictoryProvider.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(contradictoryProvider.results[0].reason, 'conflicting_evidence');
+  assert.equal(contradictoryProvider.results[0].remainingCents, null);
+});
