@@ -1705,4 +1705,111 @@ test('review regressions round 3: digit-boundary PAN, compact dedupeKey, ref sum
  assert.equal(panFallbackLabel.ok, false);
  assert.equal(panFallbackLabel.status, 400);
  assert.equal(JSON.stringify(panFallbackLabel).includes('4111'), false);
+
+ // 10. Round-4 regressions: pipe escaping in dedupeKey, non-string ownerId, post-cumulative event summation, reminder reserve/markFailed isolation, confirmation save failure, and write complete ack failure.
+ const kPipe1 = computeBenefitDedupeKey({ accountIdentity: 'a|b', merchant: 'c', promotionTermsKey: 't', cycleStart: CYCLE_START, cycleEnd: CYCLE_END });
+ const kPipe2 = computeBenefitDedupeKey({ accountIdentity: 'a', merchant: 'b|c', promotionTermsKey: 't', cycleStart: CYCLE_START, cycleEnd: CYCLE_END });
+ assert.notEqual(kPipe1, kPipe2);
+
+ assert.equal((await dashboard.confirmBenefit('session-owner', { ownerId: 123, benefitDedupeKey: smKey, status: BENEFIT_STATUSES.VERIFIED_UNUSED })).status, 400);
+ assert.equal((await dashboard.requestWriteAction('session-owner', { ownerId: 123, action: WRITE_ACTIONS.MARK_REDEEMED })).status, 400);
+
+ // 500c cumulative snapshot on Mar 10 + distinct 300c event on Mar 20 -> 800c redeemed (not 500c).
+ const postCum = await dashboard.getDashboard('session-owner', {
+  benefits: [makeBenefit({ id: 'b-cum', merchant: 'uber', totalValueCents: 1500, reportedRedeemedCents: null })],
+  reconciliations: [
+   { benefitId: 'b-cum', sourceId: 'transactions', authoritative: true, redeemedCents: 500, reconciledAt: '2026-03-10T10:00:00.000Z' },
+   {
+    benefitId: 'b-cum',
+    sourceId: 'receipts',
+    authoritative: true,
+    reconciledAt: '2026-03-21T10:00:00.000Z',
+    redemptionEvents: [{ referenceId: 'ev-mar20', amountCents: 300, pending: false, kind: 'statement_credit', postedAt: '2026-03-20T10:00:00.000Z' }]
+   }
+  ],
+  sources: [makeFreshSource('cardpointers'), makeFreshSource('transactions'), makeFreshSource('receipts')],
+  profile: { habitMerchants: ['uber'] }
+ });
+ assert.equal(postCum.relevantBenefits[0].redeemedValueCents, 800);
+ assert.equal(postCum.relevantBenefits[0].remainingValueCents, 700);
+
+ // Reminder reserve rejection skips only that reminder without aborting the batch or calling sink.
+ let partialReserveCount = 0;
+ let partialSinkCalls = 0;
+ const partialReserveDash = makeDashboard({
+  reminderStore: {
+   async reserve() {
+    partialReserveCount++;
+    if (partialReserveCount === 1) throw Error('ledger busy');
+    return { reserved: true };
+   },
+   async markDelivered() {},
+   async markFailed() { throw Error('ledger down'); },
+   async get() { return null; }
+  },
+  reminderSink: async () => { partialSinkCalls++; }
+ });
+ partialReserveDash.setNow('2026-03-27T12:00:00.000Z');
+ const partRemRes = await partialReserveDash.dashboard.dispatchExpiryReminders('session-owner', {
+  benefits: [
+   makeBenefit({ id: 'pr-1', merchant: 'uber', expiresAt: '2026-03-31T23:59:59.000Z' }),
+   makeBenefit({ id: 'pr-2', merchant: 'lyft', expiresAt: '2026-03-31T23:59:59.000Z' })
+  ],
+  sources: [makeFreshSource('cardpointers')],
+  profile: { habitMerchants: ['uber', 'lyft'] },
+  consent: makeConsent({ requestId: 'pr-rem-1', action: WRITE_ACTIONS.DISPATCH_REMINDERS, benefitDedupeKey: 'expiry_reminders', targetProvider: 'reminder_sink', targetStatus: 'dispatch', expiresAt: '2026-03-28T00:00:00.000Z' })
+ });
+ assert.equal(partRemRes.ok, false);
+ assert.equal(partRemRes.failed.length, 1);
+ assert.equal(partRemRes.failed[0].code, 'reminder_ledger_unavailable');
+ assert.equal(partRemRes.delivered.length, 1);
+ assert.equal(partialSinkCalls, 1);
+
+ // confirmBenefit catches saveIfAbsent failure and returns sanitized 503.
+ const failingSaveDash = makeDashboard({
+  confirmationStore: {
+   async list() { return []; },
+   async saveIfAbsent() { throw Error('db_secret_err'); }
+  }
+ }).dashboard;
+ const saveFail = await failingSaveDash.confirmBenefit('session-owner', {
+  benefitDedupeKey: smKey,
+  status: BENEFIT_STATUSES.VERIFIED_UNUSED,
+  consent: makeConsent({ requestId: 'save-fail-1', benefitDedupeKey: smKey, targetStatus: BENEFIT_STATUSES.VERIFIED_UNUSED, expiresAt: '2026-03-29T00:00:00.000Z' })
+ });
+ assert.equal(saveFail.ok, false);
+ assert.equal(saveFail.status, 503);
+ assert.equal(saveFail.code, 'confirmation_persistence_failed');
+ assert.doesNotMatch(saveFail.error, /db_secret_err/);
+
+ // requestWriteAction catches writes.complete failure, returns 503 write_acknowledgment_failed, and blocks duplicate provider calls on retry.
+ let ackWriteCalls = 0;
+ const baseWriteStore = createInMemoryBenefitStores().writeStore;
+ const ackFailWriteDash = makeDashboard({
+  providerWriteCapabilities: { cardpointers: CAPABILITY_STATES.SUPPORTED },
+  writeStore: {
+   ...baseWriteStore,
+   async complete() { throw Error('write ack db timeout'); }
+  },
+  writeProvider: async cmd => {
+   ackWriteCalls++;
+   return { ok: true, externalReferenceId: `ext-${cmd.requestId}` };
+  }
+ });
+ ackFailWriteDash.setNow('2026-03-27T12:00:00.000Z');
+ const ackWriteReq = {
+  action: WRITE_ACTIONS.MARK_REDEEMED,
+  benefitDedupeKey: smKey,
+  targetProvider: 'cardpointers',
+  targetStatus: BENEFIT_STATUSES.VERIFIED_REDEEMED,
+  consent: makeConsent({ requestId: 'ack-w-1', action: WRITE_ACTIONS.MARK_REDEEMED, benefitDedupeKey: smKey, targetProvider: 'cardpointers', targetStatus: BENEFIT_STATUSES.VERIFIED_REDEEMED, expiresAt: '2026-03-28T00:00:00.000Z' })
+ };
+ const aw1 = await ackFailWriteDash.dashboard.requestWriteAction('session-owner', ackWriteReq);
+ assert.equal(aw1.ok, false);
+ assert.equal(aw1.status, 503);
+ assert.equal(aw1.code, 'write_acknowledgment_failed');
+ const aw2 = await ackFailWriteDash.dashboard.requestWriteAction('session-owner', ackWriteReq);
+ assert.equal(aw2.ok, false);
+ assert.equal(aw2.code, 'write_acknowledgment_failed');
+ assert.equal(ackWriteCalls, 1);
 });

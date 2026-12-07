@@ -173,17 +173,21 @@ function compactHash128(text) {
  return h1.toString(16).padStart(16, '0') + h2.toString(16).padStart(16, '0');
 }
 
+function encodeDedupePart(value) {
+ return value.replace(/%/g, '%25').replace(/\|/g, '%7c');
+}
+
 export function computeBenefitDedupeKey(record) {
  if (!isPlainObject(record)) throw Error('Invalid benefit record');
  if (record.dedupeKey !== undefined) {
   return normalizeToken(record.dedupeKey, 'dedupeKey', 240);
  }
- const ownerId = record.ownerId !== undefined ? normalizeToken(record.ownerId, 'ownerId') : 'owner';
- const accountIdentity = normalizeToken(record.accountIdentity, 'accountIdentity');
- const merchant = normalizeToken(record.merchant, 'merchant');
+ const ownerId = encodeDedupePart(record.ownerId !== undefined ? normalizeToken(record.ownerId, 'ownerId') : 'owner');
+ const accountIdentity = encodeDedupePart(normalizeToken(record.accountIdentity, 'accountIdentity'));
+ const merchant = encodeDedupePart(normalizeToken(record.merchant, 'merchant'));
  const entitlementType = record.entitlementType ?? ENTITLEMENT_TYPES.STATEMENT_CREDIT;
  if (!VALID_ENTITLEMENT_TYPES.has(entitlementType)) throw Error('Invalid entitlementType');
- const termsKey = normalizeToken(record.promotionTermsKey ?? record.title, 'promotionTermsKey');
+ const termsKey = encodeDedupePart(normalizeToken(record.promotionTermsKey ?? record.title, 'promotionTermsKey'));
  const cycleStart = parseIsoTimestamp(record.cycleStart, 'cycleStart').iso.toLowerCase();
  const cycleEnd = parseIsoTimestamp(record.cycleEnd, 'cycleEnd').iso.toLowerCase();
  const rawKey = `${ownerId}|${accountIdentity}|${merchant}|${entitlementType}|${termsKey}|${cycleStart}|${cycleEnd}`;
@@ -751,13 +755,43 @@ function aggregateReconciliations(recs, totalValueCents, sourcesMap) {
  let maxAuthCumulativeWalletCents = 0;
  for (const entry of cumulativeBySource.values()) {
   const posted = Math.max(entry.redeemedCents, entry.walletFundedCents);
-  maxCumulativeRedeemedCents = Math.max(maxCumulativeRedeemedCents, posted);
+  // Add distinct posted events/ref summaries dated strictly AFTER this cumulative snapshot's reconciledAt cutoff.
+  let postSnapEvents = 0;
+  let postSnapAuthEvents = 0;
+  let postSnapWallet = 0;
+  let postSnapAuthWallet = 0;
+  for (const [refId, ev] of eventMap.entries()) {
+   if (supersededPendingEventRefs.has(refId) || ev.pending) continue;
+   const evMs = ev.postedAt ? Date.parse(ev.postedAt) : 0;
+   if (evMs > entry.reconciledAtMs) {
+    postSnapEvents += ev.amountCents;
+    if (ev.authoritative) postSnapAuthEvents += ev.amountCents;
+    if (ev.kind.includes('wallet')) {
+     postSnapWallet += ev.amountCents;
+     if (ev.authoritative) postSnapAuthWallet += ev.amountCents;
+    }
+   }
+  }
+  for (const [refId, ref] of refSummaryMap.entries()) {
+   const existingEv = eventMap.get(refId);
+   if (existingEv && !supersededPendingEventRefs.has(refId)) continue;
+   const refPosted = Math.max(ref.redeemedCents, ref.walletFundedCents);
+   if (refPosted > 0 && ref.reconciledAtMs > entry.reconciledAtMs) {
+    postSnapEvents += refPosted;
+    postSnapWallet += ref.walletFundedCents;
+    if (ref.authoritative) {
+     postSnapAuthEvents += refPosted;
+     postSnapAuthWallet += ref.walletFundedCents;
+    }
+   }
+  }
+  maxCumulativeRedeemedCents = Math.max(maxCumulativeRedeemedCents, posted + postSnapEvents);
   maxCumulativePendingCents = Math.max(maxCumulativePendingCents, entry.pendingCents);
   if (entry.sourceFresh) maxFreshCumulativePendingCents = Math.max(maxFreshCumulativePendingCents, entry.pendingCents);
-  maxCumulativeWalletCents = Math.max(maxCumulativeWalletCents, entry.walletFundedCents);
+  maxCumulativeWalletCents = Math.max(maxCumulativeWalletCents, entry.walletFundedCents + postSnapWallet);
   if (entry.authoritative) {
-   maxAuthCumulativeRedeemedCents = Math.max(maxAuthCumulativeRedeemedCents, posted);
-   maxAuthCumulativeWalletCents = Math.max(maxAuthCumulativeWalletCents, entry.walletFundedCents);
+   maxAuthCumulativeRedeemedCents = Math.max(maxAuthCumulativeRedeemedCents, posted + postSnapAuthEvents);
+   maxAuthCumulativeWalletCents = Math.max(maxAuthCumulativeWalletCents, entry.walletFundedCents + postSnapAuthWallet);
   }
  }
 
@@ -1172,6 +1206,9 @@ export function createBenefitsDashboard(options = {}) {
    return { ok: false, status: 403, code: 'authorization_denied', error: 'Authorization denied' };
   }
   const actorId = actor.id.trim().toLowerCase();
+  if (targetOwnerId !== undefined && (typeof targetOwnerId !== 'string' || !targetOwnerId.trim())) {
+   return { ok: false, status: 400, code: 'invalid_owner_id', error: 'Invalid ownerId' };
+  }
   const effectiveOwnerId = targetOwnerId ? targetOwnerId.trim().toLowerCase() : actorId;
 
   if (requireOwner) {
@@ -1643,7 +1680,14 @@ export function createBenefitsDashboard(options = {}) {
      continue;
     }
     const work = (async () => {
-     const reservation = await reminders.reserve(key, reminder);
+     let reservation;
+     try {
+      reservation = await reminders.reserve(key, reminder);
+     } catch {
+      emitSafe(onEvent, { type: 'benefits.reminder_reserve_failed' });
+      failed.push({ reminderKey: key, code: 'reminder_ledger_unavailable', error: 'Reminder ledger unavailable; delivery skipped' });
+      return 'failed';
+     }
      if (!reservation?.reserved) {
       deduplicated.push(key);
       return 'deduplicated';
@@ -1652,7 +1696,11 @@ export function createBenefitsDashboard(options = {}) {
       await reminderSink(deepFreeze({ ...reminder }));
      } catch (err) {
       if (err && err.definitelyNotSent === true) {
-       await reminders.markFailed(key, 'Reminder sink delivery failed');
+       try {
+        await reminders.markFailed(key, 'Reminder sink delivery failed');
+       } catch {
+        emitSafe(onEvent, { type: 'benefits.reminder_ledger_error' });
+       }
        failed.push({ reminderKey: key, error: 'Reminder delivery failed' });
        return 'failed';
       }
@@ -1761,7 +1809,18 @@ export function createBenefitsDashboard(options = {}) {
      confirmedAt: new Date(nowMs).toISOString(),
      confirmedBy: auth.actor.id
     };
-    const saveResult = await confirmations.saveIfAbsent(auth.ownerId, record);
+    let saveResult;
+    try {
+     saveResult = await confirmations.saveIfAbsent(auth.ownerId, record);
+    } catch {
+     emitSafe(onEvent, { type: 'benefits.confirmation_save_failed' });
+     return {
+      ok: false,
+      status: 503,
+      code: 'confirmation_persistence_failed',
+      error: 'Manual confirmation could not be acknowledged; retry with the same requestId'
+     };
+    }
     if (!saveResult.saved) {
      if (saveResult.existing && confFingerprint(saveResult.existing) === fingerprint) {
       return { ok: true, status: 200, idempotentReplay: true, confirmation: saveResult.existing };
@@ -1927,7 +1986,16 @@ export function createBenefitsDashboard(options = {}) {
     }
    }
 
+   const ackFailedWriteKeys = inFlightWrites._ackFailed || (inFlightWrites._ackFailed = new Set());
    const runWrite = async () => {
+    if (ackFailedWriteKeys.has(writeKey)) {
+     return {
+      ok: false,
+      status: 503,
+      code: 'write_acknowledgment_failed',
+      error: 'Provider write previously succeeded but receipt persistence failed; verify status manually before retrying'
+     };
+    }
     const claim = await writes.claim(writeKey, { fingerprint });
     if (!claim.claimed) {
      if (claim.state === 'completed' && claim.existing?.fingerprint === fingerprint) {
@@ -1968,7 +2036,20 @@ export function createBenefitsDashboard(options = {}) {
      externalReferenceId: typeof providerResult.externalReferenceId === 'string' ? providerResult.externalReferenceId : null,
      completedAt: new Date(nowMs).toISOString()
     };
-    await writes.complete(writeKey, { fingerprint, record });
+    try {
+     await writes.complete(writeKey, { fingerprint, record });
+    } catch {
+     // Preserve pending claim (do not release) so duplicate provider writes are blocked, and expose explicit recovery state.
+     ackFailedWriteKeys.add(writeKey);
+     emitSafe(onEvent, { type: 'benefits.write_ack_failed', provider: targetProvider, action: reqSnap.action });
+     return {
+      ok: false,
+      status: 503,
+      code: 'write_acknowledgment_failed',
+      error: 'Provider write succeeded but receipt persistence failed; verify status manually before retrying',
+      write: record
+     };
+    }
     emitSafe(onEvent, { type: 'benefits.write_succeeded', provider: targetProvider, action: reqSnap.action });
     return { ok: true, status: 200, idempotentReplay: false, write: record };
    };
