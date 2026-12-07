@@ -232,6 +232,11 @@ function validId(value){
  return typeof value==='string'&&ID_PATTERN.test(value);
 }
 
+function snapshotMember(raw){
+ if(!raw||typeof raw!=='object'||!validId(raw.id)||!ROLES.has(raw.role))return null;
+ return Object.freeze({id:raw.id,role:raw.role});
+}
+
 function allowRoom(member,room){
  if(!member||!ROLES.has(member.role)||!ROOMS.has(room))return false;
  if(room==='family')return true;
@@ -551,14 +556,15 @@ export function createBlinkRingHub({
    emitAudit({action:capability||'unknown',outcome:'denied',code:'invalid_request',room:ROOMS.has(room)?room:'invalid'});
    return {ok:false,code:'invalid_request',error:'Invalid request parameters'};
   }
-  let member;
+  let rawMember;
   try{
-   member=await resolveMember(subject);
+   rawMember=await resolveMember(subject);
   }catch{
    emitAudit({action:capability,outcome:'denied',code:'authorization_unavailable',room,deviceId});
    return {ok:false,code:'authorization_unavailable',error:'Member verification unavailable'};
   }
-  if(!member||!validId(member.id)||!ROLES.has(member.role)){
+  const member=snapshotMember(rawMember);
+  if(!member){
    emitAudit({action:capability,outcome:'denied',code:'authorization_denied',room,deviceId});
    return {ok:false,code:'authorization_denied',error:'Member not authorized'};
   }
@@ -590,7 +596,7 @@ export function createBlinkRingHub({
   }
   let policyAllowed=false;
   try{
-   policyAllowed=await resolvePolicy({member:Object.freeze({id:member.id,role:member.role}),room,device,capability})===true;
+   policyAllowed=await resolvePolicy({member,room,device,capability})===true;
   }catch{
    policyAllowed=false;
   }
@@ -1084,15 +1090,16 @@ export function createBlinkRingHub({
    emitAudit({action:'control.reconcile',outcome:'denied',code:'invalid_request',room:ROOMS.has(room)?room:'invalid',deviceId:validId(deviceId)?deviceId:'invalid'});
    return {ok:false,code:'invalid_request',error:'Valid subject, room, deviceId, requestId, and verifiedState are required'};
   }
-  let member;
+  let rawMember;
   try{
-   member=await resolveMember(subject);
+   rawMember=await resolveMember(subject);
   }catch{
    emitAudit({action:'control.reconcile',outcome:'denied',code:'authorization_unavailable',room,deviceId,requestId});
    return {ok:false,code:'authorization_unavailable',error:'Member verification unavailable'};
   }
-  if(!member||!validId(member.id)||!allowRoom(member,room)||member.role!=='owner'){
-   emitAudit({actorId:member&&validId(member.id)?member.id:undefined,role:member?.role,action:'control.reconcile',outcome:'denied',code:'authorization_denied',room,deviceId,requestId});
+  const member=snapshotMember(rawMember);
+  if(!member||!allowRoom(member,room)||member.role!=='owner'){
+   emitAudit({actorId:member?.id,role:member?.role,action:'control.reconcile',outcome:'denied',code:'authorization_denied',room,deviceId,requestId});
    return {ok:false,code:'authorization_denied',error:'Only an owner can reconcile uncertain device control outcomes'};
   }
   let rawDevice;
@@ -1111,7 +1118,7 @@ export function createBlinkRingHub({
   const policyCapability=preCheck&&preCheck.uncertain&&preCheck.deviceId===deviceId&&preCheck.room===room?preCheck.capability:'control.reconcile';
   let policyAllowed=false;
   try{
-   policyAllowed=await resolvePolicy({member:Object.freeze({id:member.id,role:member.role}),room,device,capability:policyCapability})===true;
+   policyAllowed=await resolvePolicy({member,room,device,capability:policyCapability})===true;
   }catch{
    policyAllowed=false;
   }

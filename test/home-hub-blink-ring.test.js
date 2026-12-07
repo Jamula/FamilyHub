@@ -1860,4 +1860,89 @@ test('review regressions: own-property lookups, HTTP-date Retry-After, boolean o
  assert.equal(consentOk.ok, true);
  assert.equal(consentOk.singleUseConsumed, true);
  assert.equal((await consentRetryFixture.hub.prepareMediaForAi(consentReq)).code, 'consent_replayed');
+
+ // 7. Mutating resolver's member object across awaits cannot escalate controlDevice or split reconcileControlRequest identity
+ const sharedParent = { id: 'parent-1', role: 'parent' };
+ let mutatedControlCalls = 0;
+ let policyMemberDuringControl = null;
+ const immutMemberControlFixture = createFixture({
+  resolveMember: async () => sharedParent,
+  resolvePolicy: async ctx => {
+   policyMemberDuringControl = { id: ctx.member.id, role: ctx.member.role };
+   sharedParent.id = 'owner-1';
+   sharedParent.role = 'owner';
+   return true;
+  },
+  providers: {
+   ring: {
+    async control() {
+     mutatedControlCalls++;
+     return { state: 'siren_on' };
+    }
+   }
+  }
+ });
+ const escalatedCtrl = await immutMemberControlFixture.hub.controlDevice({
+  subject: 'parent-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_SIREN,
+  params: { active: true },
+  requestId: 'req-escalate-member',
+  approval: { approvalId: 'app-esc', expiresAt: immutMemberControlFixture.now() + 30_000, confirmation: 'approve:req-escalate-member:ring-front:control.siren' }
+ });
+ assert.equal(escalatedCtrl.ok, false);
+ assert.equal(escalatedCtrl.code, 'authorization_denied');
+ assert.equal(mutatedControlCalls, 0);
+ assert.deepEqual(policyMemberDuringControl, { id: 'parent-1', role: 'parent' });
+
+ const sharedOwner = { id: 'owner-1', role: 'owner' };
+ let policyMemberDuringReconcile = null;
+ const immutMemberReconcileFixture = createFixture({
+  resolveMember: async () => sharedOwner,
+  resolveDevice: async id => {
+   const dev = {
+    id,
+    provider: PROVIDERS.RING,
+    route: ROUTES.HOME_ASSISTANT,
+    room: 'family',
+    entityDomains: { [CAPABILITIES.CONTROL_SIREN]: 'siren' },
+    approvedCapabilities: [CAPABILITIES.CONTROL_SIREN]
+   };
+   if (sharedOwner.mutateOnDevice) {
+    sharedOwner.id = 'other-member';
+    sharedOwner.role = 'parent';
+   }
+   return dev;
+  },
+  resolvePolicy: async ctx => {
+   policyMemberDuringReconcile = { id: ctx.member.id, role: ctx.member.role };
+   return true;
+  },
+  providers: {
+   ring: {
+    async control() { throw Error('uncertain'); }
+   }
+  }
+ });
+ const uncForImmut = await immutMemberReconcileFixture.hub.controlDevice({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  capability: CAPABILITIES.CONTROL_SIREN,
+  params: { active: true },
+  requestId: 'req-rec-immut-member',
+  approval: { approvalId: 'app-rec-immut', expiresAt: immutMemberReconcileFixture.now() + 30_000, confirmation: 'approve:req-rec-immut-member:ring-front:control.siren' }
+ });
+ assert.equal(uncForImmut.code, 'control_uncertain');
+ sharedOwner.mutateOnDevice = true;
+ const recImmutOk = await immutMemberReconcileFixture.hub.reconcileControlRequest({
+  subject: 'owner-sub',
+  room: 'family',
+  deviceId: 'ring-front',
+  requestId: 'req-rec-immut-member',
+  verifiedState: 'siren_off'
+ });
+ assert.equal(recImmutOk.ok, true);
+ assert.deepEqual(policyMemberDuringReconcile, { id: 'owner-1', role: 'owner' });
 });
