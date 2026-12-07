@@ -1896,3 +1896,116 @@ test('coalesced waiters reauthorize each session and member identity independent
  assert.equal(resD.ok, false);
  assert.equal(resD.code, 'unauthorized_member');
 });
+
+test('rechecks authorization before delivery for single-caller reads and live streams, and honors abort during delivery recheck', async () => {
+ // 1. Unkeyed status/events/snapshot and lone keyed status reject when revoked during transport await.
+ for (const mode of ['unkeyed-status', 'keyed-lone-status', 'unkeyed-events', 'unkeyed-snapshot', 'live-stream']) {
+  let approved = true;
+  const f = createFixture({
+   verifyDeviceApproval: async () => approved,
+   transport: {
+    async getStatus() {
+     approved = false;
+     return { online: true, observedAt: BASE_TIME };
+    },
+    async getEvents() {
+     approved = false;
+     return [{ eventId: 'evt-revoked', type: 'motion_detected', occurredAt: BASE_TIME - 1000 }];
+    },
+    async captureSnapshot() {
+     approved = false;
+     return { mediaId: 'snap-revoked', contentType: 'image/jpeg', byteLength: 1024, capturedAt: BASE_TIME };
+    },
+    async openLiveStream() {
+     approved = false;
+     return { streamId: 'stream-revoked', expiresAt: BASE_TIME + 30_000 };
+    }
+   }
+  });
+  let res;
+  if (mode === 'unkeyed-status') res = await f.hub.getDeviceStatus('owner-sess', 'front-porch');
+  else if (mode === 'keyed-lone-status') res = await f.hub.getDeviceStatus('owner-sess', 'front-porch', { requestId: 'lone-req-1' });
+  else if (mode === 'unkeyed-events') res = await f.hub.getEvents('owner-sess', 'front-porch');
+  else if (mode === 'unkeyed-snapshot') res = await f.hub.captureSnapshot('owner-sess', 'front-porch');
+  else res = await f.hub.openLiveStream('owner-sess', 'front-porch');
+  assert.equal(res.ok, false, `expected ${mode} to fail after mid-flight revocation`);
+  assert.equal(res.code, 'device_unapproved', `expected device_unapproved for ${mode}`);
+  if (mode === 'live-stream') {
+   assert.equal(f.audits.some(a => a.action === 'device.live_stream' && a.outcome === 'allowed'), false);
+  }
+ }
+
+ // 2. Aborting a coalesced caller while delivery-time resolveMember recheck is pending returns aborted.
+ let transportDone = false;
+ let releaseDeliveryAuth;
+ let enteredDeliveryAuth;
+ const enteredDeliveryAuthPromise = new Promise(r => { enteredDeliveryAuth = r; });
+ const abortFixture = createFixture({
+  resolveMember: async session => {
+   if (session === 'owner-sess-b' && transportDone) {
+    enteredDeliveryAuth();
+    await new Promise(r => { releaseDeliveryAuth = r; });
+   }
+   return { id: 'owner-1', role: 'owner' };
+  },
+  authorizeAccess: async () => true,
+  verifyDeviceApproval: async () => true,
+  transport: {
+   async getStatus() {
+    await new Promise(r => setTimeout(r, 5));
+    transportDone = true;
+    return { online: true, observedAt: BASE_TIME };
+   }
+  }
+ });
+ const acA = new AbortController();
+ const acB = new AbortController();
+ const pA = abortFixture.hub.getDeviceStatus('owner-sess-a', 'front-porch', { requestId: 'req-deliver-abort', signal: acA.signal });
+ const pB = abortFixture.hub.getDeviceStatus('owner-sess-b', 'front-porch', { requestId: 'req-deliver-abort', signal: acB.signal });
+ await enteredDeliveryAuthPromise;
+ acB.abort();
+ releaseDeliveryAuth();
+ const [resA, resB] = await Promise.all([pA, pB]);
+ assert.equal(resA.ok, true);
+ assert.equal(resB.ok, false);
+ assert.equal(resB.code, 'aborted');
+
+ // 3. Aborting an unkeyed caller or live stream during delivery-time recheck also returns aborted.
+ for (const kind of ['unkeyed', 'stream']) {
+  let done = false;
+  let releaseRecheck;
+  let enteredRecheck;
+  const enteredRecheckPromise = new Promise(r => { enteredRecheck = r; });
+  const fix = createFixture({
+   resolveMember: async () => {
+    if (done) {
+     enteredRecheck();
+     await new Promise(r => { releaseRecheck = r; });
+    }
+    return { id: 'owner-1', role: 'owner' };
+   },
+   authorizeAccess: async () => true,
+   verifyDeviceApproval: async () => true,
+   transport: {
+    async getStatus() {
+     done = true;
+     return { online: true, observedAt: BASE_TIME };
+    },
+    async openLiveStream() {
+     done = true;
+     return { streamId: 'stream-abort-1', expiresAt: BASE_TIME + 30_000 };
+    }
+   }
+  });
+  const ac = new AbortController();
+  const p = kind === 'unkeyed'
+   ? fix.hub.getDeviceStatus('owner-sess', 'front-porch', { signal: ac.signal })
+   : fix.hub.openLiveStream('owner-sess', 'front-porch', { signal: ac.signal });
+  await enteredRecheckPromise;
+  ac.abort();
+  releaseRecheck();
+  const res = await p;
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'aborted');
+ }
+});

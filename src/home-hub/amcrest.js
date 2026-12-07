@@ -572,7 +572,27 @@ export function createAmcrestLocalHub({
  }
 
  async function withRequestDedup(cacheKey, { session, signal, opMeta }, work) {
-  if (!cacheKey) return { result: await work(signal, () => session, () => false), deduplicated: false };
+  async function deliverAuthorized(outcome) {
+   if (!outcome.result.ok) return outcome;
+   const waiterAuth = await checkAuthorized(opMeta.action, session, opMeta.device.id, opMeta.capability, opMeta.requestId, opMeta.member.id);
+   return waiterAuth.ok ? outcome : { result: waiterAuth.response, deduplicated: false };
+  }
+  if (!cacheKey) {
+   const result = await work(signal, () => session, () => false);
+   if (!result.ok) return { result, deduplicated: false };
+   if (!signal) return await deliverAuthorized({ result, deduplicated: false });
+   if (signal.aborted) return { result: abortedResponse(opMeta), deduplicated: false };
+   let onUnkeyedAbort;
+   const unkeyedAbortPromise = new Promise(resolve => {
+    onUnkeyedAbort = () => resolve({ result: abortedResponse(opMeta), deduplicated: false });
+    signal.addEventListener('abort', onUnkeyedAbort, { once: true });
+   });
+   try {
+    return await Promise.race([deliverAuthorized({ result, deduplicated: false }), unkeyedAbortPromise]);
+   } finally {
+    signal.removeEventListener('abort', onUnkeyedAbort);
+   }
+  }
   if (signal?.aborted) {
    return { result: abortedResponse(opMeta), deduplicated: false };
   }
@@ -607,14 +627,9 @@ export function createAmcrestLocalHub({
   }
   const waiter = { session };
   entry.waiters.add(waiter);
-  async function deliverShared(outcome) {
-   if (!outcome.result.ok || !entry.coalesced) return outcome;
-   const waiterAuth = await checkAuthorized(opMeta.action, session, opMeta.device.id, opMeta.capability, opMeta.requestId, opMeta.member.id);
-   return waiterAuth.ok ? outcome : { result: waiterAuth.response, deduplicated: false };
-  }
   if (!signal) {
    try {
-    return await deliverShared({ result: await entry.promise, deduplicated });
+    return await deliverAuthorized({ result: await entry.promise, deduplicated });
    } finally {
     entry.waiters.delete(waiter);
    }
@@ -632,11 +647,10 @@ export function createAmcrestLocalHub({
    signal.addEventListener('abort', onAbort, { once: true });
   });
   try {
-   const outcome = await Promise.race([
-    entry.promise.then(result => ({ result, deduplicated })),
+   return await Promise.race([
+    entry.promise.then(result => deliverAuthorized({ result, deduplicated })),
     abortPromise
    ]);
-   return await deliverShared(outcome);
   } finally {
    signal.removeEventListener('abort', onAbort);
    entry.waiters.delete(waiter);
@@ -1011,6 +1025,28 @@ export function createAmcrestLocalHub({
      }
      expiresAt = value.expiresAt;
     }
+    const streamOpMeta = { action: 'device.live_stream', member, device, capability: AMCREST_CAPABILITIES.LIVE_STREAM, requestId: null };
+    if (signal?.aborted) return abortedResponse(streamOpMeta);
+    let deliveryAuth;
+    if (!signal) {
+     deliveryAuth = await checkAuthorized('device.live_stream', session, device.id, AMCREST_CAPABILITIES.LIVE_STREAM, null, member.id);
+    } else {
+     let onStreamAbort;
+     const streamAbortPromise = new Promise(resolve => {
+      onStreamAbort = () => resolve({ aborted: true });
+      signal.addEventListener('abort', onStreamAbort, { once: true });
+     });
+     try {
+      deliveryAuth = await Promise.race([
+       checkAuthorized('device.live_stream', session, device.id, AMCREST_CAPABILITIES.LIVE_STREAM, null, member.id),
+       streamAbortPromise
+      ]);
+     } finally {
+      signal.removeEventListener('abort', onStreamAbort);
+     }
+    }
+    if (deliveryAuth?.aborted || signal?.aborted) return abortedResponse(streamOpMeta);
+    if (!deliveryAuth.ok) return deliveryAuth.response;
     emitAudit({ action: 'device.live_stream', outcome: 'allowed', code: 'ok', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.LIVE_STREAM });
     return Object.freeze({
      ok: true,
