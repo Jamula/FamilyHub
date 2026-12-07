@@ -261,7 +261,8 @@ function mergeRedemptions(records) {
     const existingPriority = SOURCE_PRIORITY[existing.source] || 0;
     const winner = incomingPriority > existingPriority ? record : existing;
     const fallback = winner === record ? existing : record;
-    const entitlementId = winner.entitlementId ?? fallback.entitlementId;
+    const entitlementId =
+      winner.entitlementId ?? (fallback.category === winner.category ? fallback.entitlementId : null);
     byOrder.set(key, entitlementId === winner.entitlementId ? winner : Object.freeze({ ...winner, entitlementId }));
   }
   return [...byOrder.values()].sort((a, b) =>
@@ -645,7 +646,10 @@ function resolveEntitlementSummary({
     ).length;
     const usedAfterAttestation = recordedRedemptionsUsed - usedAtOrBeforeAttestation;
     const maxPossibleRemainingAtAttestation = entitlement.maxRedemptions - usedAtOrBeforeAttestation;
-    if (latestCountedAttestation.remainingCount > maxPossibleRemainingAtAttestation) {
+    if (
+      latestCountedAttestation.remainingCount > maxPossibleRemainingAtAttestation ||
+      usedAfterAttestation > latestCountedAttestation.remainingCount
+    ) {
       manualAttestationConflict = true;
     } else {
       redemptionsRemaining = Math.max(0, latestCountedAttestation.remainingCount - usedAfterAttestation);

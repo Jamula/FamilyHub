@@ -2011,4 +2011,91 @@ test('review regressions: store created payload mismatch, malformed coverage met
   assert.equal(restItem.redeemedValueCents, 1500);
   assert.equal(restItem.excessRedemptions, 1);
   assert.deepEqual(restItem.redemptions.map(r => r.orderId), ['tagged-oct8']);
+
+  // 4. Higher-priority non_restaurant receipt must NOT inherit an incompatible restaurant manual entitlementId.
+  const catMismatchAdapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => OCT_MID,
+    receiptProvider: {
+      async fetchReceipts() {
+        return {
+          syncedAt: OCT_MID,
+          receipts: [
+            {
+              orderId: 'ord-cat-mismatch',
+              accountId: 'acct-consumer',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              redeemedAt: oct8,
+              promoAppliedCents: 1000,
+              cardChargeCents: 0
+            }
+          ]
+        };
+      }
+    }
+  });
+  await catMismatchAdapter.recordManualFallback(OWNER, {
+    kind: 'redemption',
+    idempotencyKey: 'cat-mismatch-key',
+    entitlementId: 'dashpass-2026-10-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.RESTAURANT,
+    orderId: 'ord-cat-mismatch',
+    redeemedAt: oct8,
+    promoAppliedCents: 1000,
+    cardChargeCents: 0
+  });
+  const catRes = await catMismatchAdapter.syncAndReconcile(OWNER, { entitlements: sampleEntitlements() });
+  const nonRestCat = catRes.entitlements.find(e => e.entitlementId === 'dashpass-2026-10-non-restaurant');
+  assert.equal(nonRestCat.redemptionsUsed, 1);
+  assert.equal(nonRestCat.redemptions[0].orderId, 'ord-cat-mismatch');
+
+  // 5. Two subsequent redemptions after remainingCount: 1 attestation flag conflict -> UNVERIFIED.
+  const postExceedAdapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => OCT_MID,
+    receiptProvider: {
+      async fetchReceipts() {
+        return {
+          syncedAt: OCT_MID,
+          receipts: [
+            {
+              orderId: 'post-exceed-1',
+              accountId: 'acct-consumer',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              entitlementId: 'dashpass-2026-10-non-restaurant',
+              redeemedAt: oct8,
+              promoAppliedCents: 1000,
+              cardChargeCents: 0
+            },
+            {
+              orderId: 'post-exceed-2',
+              accountId: 'acct-consumer',
+              category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+              entitlementId: 'dashpass-2026-10-non-restaurant',
+              redeemedAt: oct8 + 3_600_000,
+              promoAppliedCents: 1000,
+              cardChargeCents: 0
+            }
+          ]
+        };
+      }
+    }
+  });
+  await postExceedAdapter.recordManualFallback(OWNER, {
+    kind: 'confirm_unused',
+    idempotencyKey: 'post-exceed-attest',
+    entitlementId: 'dashpass-2026-10-non-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    attestedAt: oct4,
+    remainingCount: 1
+  });
+  const postExceedRes = await postExceedAdapter.syncAndReconcile(OWNER, {
+    entitlements: [sampleEntitlements()[1]]
+  });
+  assert.equal(postExceedRes.entitlements[0].status, BENEFIT_EVIDENCE_STATUS.UNVERIFIED);
+  assert.match(postExceedRes.entitlements[0].reason, /conflicts/);
 });
