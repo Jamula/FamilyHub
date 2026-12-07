@@ -469,7 +469,7 @@ test('reconciliation distinguishes all four states, partial credits, reversed cr
  assert.equal(byMerchant('SyntheticHotel').remainingAmountCents, 0);
 
  assert.equal(byMerchant('SyntheticTransit').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
- assert.ok(byMerchant('SyntheticTransit').evidence.some(ev => ev.kind === 'statement credit_reversed'));
+ assert.ok(byMerchant('SyntheticTransit').evidence.some(ev => ev.kind === 'statement_credit_reversed'));
 
  assert.equal(byMerchant('SyntheticGym').expired, true);
  assert.equal(byMerchant('SyntheticGym').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
@@ -1642,4 +1642,119 @@ test('review regressions: PAN screening across metadata, canonical/discriminator
  });
  assert.equal(panAcctWrite.outcome, WRITE_OUTCOME.DENIED);
  assert.equal(panAcctWrite.reason, 'invalid_entitlement');
+});
+
+test('review regressions round 3: numeric PANs, future freshness/tx, partial card merge & sourceIds round-trip, cadence/window keys, scoped tx IDs, superseded pending, reimbursed charges, and wallet-wide last4', async () => {
+ const fixedNow = () => Date.parse('2026-12-06T22:00:00Z') / 1000;
+ const cpFresh = evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow, mode: 'live' });
+ const finFresh = evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow, mode: 'live', authoritative: true });
+
+ // 1. Numeric PAN in accountId or offer id is rejected; future source timestamp is unavailable.
+ assert.equal(normalizeAccountIdentity({ accountId: 4111111111111111, bank: 'SyntheticBank', card: 'Plat' }), null);
+ const numPanOffer = deduplicateOffers([
+  { id: 4111111111111111, accountId: 'safe-1', bank: 'SyntheticBank', card: 'Plat', merchant: 'SyntheticShop', title: 'Offer', valueCents: 500 }
+ ], [{ stableAccountId: 'acct:safe-1', profileId: 'p1', issuer: 'SyntheticBank', cardName: 'Plat', last4: '1234', sourceIds: ['c-safe'] }]);
+ assert.equal(numPanOffer.entitlements.length, 0);
+ assert.equal(numPanOffer.droppedInvalidCount, 1);
+
+ const futureFresh = evaluateSourceFreshness({ fetchedAt: '2027-06-01T00:00:00Z', now: fixedNow, mode: 'live', authoritative: true });
+ assert.equal(futureFresh.status, SOURCE_STATE.UNAVAILABLE);
+ assert.equal(futureFresh.authoritative, false);
+ assert.equal(futureFresh.reason, 'future_timestamp');
+
+ // 2. Partial metadata enrichment (same provider ID / last4, one with approval_date) merges cleanly, and re-deduplicating normalized cards preserves sourceIds for offer resolution.
+ const enriched = deduplicateCards([
+  { id: 'prov-1', bank: 'SyntheticBank', card: 'Sapphire', profile: 'p1', last4: '4321' },
+  { id: 'prov-1', bank: 'SyntheticBank', card: 'Sapphire', profile: 'p1', last4: '4321', approval_date: '2024-03-01' }
+ ]);
+ assert.equal(enriched.cards.length, 1);
+ assert.equal(enriched.cards[0].openedDate, '2024-03-01');
+ assert.deepEqual(enriched.cards[0].sourceIds, ['prov-1']);
+ const roundTrip = deduplicateCards(enriched.cards);
+ assert.deepEqual(roundTrip.cards[0].sourceIds, ['prov-1']);
+ const offerAfterRoundTrip = deduplicateOffers([
+  { id: 'o-rt', cardId: 'prov-1', merchant: 'SyntheticShop', title: 'Offer', valueCents: 1000 }
+ ], roundTrip.cards);
+ assert.equal(offerAfterRoundTrip.entitlements.length, 1);
+
+ // 3. Cadence canonicalization ('one_time' === omitted), distinct explicit validity windows under same periodKey, and ambiguous last4 disambiguated by approval_date.
+ const kExplicit = normalizePromotionKey({ merchant: 'M', title: 'T', cadence: 'one_time', periodKey: '2026-12', valueCents: 1000 });
+ const kOmitted = normalizePromotionKey({ merchant: 'M', title: 'T', periodKey: '2026-12', valueCents: 1000 });
+ assert.equal(kExplicit, kOmitted);
+ const kWinA = normalizePromotionKey({ merchant: 'M', title: 'T', periodKey: '2026-12', periodStart: '2026-12-01', expiration: '2026-12-15', valueCents: 1000 });
+ const kWinB = normalizePromotionKey({ merchant: 'M', title: 'T', periodKey: '2026-12', periodStart: '2026-12-16', expiration: '2026-12-31', valueCents: 1000 });
+ assert.notEqual(kWinA, kWinB);
+
+ const twoSameLast4 = deduplicateCards([
+  { id: 'sl-a', bank: 'SyntheticBank', card: 'Plat', profile: 'p1', last4: '7777', approval_date: '2023-01-01' },
+  { id: 'sl-b', bank: 'SyntheticBank', card: 'Plat', profile: 'p1', last4: '7777', approval_date: '2025-06-01' }
+ ]).cards;
+ const disambigOffer = deduplicateOffers([
+  { id: 'o-dis', bank: 'SyntheticBank', last4: '7777', approval_date: '2025-06-01', profile: 'p1', merchant: 'SyntheticShop', title: 'Offer', valueCents: 500 }
+ ], twoSameLast4);
+ assert.equal(disambigOffer.entitlements.length, 1);
+ assert.equal(disambigOffer.entitlements[0].stableAccountId, twoSameLast4.find(c => c.openedDate === '2025-06-01').stableAccountId);
+
+ // 4. Account-scoped tx IDs, contradictory entitlement/period refs, allowlisted reversed kinds, future-dated tx, superseded pending copy, reimbursed charge, wallet-wide last4 ambiguity, long refs, and disabled PAN fallback.
+ const walletCards = deduplicateCards([
+  { id: 'wa', accountId: 'acct-a', bank: 'SyntheticBank', card: 'Card A', profile: 'p1', last4: '9999' },
+  { id: 'wb', accountId: 'acct-b', bank: 'SyntheticBank', card: 'Card B', profile: 'p1', last4: '9999' },
+  { id: 'wc', accountId: 'acct-c', bank: 'SyntheticBank', card: 'Card C', profile: 'p1', last4: '1111' }
+ ]).cards;
+ const longTitle = 'T'.repeat(155);
+ const longMerchant = 'M'.repeat(115);
+ const walletEnts = deduplicateOffers([
+  { id: 'oe-a', cardId: 'wa', merchant: 'SyntheticDining', title: 'Dining $15', cadence: 'monthly', periodKey: '2026-12', valueCents: 1500, status: 'active' },
+  { id: 'oe-c', cardId: 'wc', merchant: 'SyntheticDining', title: 'Dining $15', cadence: 'monthly', periodKey: '2026-12', valueCents: 1500, status: 'active' },
+  { id: 'oe-long', cardId: 'wc', merchant: longMerchant, title: longTitle, subtitle: 'S'.repeat(115), cadence: 'monthly', periodKey: '2026-12', valueCents: 1000, status: 'active' }
+ ], walletCards).entitlements;
+ const entA = walletEnts.find(e => e.stableAccountId === 'acct:acct-a');
+ const entC = walletEnts.find(e => e.stableAccountId === 'acct:acct-c' && e.merchant === 'SyntheticDining');
+ const entLong = walletEnts.find(e => e.merchant === longMerchant);
+ assert.ok(entLong.entitlementId.length > 400);
+
+ const rec3 = reconcileEntitlements({
+  entitlements: [entA, entC, entLong],
+  cards: walletCards,
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finFresh,
+  now: fixedNow,
+  financialEvidence: [
+   // Contradictory accountId on exact entitlementId must NOT match entA
+   { id: 'tx-wrong-acct', entitlementId: entA.entitlementId, accountId: 'acct-c', type: 'statement_credit', status: 'posted', amountCents: 1500, postedAt: '2026-12-03T10:00:00Z' },
+   // Contradictory periodKey on exact promotionKey must NOT match entA
+   { id: 'tx-wrong-period', promotionKey: entA.promotionKey, accountId: 'acct-a', periodKey: '2026-11', type: 'statement_credit', status: 'posted', amountCents: 1500, postedAt: '2026-11-15T10:00:00Z' },
+   // Last4 '9999' is ambiguous across full wallet (wa & wb), even though only wa has an offer -> must NOT match entA
+   { id: 'tx-wallet-ambig', issuer: 'SyntheticBank', profile: 'p1', last4: '9999', merchant: 'SyntheticDining', type: 'statement_credit', status: 'posted', amountCents: 1500, postedAt: '2026-12-03T10:00:00Z' },
+   // Same provider-local ID 'tx-1' across acct-a (reversed with PAN in type!) and acct-c (posted $6 + pending $6 copy + posted $6 charge)
+   { id: 'tx-1', accountId: 'acct-a', merchant: 'SyntheticDining', type: 'card 4111-1111-1111-1111', status: 'reversed', amountCents: 600, postedAt: '2026-12-03T10:00:00Z' },
+   { id: 'tx-1', accountId: 'acct-c', merchant: 'SyntheticDining', type: 'statement_credit', status: 'pending', amountCents: 600, postedAt: '2026-12-03T10:00:00Z' },
+   { id: 'tx-1', accountId: 'acct-c', merchant: 'SyntheticDining', type: 'statement_credit', status: 'posted', amountCents: 600, postedAt: '2026-12-04T10:00:00Z' },
+   { id: 'chg-1', accountId: 'acct-c', merchant: 'SyntheticDining', type: 'charge', status: 'posted', amountCents: 600, postedAt: '2026-12-02T10:00:00Z' },
+   // Future-dated credit on entLong (Dec 20 > Dec 6 now) stays unresolved instead of verified_redeemed
+   { id: 'tx-future', entitlementId: entLong.entitlementId, accountId: 'acct-c', type: 'statement_credit', status: 'posted', amountCents: 1000, postedAt: '2026-12-20T10:00:00Z' }
+  ]
+ });
+
+ const rA = rec3.entitlements.find(e => e.entitlementId === entA.entitlementId);
+ const rC = rec3.entitlements.find(e => e.entitlementId === entC.entitlementId);
+ const rLong = rec3.entitlements.find(e => e.entitlementId === entLong.entitlementId);
+ assert.equal(rA.status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(rA.redeemedAmountCents, 0);
+ assert.equal(JSON.stringify(rA).includes('4111'), false);
+ assert.ok(rA.evidence.some(ev => ev.kind === 'transaction_reversed'));
+ // entC: $6 posted credit reimburses $6 posted charge & supersedes pending 'tx-1' -> verified_unused with $9 remaining!
+ assert.equal(rC.status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(rC.redeemedAmountCents, 600);
+ assert.equal(rC.remainingAmountCents, 900);
+ // entLong: >400-char entitlementId matched, future-dated credit kept unverified
+ assert.equal(rLong.status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(rLong.redeemedAmountCents, 0);
+
+ // Disabled service manualFallback screens PAN in entitlement labels
+ const disabledSvc = createCardPointersService({ enabled: false });
+ const panFallback = await disabledSvc.updateRedemption({
+  entitlement: { title: 'Card 4111-1111-1111-1111 Offer', cardName: 'Card 4111 1111 1111 1111' }
+ });
+ assert.equal(JSON.stringify(panFallback).includes('4111'), false);
 });
