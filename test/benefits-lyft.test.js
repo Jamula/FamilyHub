@@ -875,3 +875,381 @@ test('snapshot precedence prefers fresher source and scopes untagged rides and i
  assert.equal(issuerMatched.redeemedCents, 1000);
  assert.equal(issuerMatched.remainingCents, 500);
 });
+
+test('incremental post-snapshot spending adds to confirmed baseline without double-counting prior rides across all mechanisms', () => {
+ // In-app promo: manual snapshot at T-3h confirms $6 remaining ($4 redeemed), then receipt at T-1h applies $3 -> $7 redeemed, $3 remaining.
+ const promoIncremental = reconcileLyftEntitlement({
+  entitlement: promoEntitlement(),
+  manualConfirmations: [{
+   confirmationId: 'm-promo-part',
+   entitlementId: 'ent-promo-2026-12',
+   observedAt: NOW - 3 * HOUR,
+   status: 'partial',
+   remainingCents: 600
+  }],
+  receipts: [{
+   receiptId: 'r-post-snap',
+   rideId: 'ride-post-snap',
+   entitlementId: 'ent-promo-2026-12',
+   occurredAt: NOW - HOUR,
+   inAppCreditCents: 300
+  }],
+  nowMs: NOW
+ });
+ assert.equal(promoIncremental.evidenceStatus, LYFT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+ assert.equal(promoIncremental.redeemedCents, 700);
+ assert.equal(promoIncremental.remainingCents, 300);
+
+ // In-app promo: ride BEFORE snapshot is NOT double-counted with snapshot baseline.
+ const promoNoDouble = reconcileLyftEntitlement({
+  entitlement: promoEntitlement(),
+  manualConfirmations: [{
+   confirmationId: 'm-promo-after',
+   entitlementId: 'ent-promo-2026-12',
+   observedAt: NOW - HOUR,
+   status: 'partial',
+   remainingCents: 600
+  }],
+  receipts: [{
+   receiptId: 'r-pre-snap',
+   rideId: 'ride-pre-snap',
+   entitlementId: 'ent-promo-2026-12',
+   occurredAt: NOW - 3 * HOUR,
+   inAppCreditCents: 400
+  }],
+  nowMs: NOW
+ });
+ assert.equal(promoNoDouble.redeemedCents, 400);
+ assert.equal(promoNoDouble.remainingCents, 600);
+
+ // Lyft Cash: partial snapshot carries baseline redeemed forward and adds post-snapshot ride spend.
+ const cashIncremental = reconcileLyftEntitlement({
+  entitlement: lyftCashEntitlement(),
+  manualConfirmations: [{
+   confirmationId: 'm-cash-part',
+   entitlementId: 'ent-lyft-cash-wallet',
+   observedAt: NOW - 3 * HOUR,
+   status: 'partial',
+   balanceCents: 1600,
+   redeemedCents: 900
+  }],
+  receipts: [{
+   receiptId: 'r-cash-after',
+   rideId: 'ride-cash-after',
+   entitlementId: 'ent-lyft-cash-wallet',
+   occurredAt: NOW - HOUR,
+   lyftCashCents: 400
+  }],
+  nowMs: NOW
+ });
+ assert.equal(cashIncremental.evidenceStatus, LYFT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+ assert.equal(cashIncremental.redeemedCents, 1300);
+ assert.equal(cashIncremental.remainingCents, 1200);
+ assert.equal(cashIncremental.redemptionState, 'partial');
+
+ // Lyft Cash: expired wallet with partial spending keeps redemptionState 'partial' (not 'full') while zeroing spendable remainingCents.
+ const expiredCashPartial = reconcileLyftEntitlement({
+  entitlement: lyftCashEntitlement({ expiresAt: '2026-12-10T23:59:59.000Z' }),
+  manualConfirmations: [{
+   confirmationId: 'm-cash-exp-part',
+   entitlementId: 'ent-lyft-cash-wallet',
+   observedAt: NOW - 2 * HOUR,
+   status: 'partial',
+   balanceCents: 1600,
+   redeemedCents: 900
+  }],
+  nowMs: NOW
+ });
+ assert.equal(expiredCashPartial.redemptionState, 'partial');
+ assert.equal(expiredCashPartial.remainingCents, 0);
+ assert.equal(expiredCashPartial.expiredCents, 1600);
+
+ // Issuer reimbursement: manual baseline $6 redeemed + later $3 statement credit -> $9 redeemed, $6 remaining.
+ const issuerIncremental = reconcileLyftEntitlement({
+  entitlement: issuerEntitlement(),
+  manualConfirmations: [{
+   confirmationId: 'm-iss-part',
+   entitlementId: 'ent-issuer-2026-12',
+   observedAt: NOW - 3 * HOUR,
+   status: 'partial',
+   redeemedCents: 600
+  }],
+  issuerEvents: [{
+   eventId: 'iss-post-snap',
+   entitlementId: 'ent-issuer-2026-12',
+   occurredAt: NOW - HOUR,
+   kind: 'statement_credit',
+   amountCents: 300
+  }],
+  nowMs: NOW
+ });
+ assert.equal(issuerIncremental.evidenceStatus, LYFT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+ assert.equal(issuerIncremental.redeemedCents, 900);
+ assert.equal(issuerIncremental.remainingCents, 600);
+});
+
+test('incomplete snapshots, omitted receipt credit amounts, and direct-ride field merges never fabricate verified status', async () => {
+ // Partial confirmation with no amounts is rejected.
+ const adapter = createLyftBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  now: () => NOW
+ });
+ await adapter.registerEntitlement(OWNER, promoEntitlement());
+ assert.equal((await adapter.recordManualConfirmation(OWNER, {
+  confirmationId: 'c-partial-empty',
+  entitlementId: 'ent-promo-2026-12',
+  observedAt: NOW,
+  status: 'partial'
+ })).code, 'invalid_input');
+ assert.equal((await adapter.recordManualConfirmation(OWNER, {
+  confirmationId: 'c-partial-balance-only',
+  entitlementId: 'ent-promo-2026-12',
+  observedAt: NOW,
+  status: 'partial',
+  balanceCents: 500
+ })).code, 'invalid_input');
+
+ // Direct balance without any monetary measurement is rejected.
+ assert.throws(() => reconcileLyftEntitlement({
+  entitlement: promoEntitlement(),
+  directBalance: { entitlementId: 'ent-promo-2026-12', observedAt: NOW - HOUR },
+  nowMs: NOW
+ }), TypeError);
+
+ // Direct balance containing only balanceCents does NOT fabricate full promo unused.
+ const cashOnlyDirect = reconcileLyftEntitlement({
+  entitlement: promoEntitlement(),
+  directBalance: { entitlementId: 'ent-promo-2026-12', observedAt: NOW - HOUR, balanceCents: 2500 },
+  nowMs: NOW
+ });
+ assert.equal(cashOnlyDirect.evidenceStatus, LYFT_EVIDENCE_STATUS.UNVERIFIED);
+
+ // Receipt omitting inAppCreditCents stays unverified instead of inferring likely_unused.
+ await adapter.ingestReceipt(OWNER, {
+  receiptId: 'r-no-breakdown',
+  rideId: 'ride-no-breakdown',
+  entitlementId: 'ent-promo-2026-12',
+  occurredAt: NOW - HOUR,
+  cardChargedCents: 0
+ });
+ assert.equal((await adapter.getSummary(OWNER)).inAppPromotionalCredits[0].evidenceStatus, LYFT_EVIDENCE_STATUS.UNVERIFIED);
+
+ // Merging a direct ride that omits inAppCreditCents and entitlementId preserves known receipt values.
+ const merged = reconcileLyftEntitlement({
+  entitlement: promoEntitlement(),
+  receipts: [{
+   receiptId: 'r-known',
+   rideId: 'ride-merge-1',
+   entitlementId: 'ent-promo-2026-12',
+   occurredAt: NOW - HOUR,
+   subtotalCents: 1200,
+   inAppCreditCents: 700
+  }],
+  directRides: [{
+   rideId: 'ride-merge-1',
+   occurredAt: NOW - HOUR,
+   subtotalCents: 1200
+  }],
+  nowMs: NOW
+ });
+ assert.equal(merged.evidenceStatus, LYFT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+ assert.equal(merged.redeemedCents, 700);
+ assert.equal(merged.remainingCents, 300);
+});
+
+test('ambiguous untagged rides and issuer events without unique matching entitlement or cardRef never double-count', async () => {
+ const adapter = createLyftBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  now: () => NOW
+ });
+ await adapter.registerEntitlement(OWNER, promoEntitlement({ id: 'promo-a', cardRef: 'card-a' }));
+ await adapter.registerEntitlement(OWNER, promoEntitlement({ id: 'promo-b', cardRef: 'card-b' }));
+ await adapter.registerEntitlement(OWNER, issuerEntitlement({ id: 'iss-a', cardRef: 'card-shared' }));
+ await adapter.registerEntitlement(OWNER, issuerEntitlement({ id: 'iss-b', cardRef: 'card-shared' }));
+ await adapter.registerEntitlement(OWNER, issuerEntitlement({ id: 'iss-c', cardRef: 'card-unique' }));
+
+ // Untagged ride overlapping promo-a and promo-b must NOT redeem both.
+ await adapter.ingestReceipt(OWNER, {
+  receiptId: 'r-ambig',
+  rideId: 'ride-ambig',
+  occurredAt: NOW - HOUR,
+  inAppCreditCents: 600
+ });
+ // Untagged issuer credit with NO cardRef must NOT match any card-scoped entitlement.
+ await adapter.ingestIssuerEvent(OWNER, {
+  eventId: 'iss-no-card',
+  occurredAt: NOW - HOUR,
+  kind: 'statement_credit',
+  amountCents: 1500
+ });
+ // Untagged issuer credit matching TWO overlapping entitlements on card-shared must NOT double-count.
+ await adapter.ingestIssuerEvent(OWNER, {
+  eventId: 'iss-ambig-card',
+  occurredAt: NOW - HOUR,
+  kind: 'statement_credit',
+  amountCents: 1500,
+  cardRef: 'card-shared'
+ });
+ // Untagged issuer credit matching unique card-unique reconciles cleanly.
+ await adapter.ingestIssuerEvent(OWNER, {
+  eventId: 'iss-unique-card',
+  occurredAt: NOW - HOUR,
+  kind: 'statement_credit',
+  amountCents: 800,
+  cardRef: 'card-unique'
+ });
+
+ const summary = await adapter.getSummary(OWNER);
+ assert.equal(summary.totals.inAppPromotionalCredits.redeemedCents, 0);
+ assert.equal(summary.inAppPromotionalCredits.every(p => p.evidenceStatus === LYFT_EVIDENCE_STATUS.UNVERIFIED), true);
+ assert.equal(summary.issuerReimbursements.find(i => i.entitlementId === 'iss-a').evidenceStatus, LYFT_EVIDENCE_STATUS.UNVERIFIED);
+ assert.equal(summary.issuerReimbursements.find(i => i.entitlementId === 'iss-b').evidenceStatus, LYFT_EVIDENCE_STATUS.UNVERIFIED);
+ assert.equal(summary.issuerReimbursements.find(i => i.entitlementId === 'iss-c').redeemedCents, 800);
+ assert.equal(summary.totals.issuerReimbursements.redeemedCents, 800);
+});
+
+test('currency mismatches are rejected, multi-currency totals are kept per currency, and stale partial remainders are not counted as verified', async () => {
+ let clock = NOW;
+ const adapter = createLyftBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  now: () => clock,
+  freshnessWindowMs: 24 * HOUR
+ });
+
+ await adapter.registerEntitlement(OWNER, promoEntitlement({ id: 'promo-usd', currency: 'USD', amountCents: 1000 }));
+ await adapter.registerEntitlement(OWNER, promoEntitlement({ id: 'promo-cad', currency: 'CAD', amountCents: 1000 }));
+
+ // Reject mismatched currency manual confirmation before storing.
+ assert.equal((await adapter.recordManualConfirmation(OWNER, {
+  confirmationId: 'm-bad-curr',
+  entitlementId: 'promo-usd',
+  observedAt: NOW - HOUR,
+  status: 'unused',
+  remainingCents: 1000,
+  currency: 'CAD'
+ })).code, 'currency_mismatch');
+
+ // Standalone reconciliation also ignores mismatched currency snapshots.
+ const mismatchDirect = reconcileLyftEntitlement({
+  entitlement: promoEntitlement({ id: 'promo-usd', currency: 'USD' }),
+  directBalance: { entitlementId: 'promo-usd', observedAt: NOW - HOUR, remainingCents: 1000, currency: 'CAD' },
+  nowMs: NOW
+ });
+ assert.equal(mismatchDirect.evidenceStatus, LYFT_EVIDENCE_STATUS.UNVERIFIED);
+
+ // Confirm partial USD and unused CAD balances.
+ await adapter.recordManualConfirmation(OWNER, {
+  confirmationId: 'm-usd',
+  entitlementId: 'promo-usd',
+  observedAt: NOW - HOUR,
+  status: 'partial',
+  remainingCents: 600,
+  currency: 'USD'
+ });
+ await adapter.recordManualConfirmation(OWNER, {
+  confirmationId: 'm-cad',
+  entitlementId: 'promo-cad',
+  observedAt: NOW - HOUR,
+  status: 'unused',
+  remainingCents: 1000,
+  currency: 'CAD'
+ });
+
+ let summary = await adapter.getSummary(OWNER);
+ assert.equal(summary.totals.inAppPromotionalCredits.currency, null);
+ assert.deepEqual(summary.totals.inAppPromotionalCredits.currencies, ['CAD', 'USD']);
+ assert.equal(summary.totals.inAppPromotionalCredits.verifiedRemainingCents, null);
+ assert.equal(summary.totals.inAppPromotionalCredits.byCurrency.USD.verifiedRemainingCents, 600);
+ assert.equal(summary.totals.inAppPromotionalCredits.byCurrency.USD.redeemedCents, 400);
+ assert.equal(summary.totals.inAppPromotionalCredits.byCurrency.CAD.verifiedRemainingCents, 1000);
+
+ // Advance clock past freshnessWindowMs: stale partial USD remainder moves out of verifiedRemainingCents into likelyRemainingCents.
+ clock = NOW + 30 * HOUR;
+ summary = await adapter.getSummary(OWNER);
+ const usdPromo = summary.inAppPromotionalCredits.find(x => x.entitlementId === 'promo-usd');
+ assert.equal(usdPromo.evidenceStatus, LYFT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+ assert.equal(usdPromo.freshness.state, 'stale');
+ assert.equal(summary.totals.inAppPromotionalCredits.byCurrency.USD.verifiedRemainingCents, 0);
+ assert.equal(summary.totals.inAppPromotionalCredits.byCurrency.USD.likelyRemainingCents, 600);
+});
+
+test('sync stages updates atomically, validates options before caching, coalesces per actor/account, and swallows async telemetry rejections', async () => {
+ const fetchCalls = [];
+ let releaseAcctA;
+ const acctAGate = new Promise(resolve => { releaseAcctA = resolve; });
+ let failSecondRecord = false;
+ let mismatchCurrency = false;
+ let asyncTelemetryCalls = 0;
+
+ const adapter = createLyftBenefitsAdapter({
+  enabled: true,
+  authorize: () => ({ allowed: true }),
+  now: () => NOW,
+  onTelemetry() {
+   asyncTelemetryCalls++;
+   return Promise.reject(new Error('async telemetry sink failed'));
+  },
+  provider: {
+   supportsPromotionalBalance: true,
+   supportsRideHistory: true,
+   async fetchBalances({ actorId, accountRef }) {
+    fetchCalls.push({ kind: 'balances', actorId, accountRef });
+    if (accountRef === 'acct-a' && fetchCalls.length === 1) await acctAGate;
+    if (mismatchCurrency) {
+     return [{ entitlementId: 'ent-promo-2026-12', observedAt: NOW, remainingCents: 0, currency: 'CAD' }];
+    }
+    if (failSecondRecord) {
+     return [
+      { entitlementId: 'ent-promo-2026-12', observedAt: NOW, remainingCents: 0, redeemedCents: 1000 },
+      { entitlementId: 'ent-bad', observedAt: 'not-a-timestamp', remainingCents: 500 }
+     ];
+    }
+    return [{ entitlementId: 'ent-promo-2026-12', observedAt: NOW - HOUR, remainingCents: 1000, redeemedCents: 0 }];
+   },
+   async fetchRides({ actorId, accountRef }) {
+    fetchCalls.push({ kind: 'rides', actorId, accountRef });
+    return [];
+   }
+  }
+ });
+
+ await adapter.registerEntitlement(OWNER, promoEntitlement());
+
+ // Invalid options / accountRef returns invalid_input and does NOT poison later valid syncs.
+ assert.equal((await adapter.syncDirectProvider(OWNER, null)).code, 'invalid_input');
+ assert.equal((await adapter.syncDirectProvider(OWNER, { accountRef: '   ' })).code, 'invalid_input');
+
+ // Concurrent syncs for different accountRefs must NOT coalesce into each other.
+ const syncA1 = adapter.syncDirectProvider(OWNER, { accountRef: 'acct-a' });
+ const syncA2 = adapter.syncDirectProvider(OWNER, { accountRef: 'acct-a' });
+ const syncB = adapter.syncDirectProvider(OWNER, { accountRef: 'acct-b' });
+ releaseAcctA();
+ const [rA1, rA2, rB] = await Promise.all([syncA1, syncA2, syncB]);
+ assert.equal(rA1.ok, true);
+ assert.equal(rA2.ok, true);
+ assert.equal(rB.ok, true);
+ const balanceAccountRefs = fetchCalls.filter(c => c.kind === 'balances').map(c => c.accountRef).sort();
+ assert.deepEqual(balanceAccountRefs, ['acct-a', 'acct-b']);
+
+ // Partially valid provider batch (valid update followed by malformed record) must NOT mutate existing $10 unused balance.
+ failSecondRecord = true;
+ const failedSync = await adapter.syncDirectProvider(OWNER, { accountRef: 'acct-a' });
+ assert.equal(failedSync.ok, false);
+ assert.equal(failedSync.code, 'provider_invalid_response');
+ failSecondRecord = false;
+
+ // Provider batch with currency mismatch against registered entitlement is rejected without mutating state.
+ mismatchCurrency = true;
+ const currencyFail = await adapter.syncDirectProvider(OWNER, { accountRef: 'acct-a' });
+ assert.equal(currencyFail.ok, false);
+ assert.equal(currencyFail.code, 'provider_invalid_response');
+ mismatchCurrency = false;
+
+ const summary = await adapter.getSummary(OWNER);
+ assert.equal(summary.inAppPromotionalCredits[0].evidenceStatus, LYFT_EVIDENCE_STATUS.VERIFIED_UNUSED);
+ assert.equal(summary.inAppPromotionalCredits[0].remainingCents, 1000);
+ assert.ok(asyncTelemetryCalls > 0);
+});
