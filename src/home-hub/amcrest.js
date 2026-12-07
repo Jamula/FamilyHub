@@ -35,7 +35,7 @@ const VALID_STREAM_PROTOCOLS = new Set(AMCREST_STREAM_PROTOCOLS);
 const VALID_ROOMS = new Set(AMCREST_ROOMS);
 const VALID_ROLES = new Set(['owner', 'parent', 'child']);
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
-const EVENT_TYPE_PATTERN = /^[a-z0-9_:-]{1,48}$/;
+const EVENT_TYPE_PATTERN = /^[a-z][a-z0-9_-]{0,47}$/;
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$/;
 const FIRMWARE_PATTERN = /^(?=.{1,64}$)[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$/;
 const ZONE_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
@@ -702,9 +702,9 @@ export function createAmcrestLocalHub({
       emitAudit({ action: 'device.status', outcome: 'error', code: 'invalid_transport_response', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.STATUS, requestId: reqId });
       return Object.freeze({ ok: false, code: 'invalid_transport_response', error: 'Invalid camera status response', attempts });
      }
-     const observedAt = Number.isSafeInteger(value.observedAt) ? value.observedAt : currentTime();
      const nowMs = currentTime();
-     if (observedAt > nowMs + maxFutureSkewMs) {
+     const observedAt = value.observedAt === undefined ? nowMs : value.observedAt;
+     if (!Number.isSafeInteger(observedAt) || observedAt < 0 || observedAt > nowMs + maxFutureSkewMs) {
       emitAudit({ action: 'device.status', outcome: 'error', code: 'invalid_timestamp', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability: AMCREST_CAPABILITIES.STATUS, requestId: reqId });
       return Object.freeze({ ok: false, code: 'invalid_timestamp', error: 'Camera status timestamp is invalid', attempts });
      }
@@ -798,7 +798,7 @@ export function createAmcrestLocalHub({
      let droppedCount = 0;
      for (const item of value) {
       if (!isPlainObject(item) ||
-          typeof item.type !== 'string' || !EVENT_TYPE_PATTERN.test(item.type) ||
+          typeof item.type !== 'string' || !EVENT_TYPE_PATTERN.test(item.type) || HOST_LIKE_PATTERN.test(item.type) ||
           !Number.isSafeInteger(item.occurredAt) || item.occurredAt < 0 ||
           item.occurredAt > nowMs + maxFutureSkewMs) {
        droppedCount++;
@@ -1100,6 +1100,14 @@ export function createAmcrestLocalHub({
      retentionUntil = verifiedAt + maxAiConsentTtlMs;
      emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'consent_expired', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability });
      return Object.freeze({ ok: false, code: 'consent_expired', error: 'Per-use AI media consent expired before verification completed' });
+    }
+    const recheck = await checkAuthorized('media.ai_export', session, deviceId, capability);
+    if (!recheck.ok) {
+     return recheck.response;
+    }
+    if (recheck.member.id !== member.id) {
+     emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'unauthorized_member', memberId: recheck.member.id, memberRole: recheck.member.role, deviceId: device.id, room: device.room, capability });
+     return Object.freeze({ ok: false, code: 'unauthorized_member', error: 'Unauthorized member' });
     }
    } finally {
     usedConsentIds.set(consentId, retentionUntil);

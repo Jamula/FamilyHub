@@ -1514,6 +1514,7 @@ test('openLiveStream rejects supplied expired or invalid expiresAt and defaults 
   assert.equal(res.code, 'stream_expired');
  }
 
+ // Supplied non-integer expiresAt fails closed with invalid_transport_response.
  for (const invalid of ['soon', null, Number.NaN, BASE_TIME + 10.5]) {
   nextPayload = { streamId: 'stream-bad-exp', expiresAt: invalid };
   const res = await f.hub.openLiveStream('owner-sess', 'front-porch');
@@ -1532,4 +1533,138 @@ test('openLiveStream rejects supplied expired or invalid expiresAt and defaults 
    'device.live_stream:error:invalid_transport_response'
   ]
  );
+});
+
+test('rechecks member identity and authorization after AI consent verification and keeps consent burned on denial', async () => {
+ // 1. Owner approval revoked while verifyAiMediaConsent is pending.
+ let verifierCalls = 0;
+ let f;
+ f = createFixture({
+  verifyAiMediaConsent: async () => {
+   verifierCalls++;
+   f.approvedDevices.delete('front-porch');
+   return true;
+  }
+ });
+ const revokedApproval = await f.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-revoke-approval',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'signed'
+ });
+ assert.equal(revokedApproval.ok, false);
+ assert.equal(revokedApproval.code, 'device_unapproved');
+ assert.equal(verifierCalls, 1);
+
+ // Re-approving device still cannot replay the burned consentId.
+ f.approvedDevices.add('front-porch');
+ const replayRevoked = await f.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-revoke-approval',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'signed'
+ });
+ assert.equal(replayRevoked.ok, false);
+ assert.equal(replayRevoked.code, 'consent_replayed');
+ assert.equal(verifierCalls, 1);
+
+ // 2. Member identity changes for the session while verifyAiMediaConsent is pending.
+ let currentMember = { id: 'owner-1', role: 'owner' };
+ let identityCalls = 0;
+ const identityFix = createFixture({
+  resolveMember: async () => currentMember,
+  authorizeAccess: async () => true,
+  verifyDeviceApproval: async () => true,
+  verifyAiMediaConsent: async () => {
+   identityCalls++;
+   currentMember = { id: 'owner-2', role: 'owner' };
+   return true;
+  }
+ });
+ const changedIdentity = await identityFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-changed-member',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'signed'
+ });
+ assert.equal(changedIdentity.ok, false);
+ assert.equal(changedIdentity.code, 'unauthorized_member');
+ assert.equal(identityCalls, 1);
+ assert.equal(identityFix.audits.at(-1).code, 'unauthorized_member');
+
+ // Replaying the burned consentId fails as replayed even if member identity is restored.
+ currentMember = { id: 'owner-1', role: 'owner' };
+ const replayChanged = await identityFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-changed-member',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'signed'
+ });
+ assert.equal(replayChanged.ok, false);
+ assert.equal(replayChanged.code, 'consent_replayed');
+ assert.equal(identityCalls, 1);
+});
+
+test('getDeviceStatus defaults observedAt only when omitted and rejects malformed or negative timestamps', async () => {
+ let nextStatus = { online: true };
+ const f = createFixture({
+  transport: {
+   async getStatus() { return nextStatus; }
+  }
+ });
+
+ // Omitted observedAt defaults to current clock time.
+ const defaulted = await f.hub.getDeviceStatus('owner-sess', 'front-porch');
+ assert.equal(defaulted.ok, true);
+ assert.equal(defaulted.observedAt, BASE_TIME);
+ assert.equal(defaulted.freshness, 'fresh');
+
+ // Malformed or negative supplied observedAt fails closed with invalid_timestamp.
+ for (const badObservedAt of ['2026-12-06T00:00:00Z', null, Number.NaN, -1, BASE_TIME + 0.5]) {
+  nextStatus = { online: true, observedAt: badObservedAt };
+  const res = await f.hub.getDeviceStatus('owner-sess', 'front-porch');
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'invalid_timestamp');
+ }
+});
+
+test('getEvents drops IPv6 addresses and localhost in event type before constructing fallback eventId', async () => {
+ const f = createFixture({
+  transport: {
+   async getEvents() {
+    return [
+     { type: 'fd00:1234::10', occurredAt: BASE_TIME - 1_000, zone: 'porch' },
+     { type: '::1', occurredAt: BASE_TIME - 2_000, zone: 'porch' },
+     { type: 'localhost', occurredAt: BASE_TIME - 3_000, zone: 'porch' },
+     { type: 'motion_detected', occurredAt: BASE_TIME - 4_000, zone: 'porch' }
+    ];
+   }
+  }
+ });
+
+ const res = await f.hub.getEvents('owner-sess', 'front-porch');
+ assert.equal(res.ok, true);
+ assert.equal(res.droppedCount, 3);
+ assert.equal(res.events.length, 1);
+ assert.equal(res.events[0].type, 'motion_detected');
+ const serialized = JSON.stringify(res);
+ for (const forbidden of ['fd00:1234::10', '::1', 'localhost']) {
+  assert.equal(serialized.includes(forbidden), false, `events leaked ${forbidden}`);
+ }
 });
