@@ -294,6 +294,9 @@ function resolveActivities(items){
 function normalizeStatementEntry(raw,kind,maxAllowedMs){
  if(!raw||typeof raw!=='object'||Array.isArray(raw))return {status:'invalid'};
  const rawId=typeof raw.id==='string'&&SAFE_ID.test(raw.id)?raw.id:null;
+ const accountId=typeof raw.accountId==='string'&&SAFE_ID.test(raw.accountId)?raw.accountId:null;
+ const cardSlotId=typeof raw.cardSlotId==='string'&&SAFE_ID.test(raw.cardSlotId)?raw.cardSlotId:null;
+ const entitlementId=typeof raw.entitlementId==='string'&&SAFE_ID.test(raw.entitlementId)?raw.entitlementId:null;
  const terminal=raw.reversed===true||raw.status==='reversed'||raw.status==='pending_cancelled';
  if(!terminal&&(raw.pending===true||raw.status==='pending'))return {status:'excluded'};
  const postedAtMs=parseIsoMs(raw.postedAt??raw.occurredAt);
@@ -315,20 +318,18 @@ function normalizeStatementEntry(raw,kind,maxAllowedMs){
   if(terminal&&rawId){
    return {
     status:'ok',
-    value:Object.freeze({id:rawId,rawId,semanticKey:null,kind,terminal:true,cardSlotId:null,entitlementId:null})
+    value:Object.freeze({id:rawId,rawId,semanticKey:null,kind,terminal:true,accountId,cardSlotId,entitlementId})
    };
   }
   return {status:'invalid'};
  }
  const rawQualifyingMs=parseIsoMs(raw.qualifyingChargeAt??raw.chargePostedAt??(raw.postedAt&&raw.occurredAt?raw.occurredAt:null));
  const qualifyingChargeAtMs=rawQualifyingMs!==null&&rawQualifyingMs<=postedAtMs?rawQualifyingMs:null;
- const cardSlotId=typeof raw.cardSlotId==='string'&&SAFE_ID.test(raw.cardSlotId)?raw.cardSlotId:null;
- const entitlementId=typeof raw.entitlementId==='string'&&SAFE_ID.test(raw.entitlementId)?raw.entitlementId:null;
  const semanticKey=`${kind}:${product}:${postedAtMs}:${raw.amountCents}:${cardSlotId??''}:${currency}`;
  return {
   status:'ok',
   value:Object.freeze({
-   id:rawId??`${semanticKey}:${entitlementId??''}`,
+   id:rawId??`${semanticKey}:${accountId??''}:${entitlementId??''}`,
    rawId,
    semanticKey,
    kind,
@@ -339,39 +340,61 @@ function normalizeStatementEntry(raw,kind,maxAllowedMs){
    qualifyingChargeAtMs,
    amountCents:raw.amountCents,
    currency,
+   accountId,
    cardSlotId,
    entitlementId
   })
  };
 }
 
-function resolveStatementEntries(items){
- const cancelledIds=new Set();
- const semanticTerminals=[];
+function statementIdMatch(a,b){
+ return a.rawId!==null&&a.rawId===b.rawId&&identitiesCompatible(a,b);
+}
+
+function statementSemanticMatch(a,b){
+ if(!a.semanticKey||a.semanticKey!==b.semanticKey)return false;
+ if(!identitiesCompatible(a,b))return false;
+ return !(a.rawId&&b.rawId&&a.rawId!==b.rawId);
+}
+
+function canonicalizeStatementGroup(items){
+ const canonical=[];
  for(const item of items){
-  if(!item.terminal)continue;
-  if(item.rawId)cancelledIds.add(item.rawId);
-  if(item.semanticKey)semanticTerminals.push(item);
- }
- const seenIds=new Set();
- const seenSemantic=new Set();
- const out=[];
- for(const item of items){
-  if(item.terminal)continue;
-  if(item.rawId&&(cancelledIds.has(item.rawId)||seenIds.has(item.rawId)))continue;
-  if(semanticTerminals.some(t=>
-   t.semanticKey===item.semanticKey&&
-   (!t.entitlementId||!item.entitlementId||t.entitlementId===item.entitlementId)&&
-   !(t.rawId&&item.rawId&&t.rawId!==item.rawId)
-  ))continue;
-  if(!item.rawId){
-   const key=`${item.semanticKey}:${item.entitlementId??''}`;
-   if(seenSemantic.has(key))continue;
-   seenSemantic.add(key);
-  }else{
-   seenIds.add(item.rawId);
+  let matchIdx=canonical.findIndex(existing=>statementIdMatch(existing,item));
+  if(matchIdx===-1&&!item.rawId&&item.semanticKey){
+   matchIdx=canonical.findIndex(existing=>!existing.rawId&&statementSemanticMatch(existing,item));
   }
-  out.push(item);
+  if(matchIdx!==-1){
+   const existing=canonical[matchIdx];
+   canonical[matchIdx]=Object.freeze({
+    ...existing,
+    accountId:existing.accountId??item.accountId,
+    cardSlotId:existing.cardSlotId??item.cardSlotId,
+    entitlementId:existing.entitlementId??item.entitlementId
+   });
+   continue;
+  }
+  canonical.push(item);
+ }
+ return canonical;
+}
+
+function resolveStatementEntries(items){
+ const active=canonicalizeStatementGroup(items.filter(i=>!i.terminal));
+ const terminals=canonicalizeStatementGroup(items.filter(i=>i.terminal));
+ const cancelled=new Set();
+
+ for(const term of terminals){
+  let targetIdx=active.findIndex((entry,idx)=>!cancelled.has(idx)&&statementIdMatch(entry,term));
+  if(targetIdx===-1&&term.semanticKey){
+   targetIdx=active.findIndex((entry,idx)=>!cancelled.has(idx)&&statementSemanticMatch(entry,term));
+  }
+  if(targetIdx!==-1)cancelled.add(targetIdx);
+ }
+
+ const out=[];
+ for(let i=0;i<active.length;i++){
+  if(!cancelled.has(i))out.push(active[i]);
  }
  return out;
 }
@@ -624,8 +647,8 @@ function dedupeQualifyingCharges(statementCharges,receiptCharges){
    sc.currency===rcpt.currency&&
    sc.amountCents===rcpt.cardChargedCents&&
    identitiesCompatible(rcpt,sc)&&
-   ((rcpt.rawId&&sc.rawId&&rcpt.rawId===sc.rawId)||
-    (sc.postedAtMs>=rcpt.occurredAtMs-MAX_CLOCK_SKEW_MS&&sc.postedAtMs<=rcpt.occurredAtMs+7*DAY_MS))
+   sc.postedAtMs>=rcpt.occurredAtMs-MAX_CLOCK_SKEW_MS&&
+   sc.postedAtMs<=rcpt.occurredAtMs+7*DAY_MS
   );
   if(stmtIdx!==-1)matchedStmt.add(stmtIdx);
   totalQualifyingChargeCents+=rcpt.cardChargedCents;
@@ -1016,12 +1039,15 @@ export function createUberBenefitsAdapter({
 
    for(const ent of uberCashEntitlements){
     const expired=nowMs>=ent.expiresAtMs;
-    const explicitDirectGrants=(directExplicitGrantsById.get(ent.id)||[])
+    const windowExplicitDirectGrants=(directExplicitGrantsById.get(ent.id)||[])
      .filter(g=>g.currency===ent.currency&&isGrantWindowCompatible(g,ent));
+    const explicitDirectGrants=windowExplicitDirectGrants.filter(g=>g.expiresAtMs===null||g.expiresAtMs>nowMs);
+    const hasExpiredExplicitDirect=windowExplicitDirectGrants.length>0&&explicitDirectGrants.length===0;
     const hasExplicitDirect=explicitDirectGrants.length>0;
     const explicitDirectCents=hasExplicitDirect?explicitDirectGrants.reduce((s,g)=>s+g.amountCents,0):null;
     const directHasCurrencyMatch=directHasExpiringList&&(
      hasExplicitDirect
+     ||hasExpiredExplicitDirect
      ||directWalletCurrency===ent.currency
      ||directPooledGrants.some(g=>g.currency===ent.currency)
     );
@@ -1039,6 +1065,7 @@ export function createUberBenefitsAdapter({
 
     const directEligible=directHasCurrencyMatch&&!directBeforePeriod;
     const manualEligible=manualCurrencyMatches&&!manualBeforePeriod;
+    const manualHasExplicit=hasManualRedeemed||hasManualBalance||hasManualUnused;
     let activeSnapshotSource=null;
     let activeSnapshotMs=null;
     let confirmedBalanceAtSnapshot=null;
@@ -1050,15 +1077,21 @@ export function createUberBenefitsAdapter({
      }else if(directWalletObservedMs>manualObservedMs){
       activeSnapshotSource='direct';
       activeSnapshotMs=directWalletObservedMs;
-     }else{
-      const directExplicit=hasExplicitDirect?Math.min(ent.amountCents,explicitDirectCents):null;
+     }else if(hasExplicitDirect&&manualHasExplicit){
+      const directExplicit=Math.min(ent.amountCents,explicitDirectCents);
       const manualExplicit=hasManualRedeemed?0:(hasManualBalance?Math.min(ent.amountCents,explicitManualCents):null);
-      if(directExplicit!==null&&manualExplicit!==null&&directExplicit!==manualExplicit){
+      if((manualExplicit!==null&&directExplicit!==manualExplicit)||(hasManualUnused&&directExplicit===0)){
        snapshotConflict=true;
       }else{
        activeSnapshotSource='direct';
        activeSnapshotMs=directWalletObservedMs;
       }
+     }else if(manualHasExplicit&&!hasExplicitDirect&&!hasExpiredExplicitDirect){
+      activeSnapshotSource='manual';
+      activeSnapshotMs=manualObservedMs;
+     }else{
+      activeSnapshotSource='direct';
+      activeSnapshotMs=directWalletObservedMs;
      }
     }else if(directEligible){
      activeSnapshotSource='direct';
@@ -1084,6 +1117,7 @@ export function createUberBenefitsAdapter({
      ent,
      expired,
      hasExplicitDirect,
+     hasExpiredExplicitDirect,
      explicitDirectCents,
      directHasCurrencyMatch,
      directBeforePeriod,
@@ -1178,12 +1212,34 @@ export function createUberBenefitsAdapter({
       }
      }else{
       state.appliedAfterManual+=applied;
+      if(directWalletObservedMs!==null&&manualObservedMs===directWalletObservedMs&&(state.hasManualBalance||state.hasManualUnused)){
+       explicitDirectAppliedByActivity.set(act,(explicitDirectAppliedByActivity.get(act)||0)+applied);
+      }
      }
     }
    }
 
-   // Deduct unreserved post-direct debits from matching pooled direct grants (currency + window).
+   // Deduct unreserved post-direct debits and simultaneous manual-confirmed explicit shares
+   // from matching pooled direct grants so neither source double-counts the same pool.
    if(directHasExpiringList&&directWalletObservedMs!==null){
+    if(manualObservedMs===directWalletObservedMs){
+     for(const ent of uberCashEntitlements){
+      const state=uberCashStateById.get(ent.id);
+      if(state.activeSnapshotSource!=='manual'||state.expired||!state.manualWithinPeriod)continue;
+      let reserve=0;
+      if(state.hasManualBalance)reserve=Math.min(ent.amountCents,state.explicitManualCents);
+      else if(state.hasManualUnused)reserve=Math.max(0,ent.amountCents-state.preSnapshotRedeemedCents);
+      if(reserve<=0)continue;
+      for(const grant of directPooledGrants){
+       if(reserve<=0)break;
+       if(grant.remainingCents<=0||grant.currency!==ent.currency||!isGrantWindowCompatible(grant,ent))continue;
+       if(grant.expiresAtMs!==null&&grant.expiresAtMs<=nowMs)continue;
+       const take=Math.min(grant.remainingCents,reserve);
+       grant.remainingCents-=take;
+       reserve-=take;
+      }
+     }
+    }
     for(const act of allActivities){
      if(!act.reconcilesUberCash||act.occurredAtMs<=directWalletObservedMs)continue;
      let unreserved=act.uberCashCents-(explicitDirectAppliedByActivity.get(act)||0);
@@ -1276,6 +1332,8 @@ export function createUberBenefitsAdapter({
     }));
    };
 
+   const ambiguousCredits=new Set();
+
    const allocateStatementCreditsForPass=(pass)=>{
     for(const ent of statementEntitlements){
      const state=statementStateById.get(ent.id);
@@ -1300,6 +1358,10 @@ export function createUberBenefitsAdapter({
       if(pass==='pre'&&hasManualCap&&isPost)continue;
       if(pass==='post'&&!isPost)continue;
       if(passApplied>=passCap||state.redeemedCents>=ent.amountCents)break;
+      if(ambiguousCredits.has(credit)){
+       state.ambiguousLateCredit=true;
+       continue;
+      }
       const available=remainingStatementCreditByEntry.get(credit)||0;
       if(available<=0)continue;
       let limit=Math.min(available,passCap-passApplied,ent.amountCents-state.redeemedCents);
@@ -1307,6 +1369,7 @@ export function createUberBenefitsAdapter({
        const unreimbursed=Math.max(0,state.totalQualifyingChargeCents-state.statementCreditRedeemedCents);
        if(unreimbursed<=0)continue;
        if(hasCompetingLaterInPeriodCharge(credit,ent)){
+        ambiguousCredits.add(credit);
         state.ambiguousLateCredit=true;
         continue;
        }
@@ -1360,6 +1423,9 @@ export function createUberBenefitsAdapter({
      }else if(state.hasManualUnused){
       manualReservedTotal+=Math.max(0,ent.amountCents-state.preSnapshotRedeemedCents);
       reservedPostManualSpend+=state.appliedAfterManual;
+     }else if(state.activeSnapshotSource==='direct'&&state.hasExplicitDirect&&manualObservedMs===directWalletObservedMs){
+      manualReservedTotal+=Math.min(ent.amountCents,state.explicitDirectCents);
+      reservedPostManualSpend+=state.appliedAfterDirect;
      }
     }
     for(const [id,bal] of Object.entries(manualBalances)){
@@ -1379,6 +1445,7 @@ export function createUberBenefitsAdapter({
 
    const results=[];
    for(const ent of normalizedEntitlements){
+    const started=nowMs>=ent.periodStartMs;
     const expired=nowMs>=ent.expiresAtMs;
     const daysUntilExpiry=expired?0:Math.ceil((ent.expiresAtMs-nowMs)/DAY_MS);
 
@@ -1404,6 +1471,9 @@ export function createUberBenefitsAdapter({
       if(state.directBeforePeriod){
        status=BENEFIT_STATUSES.UNVERIFIED;
        reasons.push('direct_wallet_snapshot_before_period');
+      }else if(state.hasExpiredExplicitDirect){
+       status=BENEFIT_STATUSES.UNVERIFIED;
+       reasons.push('direct_wallet_grant_expired');
       }else if(state.hasExplicitDirect){
        const adjusted=Math.max(0,Math.min(ent.amountCents,state.explicitDirectCents)-state.appliedAfterDirect);
        if(adjusted===0){
@@ -1518,15 +1588,16 @@ export function createUberBenefitsAdapter({
       if(manualFresh)reasons.push('manual_currency_mismatch');
       if(manualResult.freshness.state==='stale')reasons.push('stale_manual_confirmation');
       if(directResult.walletFreshness.state==='stale')reasons.push('stale_direct_api');
-      if(receiptResult.freshness.state==='fresh'&&receiptResult.complete&&!hasUnverifiedFunding){
+      if(receiptResult.freshness.state==='fresh'&&receiptResult.complete&&!hasUnverifiedFunding&&started){
        status=BENEFIT_STATUSES.LIKELY_UNUSED;
        reasons.push('fresh_receipt_sync_no_full_redemption');
       }else{
+       if(!started)reasons.push('entitlement_not_started');
        if(hasUnverifiedFunding)reasons.push('unverified_order_funding');
        if(receiptResult.freshness.state==='stale')reasons.push('stale_receipt_sync');
        if(statementResult.status==='ok'){
         reasons.push('absent_card_charge_not_proof_of_unused');
-       }else if(!hasUnverifiedFunding){
+       }else if(!hasUnverifiedFunding&&started){
         reasons.push('insufficient_wallet_evidence');
        }
        status=BENEFIT_STATUSES.UNVERIFIED;
@@ -1565,6 +1636,18 @@ export function createUberBenefitsAdapter({
      const state=statementStateById.get(ent.id);
      const {reasons,evidence,matchingStatementCharges,totalQualifyingChargeCents,cardFundedOrders,partiallyWalletFundedOrders}=state;
      let {redeemedCents,statementCreditRedeemedCents}=state;
+     const {manualCurrencyMatches,manualBeforePeriod,manualWithinPeriod,hasManualRedeemed,hasManualExplicitBalance,appliedCreditsAfterManual}=state;
+     const adjustedManualBalance=hasManualExplicitBalance
+      ?Math.max(0,Math.min(ent.amountCents,manualBalances[ent.id])-appliedCreditsAfterManual)
+      :null;
+     const creditOnlyRemainingCents=ent.amountCents-redeemedCents;
+     let manualBalanceApplied=false;
+     if(adjustedManualBalance!==null&&!expired&&manualWithinPeriod&&adjustedManualBalance<creditOnlyRemainingCents){
+      redeemedCents=ent.amountCents-adjustedManualBalance;
+      statementCreditRedeemedCents=redeemedCents;
+      manualBalanceApplied=true;
+     }
+
      let pendingChargeCents=0;
      if(totalQualifyingChargeCents>statementCreditRedeemedCents){
       pendingChargeCents=Math.min(ent.amountCents-statementCreditRedeemedCents,totalQualifyingChargeCents-statementCreditRedeemedCents);
@@ -1578,10 +1661,6 @@ export function createUberBenefitsAdapter({
      );
 
      const remainingCents=ent.amountCents-redeemedCents;
-     const {manualCurrencyMatches,manualBeforePeriod,manualWithinPeriod,hasManualRedeemed,hasManualExplicitBalance,appliedCreditsAfterManual}=state;
-     const adjustedManualBalance=hasManualExplicitBalance
-      ?Math.max(0,Math.min(ent.amountCents,manualBalances[ent.id])-appliedCreditsAfterManual)
-      :null;
      const hasManualExplicitRef=manualFresh&&(manualRedeemedSet.has(ent.id)||manualUnusedSet.has(ent.id)||Object.hasOwn(manualBalances,ent.id));
      const membershipBillMatches=ent.kind===BENEFIT_KINDS.MEMBERSHIP_CREDIT&&
       directMembershipFresh&&
@@ -1592,9 +1671,10 @@ export function createUberBenefitsAdapter({
       membershipBilledAtMs<=ent.expiresAtMs&&
       (!membershipEntitlementId||membershipEntitlementId===ent.id)&&
       (!ent.cardSlotId||membershipCardSlotId===ent.cardSlotId||membershipEntitlementId===ent.id);
+     if(membershipBillMatches)membershipBillConsumed=true;
      let status;
 
-     if(remainingCents===0){
+     if(creditOnlyRemainingCents===0){
       status=BENEFIT_STATUSES.VERIFIED_REDEEMED;
       pendingChargeCents=0;
       reasons.push('statement_credit_posted');
@@ -1613,7 +1693,6 @@ export function createUberBenefitsAdapter({
       reasons.push('manual_balance_zero_confirmed');
       evidence.push(Object.freeze({source:'manual_confirmation',referenceId:manualResult.snapshot.confirmationId??'manual_latest',occurredAt:manualResult.freshness.observedAt,amountCents:0}));
      }else if(membershipBillMatches){
-      membershipBillConsumed=true;
       status=BENEFIT_STATUSES.UNVERIFIED;
       pendingChargeCents=Math.max(pendingChargeCents,Math.min(remainingCents,directResult.membership.billedAmountCents));
       reasons.push('membership_billed_credit_pending');
@@ -1622,6 +1701,9 @@ export function createUberBenefitsAdapter({
       status=BENEFIT_STATUSES.UNVERIFIED;
       reasons.push('charge_posted_credit_pending');
       if(state.ambiguousLateCredit)reasons.push('ambiguous_late_statement_credit');
+      if(manualBalanceApplied){
+       evidence.push(Object.freeze({source:'manual_confirmation',referenceId:manualResult.snapshot.confirmationId??'manual_latest',occurredAt:manualResult.freshness.observedAt,amountCents:adjustedManualBalance}));
+      }
       for(const ch of matchingStatementCharges){
        evidence.push(Object.freeze({source:'statement_charge',referenceId:ch.id,occurredAt:ch.postedAt,amountCents:ch.amountCents,fundingType:FUNDING_TYPES.CARD_FUNDED}));
       }
@@ -1631,10 +1713,6 @@ export function createUberBenefitsAdapter({
        reasons.push('expired_zero_balance_ambiguous');
       }else if(!expired&&manualWithinPeriod){
        status=BENEFIT_STATUSES.VERIFIED_UNUSED;
-       if(adjustedManualBalance<remainingCents){
-        redeemedCents=ent.amountCents-adjustedManualBalance;
-        statementCreditRedeemedCents=redeemedCents;
-       }
        reasons.push('manual_balance_confirmed');
       }else{
        status=BENEFIT_STATUSES.UNVERIFIED;
@@ -1650,12 +1728,13 @@ export function createUberBenefitsAdapter({
        status=BENEFIT_STATUSES.UNVERIFIED;
        reasons.push('manual_period_mismatch');
       }
-     }else if(statementResult.freshness.state==='fresh'&&statementResult.complete&&receiptResult.freshness.state==='fresh'&&receiptResult.complete&&!hasUnverifiedFunding){
+     }else if(statementResult.freshness.state==='fresh'&&statementResult.complete&&receiptResult.freshness.state==='fresh'&&receiptResult.complete&&!hasUnverifiedFunding&&started){
       if(hasManualExplicitRef&&!manualCurrencyMatches)reasons.push('manual_currency_mismatch');
       else if(hasManualExplicitRef&&manualBeforePeriod)reasons.push('manual_snapshot_before_period');
       status=BENEFIT_STATUSES.LIKELY_UNUSED;
       reasons.push('corroborated_fresh_statement_and_receipts_no_charge');
      }else{
+      if(!started)reasons.push('entitlement_not_started');
       if(hasUnverifiedFunding)reasons.push('unverified_order_funding');
       if(state.ambiguousLateCredit)reasons.push('ambiguous_late_statement_credit');
       if(hasManualExplicitRef&&!manualCurrencyMatches)reasons.push('manual_currency_mismatch');
@@ -1666,7 +1745,7 @@ export function createUberBenefitsAdapter({
       if(receiptResult.freshness.state==='stale')reasons.push('stale_receipt_sync');
       if(statementResult.status==='ok'){
        reasons.push('absent_card_charge_not_proof_of_unused');
-      }else if(!hasUnverifiedFunding){
+      }else if(!hasUnverifiedFunding&&started){
        reasons.push('insufficient_statement_evidence');
       }
       status=BENEFIT_STATUSES.UNVERIFIED;
