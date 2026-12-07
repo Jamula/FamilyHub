@@ -211,9 +211,13 @@ test('helper redaction, sanitization, business hours and dial handoff enforce sa
    verification: 9912345,
    rawCard: 4111111111111111n,
    safeCount: 42,
+   bySerial: {
+    'SYN-DYV11-44556': { warrantyEligible: true },
+    'SYN-DYV11-99999': { warrantyEligible: false }
+   },
    nested: ['check s/n DY12345', 42, true]
   },
-  ['MEM-123456', '9912345']
+  ['MEM-123456', '9912345', 'SYN-DYV11-44556', 'SYN-DYV11-99999']
  );
  assert.equal(clean.membership_id, '[REDACTED]');
  assert.equal(clean.payment_details, '[REDACTED]');
@@ -221,6 +225,12 @@ test('helper redaction, sanitization, business hours and dial handoff enforce sa
  assert.equal(clean.rawCard, '[REDACTED_PAYMENT]');
  assert.equal(clean.safeCount, 42);
  assert.equal(clean.note, 'Serial: [REDACTED] card [REDACTED_PAYMENT]');
+ assert.deepEqual(clean.bySerial, {
+  '[REDACTED]': { warrantyEligible: true },
+  '[REDACTED]_2': { warrantyEligible: false }
+ });
+ assert.ok(!JSON.stringify(clean).includes('SYN-DYV11-44556'));
+ assert.ok(!JSON.stringify(clean).includes('SYN-DYV11-99999'));
  assert.deepEqual(clean.nested, ['check s/n: [REDACTED]', 42, true]);
 
  // Business hours: Monday 10:00 PST is open; Monday 07:30 PST opens same day 09:00 PST; Saturday wraps to Monday.
@@ -1345,10 +1355,30 @@ test('isolates cached call and commitment receipts across verified owners and ha
  assert.equal(first.outcome.callId, 'call-1-[REDACTED]');
  assert.equal(first.outcome.facts.verification, '[REDACTED]');
 
- // Second verified owner submitting identical call request must NOT receive owner-1 cached outcome.
+ // Second verified owner submitting identical call request must NOT receive owner-1 cached outcome or audit log.
  const owner2Call = await f.workflow.executeCall('owner-2-session', callPayload);
  assert.equal(owner2Call.ok, false);
  assert.equal(owner2Call.code, 'approval_missing');
+
+ const owner1Audit = await f.workflow.getAuditLog('owner-session');
+ const owner2Audit = await f.workflow.getAuditLog('owner-2-session');
+ assert.equal(owner1Audit.ok, true);
+ assert.ok(owner1Audit.entries.length >= 2);
+ assert.ok(owner1Audit.entries.every(entry => entry.ownerId === 'owner-1'));
+ assert.equal(owner2Audit.ok, true);
+ assert.deepEqual(owner2Audit.entries, []);
+
+ // Owner-2 audit entries remain isolated to Owner-2.
+ assert.equal(
+  (await f.approveScope({ approvalId: 'appr-owner2-only' }, 'owner-2-session')).ok,
+  true
+ );
+ const owner2AuditAfter = await f.workflow.getAuditLog('owner-2-session');
+ assert.equal(owner2AuditAfter.entries.length, 1);
+ assert.equal(owner2AuditAfter.entries[0].ownerId, 'owner-2');
+ assert.equal(owner2AuditAfter.entries[0].approvalId, 'appr-owner2-only');
+ const owner1AuditAfter = await f.workflow.getAuditLog('owner-session');
+ assert.ok(owner1AuditAfter.entries.every(entry => entry.ownerId === 'owner-1'));
 
  // Owner-1 reusing same requestId with different sensitive value, shortcutName or businessHours conflicts.
  const diffSecret = await f.workflow.executeCall('owner-session', {
@@ -1494,15 +1524,30 @@ test('isolates cached call and commitment receipts across verified owners and ha
 });
 
 test('enforces completed source call, concurrent approval reservation and in-flight call capacity', async () => {
- // 1. handoff_ready source call cannot unlock commitment approval.
+ // 1. handoff_ready and failed responses are deeply frozen and cannot be mutated to unlock commitment approval.
  const handoffOnly = createFixture({
-  dispatch: async () => ({
-   callId: 'syn-handoff-1',
-   status: 'handoff_ready',
-   summary: 'Dial link prepared; call not yet placed.'
-  })
+  dispatch: async (payload, n) =>
+   n === 1
+    ? {
+       callId: 'syn-handoff-1',
+       status: 'handoff_ready',
+       summary: 'Dial link prepared; call not yet placed.',
+       facts: { bySerial: { 'SYN-DYV11-44556': { warrantyEligible: true } } }
+      }
+    : {
+       callId: 'syn-fail-2',
+       status: 'no_answer',
+       summary: 'No answer.'
+      }
  });
- assert.equal((await handoffOnly.approveScope()).ok, true);
+ assert.equal(
+  (
+   await handoffOnly.approveScope({
+    allowedSensitiveFields: ['serial_number']
+   })
+  ).ok,
+  true
+ );
  const prepared = await handoffOnly.workflow.executeCall('owner-session', {
   requestId: 'req-1',
   approvalId: 'appr-1',
@@ -1511,11 +1556,39 @@ test('enforces completed source call, concurrent approval reservation and in-fli
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
   brief: DEFAULT_PCC_SCOPE,
-  discloseAiIdentity: true
+  discloseAiIdentity: true,
+  sensitiveValues: { serial_number: 'SYN-DYV11-44556' }
  });
  assert.equal(prepared.ok, true);
  assert.equal(prepared.outcome.status, 'handoff_ready');
+ assert.ok(!JSON.stringify(prepared.outcome.facts).includes('SYN-DYV11-44556'));
+ assert.deepEqual(prepared.outcome.facts.bySerial, { '[REDACTED]': { warrantyEligible: true } });
+ assert.throws(() => {
+  prepared.outcome = { status: 'completed' };
+ }, TypeError);
+ assert.throws(() => {
+  prepared.outcome.status = 'completed';
+ }, TypeError);
  assert.equal((await handoffOnly.approveCommit({ sourceCallRequestId: 'req-1' })).code, 'source_call_not_found');
+
+ const failed = await handoffOnly.workflow.executeCall('owner-session', {
+  requestId: 'req-2',
+  approvalId: 'appr-1',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: DEFAULT_PCC_SCOPE,
+  discloseAiIdentity: true
+ });
+ assert.equal(failed.ok, false);
+ assert.throws(() => {
+  failed.ok = true;
+ }, TypeError);
+ assert.throws(() => {
+  failed.outcome = { status: 'completed' };
+ }, TypeError);
+ assert.equal((await handoffOnly.approveCommit({ sourceCallRequestId: 'req-2' })).code, 'source_call_not_found');
 
  // 2. Concurrent approveCommitment and approveCallScope cannot overwrite or collide across maps.
  const verifyResolvers = [];

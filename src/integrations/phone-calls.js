@@ -143,13 +143,28 @@ export function sanitizePayload(value, extraSecrets = []) {
  if (isPlainObject(value)) {
   const clean = {};
   for (const [key, entry] of Object.entries(value)) {
+   const redactedKey = redactSensitiveText(key, extraSecrets);
+   let targetKey = redactedKey;
+   if (Object.hasOwn(clean, targetKey)) {
+    let suffix = 2;
+    while (Object.hasOwn(clean, `${redactedKey}_${suffix}`)) suffix++;
+    targetKey = `${redactedKey}_${suffix}`;
+   }
    if (BLOCKED_SENSITIVE_FIELDS.has(key) || APPROVABLE_SENSITIVE_FIELDS.has(key)) {
-    clean[key] = '[REDACTED]';
+    clean[targetKey] = '[REDACTED]';
    } else {
-    clean[key] = sanitizePayload(entry, extraSecrets);
+    clean[targetKey] = sanitizePayload(entry, extraSecrets);
    }
   }
   return clean;
+ }
+ return value;
+}
+
+function deepFreeze(value) {
+ if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+  Object.freeze(value);
+  for (const entry of Object.values(value)) deepFreeze(entry);
  }
  return value;
 }
@@ -350,7 +365,7 @@ export function createOutboundCallWorkflow({
  const inFlightCalls = new Set();
  const commitmentReceipts = new Map();
  const inFlightCommitments = new Set();
- const auditLog = [];
+ const auditLogs = new Map();
 
  async function requireOwner(session) {
   try {
@@ -364,9 +379,14 @@ export function createOutboundCallWorkflow({
   }
  }
 
- function recordAudit(entry, secrets = []) {
-  if (auditLog.length >= maxRequests * 4) auditLog.shift();
-  auditLog.push(Object.freeze({ ...sanitizePayload(entry, secrets), recordedAt: now() }));
+ function recordAudit(ownerId, entry, secrets = []) {
+  let entries = auditLogs.get(ownerId);
+  if (!entries) {
+   entries = [];
+   auditLogs.set(ownerId, entries);
+  }
+  if (entries.length >= maxRequests * 4) entries.shift();
+  entries.push(deepFreeze({ ...sanitizePayload(entry, secrets), ownerId, recordedAt: now() }));
  }
 
  return Object.freeze({
@@ -545,16 +565,15 @@ export function createOutboundCallWorkflow({
      createdAt: timestamp
     };
     approvals.set(approvalId, record);
-    recordAudit({
+    recordAudit(actor.id, {
      event: 'call_scope_approved',
      approvalId,
-     ownerId: actor.id,
      destinationName: record.destinationName,
      useCase,
      mode,
      recordingEnabled: recordingPolicy.enabled
     });
-    return { ok: true, approval: exactDetails };
+    return Object.freeze({ ok: true, approval: exactDetails });
    } finally {
     pendingApprovalIds.delete(approvalId);
    }
@@ -627,7 +646,7 @@ export function createOutboundCallWorkflow({
    const secrets = collectSecrets(sensitiveValues);
 
    if (requestedCommitments.length > 0) {
-    recordAudit({ event: 'commitment_blocked_in_call', requestId, useCase, count: requestedCommitments.length }, secrets);
+    recordAudit(actor.id, { event: 'commitment_blocked_in_call', requestId, useCase, count: requestedCommitments.length }, secrets);
     return {
      ok: false,
      code: 'commitment_requires_separate_approval',
@@ -712,7 +731,7 @@ export function createOutboundCallWorkflow({
       error: 'Request ID already used for a different call request.'
      };
     }
-    return { ...existing.response, idempotentReplay: true };
+    return Object.freeze({ ...existing.response, idempotentReplay: true });
    }
    if (callReceipts.size + inFlightCalls.size >= maxRequests) {
     return { ok: false, code: 'capacity_exceeded', error: 'Call request capacity limit reached.' };
@@ -789,11 +808,11 @@ export function createOutboundCallWorkflow({
      if (callReceipts.size + inFlightCalls.size >= maxRequests) {
       return { ok: false, code: 'capacity_exceeded', error: 'Call request capacity limit reached.' };
      }
-     const closedResponse = {
+     const closedResponse = deepFreeze({
       ok: false,
       code: 'closed_hours',
       error: 'Destination is currently outside business hours; no call was placed.',
-      outcome: Object.freeze({
+      outcome: {
        requestId,
        status: 'closed_hours',
        destinationName: safeDestinationName,
@@ -804,7 +823,7 @@ export function createOutboundCallWorkflow({
        disclosureApplied: false,
        recordingApplied: false,
        summary: `${safeDestinationName} is currently closed.${hoursCheck.nextOpenAt ? ` Next open window: ${hoursCheck.nextOpenAt}.` : ''}`,
-       followUpActions: Object.freeze([
+       followUpActions: [
         {
          action: 'schedule_retry_at_open',
          reason: hoursCheck.nextOpenAt
@@ -817,11 +836,18 @@ export function createOutboundCallWorkflow({
          reason: USE_CASE_ALTERNATIVES[useCase][0],
          requiresOwnerApproval: false
         }
-       ])
-      })
-     };
-     callReceipts.set(receiptKey, { ownerId: actor.id, fingerprint, response: closedResponse });
-     recordAudit({ event: 'call_blocked_closed_hours', requestId, approvalId, useCase, nextOpenAt: hoursCheck.nextOpenAt }, secrets);
+       ]
+      }
+     });
+     callReceipts.set(
+      receiptKey,
+      Object.freeze({ ownerId: actor.id, fingerprint, completed: false, response: closedResponse })
+     );
+     recordAudit(
+      actor.id,
+      { event: 'call_blocked_closed_hours', requestId, approvalId, useCase, nextOpenAt: hoursCheck.nextOpenAt },
+      secrets
+     );
      return closedResponse;
     }
    }
@@ -888,11 +914,11 @@ export function createOutboundCallWorkflow({
     }
 
     if (FAILED_PROVIDER_STATUSES.has(providerResult.status)) {
-     const failedResponse = {
+     const failedResponse = deepFreeze({
       ok: false,
       code: 'call_failed',
       error: `Synthetic call did not complete (${providerResult.status}). Do not auto-retry.`,
-      outcome: Object.freeze({
+      outcome: {
        requestId,
        callId:
         typeof providerResult.callId === 'string'
@@ -911,7 +937,7 @@ export function createOutboundCallWorkflow({
          : `Call ended with status: ${providerResult.status}.`,
         secrets
        ),
-       followUpActions: Object.freeze([
+       followUpActions: [
         {
          action: 'manual_retry_decision',
          reason: `Call ended with ${providerResult.status}; confirm with owner before trying again.`,
@@ -922,11 +948,14 @@ export function createOutboundCallWorkflow({
          reason: USE_CASE_ALTERNATIVES[useCase][0],
          requiresOwnerApproval: false
         }
-       ])
-      })
-     };
-     callReceipts.set(receiptKey, { ownerId: actor.id, fingerprint, response: failedResponse });
-     recordAudit({ event: 'call_failed', requestId, approvalId, status: providerResult.status, useCase }, secrets);
+       ]
+      }
+     });
+     callReceipts.set(
+      receiptKey,
+      Object.freeze({ ownerId: actor.id, fingerprint, completed: false, response: failedResponse })
+     );
+     recordAudit(actor.id, { event: 'call_failed', requestId, approvalId, status: providerResult.status, useCase }, secrets);
      return failedResponse;
     }
 
@@ -948,7 +977,8 @@ export function createOutboundCallWorkflow({
       ? redactSensitiveText(providerResult.callId, secrets)
       : `syn-${requestId}`;
 
-    const outcome = Object.freeze({
+    const isCompleted = providerResult.status === 'completed';
+    const outcome = deepFreeze({
      requestId,
      callId: safeCallId,
      status: providerResult.status,
@@ -968,15 +998,19 @@ export function createOutboundCallWorkflow({
      ),
      facts: sanitizePayload(isPlainObject(providerResult.facts) ? providerResult.facts : {}, secrets),
      pendingApproval,
-     followUpActions: Object.freeze(rawFollowUps)
+     followUpActions: rawFollowUps
     });
 
-    const response = { ok: true, outcome };
-    callReceipts.set(receiptKey, { ownerId: actor.id, fingerprint, response });
-    if (outcome.status === 'completed' && secrets.length > 0) {
+    const response = deepFreeze({ ok: true, outcome });
+    callReceipts.set(
+     receiptKey,
+     Object.freeze({ ownerId: actor.id, fingerprint, completed: isCompleted, response })
+    );
+    if (isCompleted && secrets.length > 0) {
      callSecrets.set(receiptKey, Object.freeze([...secrets]));
     }
     recordAudit(
+     actor.id,
      {
       event: 'call_completed',
       requestId,
@@ -995,11 +1029,11 @@ export function createOutboundCallWorkflow({
    } catch (err) {
     const isTimeout = err?.code === 'ETIMEDOUT' || /timeout|timed out/i.test(String(err?.message || ''));
     const status = isTimeout ? 'uncertain' : 'failed';
-    const errorResponse = {
+    const errorResponse = deepFreeze({
      ok: false,
      code: 'call_failed',
      error: 'Call handoff provider failed or timed out. Do not retry automatically.',
-     outcome: Object.freeze({
+     outcome: {
       requestId,
       callId: null,
       status,
@@ -1012,17 +1046,20 @@ export function createOutboundCallWorkflow({
       summary: isTimeout
        ? 'Call provider timed out; check device call log before retrying.'
        : 'Call provider rejected or failed to execute handoff.',
-      followUpActions: Object.freeze([
+      followUpActions: [
        {
         action: 'verify_device_call_log',
         reason: 'Confirm whether the call started on iPhone before taking further action.',
         requiresOwnerApproval: true
        }
-      ])
-     })
-    };
-    callReceipts.set(receiptKey, { ownerId: actor.id, fingerprint, response: errorResponse });
-    recordAudit({ event: 'call_provider_error', requestId, approvalId, status, useCase }, secrets);
+      ]
+     }
+    });
+    callReceipts.set(
+     receiptKey,
+     Object.freeze({ ownerId: actor.id, fingerprint, completed: false, response: errorResponse })
+    );
+    recordAudit(actor.id, { event: 'call_provider_error', requestId, approvalId, status, useCase }, secrets);
     return errorResponse;
    } finally {
     inFlightCalls.delete(receiptKey);
@@ -1069,12 +1106,7 @@ export function createOutboundCallWorkflow({
 
    const sourceKey = `${actor.id}:${sourceCallRequestId}`;
    const sourceCall = callReceipts.get(sourceKey);
-   if (
-    !sourceCall ||
-    sourceCall.ownerId !== actor.id ||
-    sourceCall.response.ok !== true ||
-    sourceCall.response.outcome?.status !== 'completed'
-   ) {
+   if (!sourceCall || sourceCall.ownerId !== actor.id || sourceCall.completed !== true) {
     return {
      ok: false,
      code: 'source_call_not_found',
@@ -1131,6 +1163,7 @@ export function createOutboundCallWorkflow({
      usedByRequestId: null
     });
     recordAudit(
+     actor.id,
      {
       event: 'commitment_approved',
       commitmentApprovalId,
@@ -1140,7 +1173,7 @@ export function createOutboundCallWorkflow({
      },
      sourceSecrets
     );
-    return { ok: true, approval: exactDetails };
+    return Object.freeze({ ok: true, approval: exactDetails });
    } finally {
     pendingCommitmentApprovalIds.delete(commitmentApprovalId);
    }
@@ -1198,7 +1231,7 @@ export function createOutboundCallWorkflow({
     if (existing.fingerprint !== fingerprint) {
      return { ok: false, code: 'idempotency_conflict', error: 'Request ID already used for another commitment.' };
     }
-    return { ...existing.response, idempotentReplay: true };
+    return Object.freeze({ ...existing.response, idempotentReplay: true });
    }
    if (commitmentReceipts.size + inFlightCommitments.size >= maxRequests) {
     return { ok: false, code: 'capacity_exceeded', error: 'Commitment request capacity limit reached.' };
@@ -1251,9 +1284,9 @@ export function createOutboundCallWorkflow({
     if (!isPlainObject(providerResult) || providerResult.status !== 'committed') {
      throw Error('Commitment rejected');
     }
-    const response = {
+    const response = deepFreeze({
      ok: true,
-     commitment: Object.freeze({
+     commitment: {
       requestId,
       commitmentApprovalId,
       commitmentType,
@@ -1264,22 +1297,24 @@ export function createOutboundCallWorkflow({
        sourceSecrets
       ),
       summary: redactSensitiveText(String(providerResult.summary || approval.summary), sourceSecrets)
-     })
-    };
-    commitmentReceipts.set(commitKey, { ownerId: actor.id, fingerprint, response });
+     }
+    });
+    commitmentReceipts.set(commitKey, Object.freeze({ ownerId: actor.id, fingerprint, response }));
     recordAudit(
+     actor.id,
      { event: 'commitment_executed', requestId, commitmentApprovalId, commitmentType, amountCents },
      sourceSecrets
     );
     return response;
    } catch {
-    const errorResponse = {
+    const errorResponse = deepFreeze({
      ok: false,
      code: 'commitment_uncertain',
      error: 'Commitment result uncertain or rejected. Do not retry automatically; verify directly first.'
-    };
-    commitmentReceipts.set(commitKey, { ownerId: actor.id, fingerprint, response: errorResponse });
+    });
+    commitmentReceipts.set(commitKey, Object.freeze({ ownerId: actor.id, fingerprint, response: errorResponse }));
     recordAudit(
+     actor.id,
      { event: 'commitment_failed', requestId, commitmentApprovalId, commitmentType },
      sourceSecrets
     );
@@ -1300,14 +1335,14 @@ export function createOutboundCallWorkflow({
     return { ok: false, code: 'not_found', error: 'Active approval not found.' };
    }
    target.revoked = true;
-   recordAudit({ event: 'approval_revoked', approvalId, ownerId: actor.id });
+   recordAudit(actor.id, { event: 'approval_revoked', approvalId });
    return { ok: true };
   },
 
   async getAuditLog(session) {
    const actor = await requireOwner(session);
    if (!actor) return { ok: false, code: 'unauthorized', error: 'Verified owner authorization is required.' };
-   return { ok: true, entries: Object.freeze([...auditLog]) };
+   return { ok: true, entries: Object.freeze([...(auditLogs.get(actor.id) || [])]) };
   }
  });
 }
