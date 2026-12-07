@@ -33,6 +33,9 @@ const SENSITIVE_KEY_PATTERN=/(?:card|cvv|cvc|pass(?:word)?|secret|token|auth(?:o
 const CARD_DIGITS_PATTERN=/(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g;
 const BEARER_PATTERN=/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const EARTH_RADIUS_METERS=6371000;
+const TIMESTAMP_KEYS=new Set(['timestamp','parkedAt','startedAt','expiresAt','receivedAt']);
+const MAX_PARKING_COST_CENTS=1000000;
+const TOTAL_AMOUNT_PATTERN=/\b(?:total(?:\s+(?:paid|amount|charge|cost))?|amount\s+paid|paid)\s*[:=]?\s*(?:(USD|CAD|GBP|EUR|CHF)\s*)?([$£€])?\s*(\d{1,5}\.\d{2})(?![\d.])(?:\s*(USD|CAD|GBP|EUR|CHF)\b)?/gi;
 
 const isPlainObject=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
 
@@ -51,6 +54,14 @@ function isCardLike(match){
  return digits.length>=15&&digits.length<=19||digits.length>=13&&digits.length<=14&&passesLuhn(digits);
 }
 
+function isSensitiveNumber(value,key=''){
+ if(typeof value!=='number'||!Number.isFinite(value)||!Number.isInteger(value))return false;
+ const digits=String(Math.trunc(Math.abs(value)));
+ if(digits.length>=15&&digits.length<=19)return true;
+ if(TIMESTAMP_KEYS.has(key))return false;
+ return digits.length>=13&&digits.length<=14&&passesLuhn(digits);
+}
+
 function redactSecrets(value){
  if(typeof value!=='string')return '';
  return value
@@ -62,18 +73,19 @@ function sanitizeText(value){
  return redactSecrets(value).slice(0,240);
 }
 
-function containsSensitiveData(value,depth=0){
+function containsSensitiveData(value,depth=0,key=''){
  if(depth>5||value===null||value===undefined)return false;
+ if(typeof value==='number')return isSensitiveNumber(value,key);
  if(typeof value==='string'){
   for(const match of value.matchAll(CARD_DIGITS_PATTERN))if(isCardLike(match[0]))return true;
   BEARER_PATTERN.lastIndex=0;
   return BEARER_PATTERN.test(value);
  }
- if(Array.isArray(value))return value.some(item=>containsSensitiveData(item,depth+1));
+ if(Array.isArray(value))return value.some(item=>containsSensitiveData(item,depth+1,key));
  if(typeof value==='object'){
-  for(const [key,entry] of Object.entries(value)){
-   if(SENSITIVE_KEY_PATTERN.test(key))return true;
-   if(containsSensitiveData(entry,depth+1))return true;
+  for(const [entryKey,entry] of Object.entries(value)){
+   if(SENSITIVE_KEY_PATTERN.test(entryKey))return true;
+   if(containsSensitiveData(entry,depth+1,entryKey))return true;
   }
  }
  return false;
@@ -99,7 +111,7 @@ export function sanitizeAuditEntry(entry){
   if(SENSITIVE_KEY_PATTERN.test(key))continue;
   if(value===undefined||value===null)continue;
   if(typeof value==='string')clean[key]=sanitizeText(value);
-  else if(typeof value==='number'&&Number.isFinite(value))clean[key]=value;
+  else if(typeof value==='number'&&Number.isFinite(value))clean[key]=isSensitiveNumber(value,key)?'[REDACTED_CARD]':value;
   else if(typeof value==='boolean')clean[key]=value;
  }
  return Object.freeze(clean);
@@ -192,7 +204,7 @@ export function buildExpirationReminders(session,{leadMinutes=[15,5],room='paren
   const due=session.expiresAt-minutes*60000;
   if(due<=now)continue;
   items.push(Object.freeze({
-   id:`paybyphone:${session.sessionId}:${minutes}m`,
+   id:`paybyphone:${session.sessionId}:${session.expiresAt}:${minutes}m`,
    room,
    sessionId:session.sessionId,
    zoneCode:session.zoneCode,
@@ -249,6 +261,7 @@ export function createPayByPhoneAssistant({
  const confirmations=new Map();
  const idempotencyStore=new Map();
  const sessions=new Map();
+ const inFlightSessionExtensions=new Set();
  const auditLog=[];
 
  async function emitAudit(entry){
@@ -315,26 +328,24 @@ export function createPayByPhoneAssistant({
     await emitAudit({action:'tesla_zone_suggest',memberId:auth.member.id,outcome:'rejected',reason:'invalid_location'});
     return {ok:false,code:'invalid_location',error:'Valid Tesla vehicle ID, coordinates, and parked timestamp are required.'};
    }
-   if(location.shiftState!==undefined&&location.shiftState!=='P'){
+   if(location.shiftState!=='P'){
     await emitAudit({action:'tesla_zone_suggest',memberId:auth.member.id,vehicleId:location.vehicleId,outcome:'rejected',reason:'vehicle_not_parked'});
-    return {ok:false,code:'vehicle_not_parked',error:'Vehicle must be in Park before suggesting parking zones.'};
+    return {ok:false,code:'vehicle_not_parked',error:'Vehicle must explicitly report Park (P) before suggesting parking zones.'};
    }
    const currentTime=now();
    if(location.parkedAt>currentTime+60000||currentTime-location.parkedAt>maxTeslaLocationAgeMs){
     await emitAudit({action:'tesla_zone_suggest',memberId:auth.member.id,vehicleId:location.vehicleId,outcome:'rejected',reason:'location_stale'});
     return {ok:false,code:'location_stale',error:'Parked location snapshot is stale; verify the posted zone sign manually.'};
    }
-   let lowAccuracyWarning=false;
-   if(location.accuracyMeters!==undefined){
-    if(typeof location.accuracyMeters!=='number'||!Number.isFinite(location.accuracyMeters)||location.accuracyMeters<=0){
-     return {ok:false,code:'invalid_location',error:'GPS accuracy must be a positive number.'};
-    }
-    if(location.accuracyMeters>250){
-     await emitAudit({action:'tesla_zone_suggest',memberId:auth.member.id,vehicleId:location.vehicleId,outcome:'rejected',reason:'location_inaccurate'});
-     return {ok:false,code:'location_inaccurate',error:'GPS accuracy is too low for zone suggestions; read the posted parking sign.'};
-    }
-    lowAccuracyWarning=location.accuracyMeters>100;
+   if(typeof location.accuracyMeters!=='number'||!Number.isFinite(location.accuracyMeters)||location.accuracyMeters<=0){
+    await emitAudit({action:'tesla_zone_suggest',memberId:auth.member.id,vehicleId:location.vehicleId,outcome:'rejected',reason:'invalid_location'});
+    return {ok:false,code:'invalid_location',error:'Valid positive GPS accuracyMeters is required for zone suggestions.'};
    }
+   if(location.accuracyMeters>250){
+    await emitAudit({action:'tesla_zone_suggest',memberId:auth.member.id,vehicleId:location.vehicleId,outcome:'rejected',reason:'location_inaccurate'});
+    return {ok:false,code:'location_inaccurate',error:'GPS accuracy is too low for zone suggestions; read the posted parking sign.'};
+   }
+   const lowAccuracyWarning=location.accuracyMeters>100;
    const vehicle=vehicleMap.get(location.vehicleId);
    const candidates=[];
    for(const zone of zoneMap.values()){
@@ -397,6 +408,7 @@ export function createPayByPhoneAssistant({
    }
    const currentTime=now();
    let sessionId=null;
+   let existingSession=null;
    if(request.operation==='extend'){
     if(!zone.allowExtend){
      await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,zoneCode:zone.code,outcome:'rejected',reason:'extension_not_allowed'});
@@ -420,6 +432,7 @@ export function createPayByPhoneAssistant({
      return {ok:false,code:'max_stay_exceeded',error:`Extension exceeds the ${zone.maxStayMinutes}-minute maximum stay for zone ${zone.code}.`};
     }
     sessionId=existing.sessionId;
+    existingSession=existing;
    }
 
    let totalCostCents=Math.ceil((request.durationMinutes/60)*zone.ratePerHourCents)+zone.serviceFeeCents;
@@ -427,7 +440,7 @@ export function createPayByPhoneAssistant({
    if(provider?.supportsDirectPayment&&typeof provider.quote==='function'){
     try{
      const quoted=await provider.quote({operation:request.operation,zoneCode:zone.code,vehicleId:vehicle.id,durationMinutes:request.durationMinutes,sessionId});
-     if(!isPlainObject(quoted)||!Number.isSafeInteger(quoted.totalCostCents)||quoted.totalCostCents<0||typeof quoted.currency!=='string'||!CURRENCY_PATTERN.test(quoted.currency)){
+     if(!isPlainObject(quoted)||!Number.isSafeInteger(quoted.totalCostCents)||quoted.totalCostCents<0||quoted.totalCostCents>MAX_PARKING_COST_CENTS||typeof quoted.currency!=='string'||!CURRENCY_PATTERN.test(quoted.currency)){
       throw Error('invalid quote');
      }
      totalCostCents=quoted.totalCostCents;
@@ -436,6 +449,10 @@ export function createPayByPhoneAssistant({
      await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,zoneCode:zone.code,outcome:'failed',reason:'quote_unavailable'});
      return {ok:false,code:'quote_unavailable',error:'Unable to retrieve a verified parking cost quote from PayByPhone.',handoff:buildHandoff({zone,vehicle,durationMinutes:request.durationMinutes,operation:request.operation,totalCostCents,currency})};
     }
+   }
+   if(existingSession&&currency!==existingSession.currency){
+    await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,sessionId:existingSession.sessionId,zoneCode:zone.code,outcome:'rejected',reason:'currency_mismatch'});
+    return {ok:false,code:'currency_mismatch',error:`Extension currency (${currency}) does not match the active session currency (${existingSession.currency}).`};
    }
 
    const canonicalPayload=Object.freeze({
@@ -565,6 +582,18 @@ export function createPayByPhoneAssistant({
      await emitAudit({action:'execute_parking',memberId:auth.member.id,sessionId:pending.payload.sessionId,outcome:'rejected',reason:'session_expired'});
      return {ok:false,code:'session_expired',error:'Parking session expired before extension could be executed.'};
     }
+    if(inFlightSessionExtensions.has(targetSession.sessionId)){
+     await emitAudit({action:'execute_parking',memberId:auth.member.id,sessionId:targetSession.sessionId,outcome:'rejected',reason:'extension_in_progress'});
+     return {ok:false,code:'extension_in_progress',error:'Another extension for this parking session is already in progress.'};
+    }
+    if(targetSession.totalMinutes+pending.payload.durationMinutes>zone.maxStayMinutes){
+     await emitAudit({action:'execute_parking',memberId:auth.member.id,sessionId:targetSession.sessionId,outcome:'rejected',reason:'max_stay_exceeded'});
+     return {ok:false,code:'max_stay_exceeded',error:`Extension exceeds the ${zone.maxStayMinutes}-minute maximum stay for zone ${zone.code}.`};
+    }
+    if(targetSession.currency!==pending.payload.currency){
+     await emitAudit({action:'execute_parking',memberId:auth.member.id,sessionId:targetSession.sessionId,outcome:'rejected',reason:'currency_mismatch'});
+     return {ok:false,code:'currency_mismatch',error:'Extension currency does not match the active parking session.'};
+    }
    }
 
    const handoff=buildHandoff({
@@ -602,6 +631,7 @@ export function createPayByPhoneAssistant({
     return result;
    }
 
+   if(targetSession)inFlightSessionExtensions.add(targetSession.sessionId);
    let resolveInFlight;
    const inFlightPromise=new Promise(resolve=>{resolveInFlight=resolve;});
    idempotencyStore.set(key,{status:'in_flight',memberId:auth.member.id,digest:pending.digest,promise:inFlightPromise});
@@ -632,14 +662,16 @@ export function createPayByPhoneAssistant({
      });
     }
     const afterTime=now();
+    const minExpectedExpiry=pending.payload.operation==='extend'?Math.max(afterTime,targetSession.expiresAt):afterTime;
     if(!isPlainObject(providerResponse)||typeof providerResponse.providerSessionId!=='string'||!ID_PATTERN.test(providerResponse.providerSessionId)||
-       !Number.isSafeInteger(providerResponse.expiresAt)||providerResponse.expiresAt<=afterTime){
+       !Number.isSafeInteger(providerResponse.expiresAt)||providerResponse.expiresAt<=minExpectedExpiry){
      const invalidErr=Error('Provider returned an invalid session confirmation');
      invalidErr.uncertain=true;
      throw invalidErr;
     }
 
     let updatedSession;
+    let cancelledReminderIds=Object.freeze([]);
     if(pending.payload.operation==='start'){
      const sessionId=crypto.randomUUID();
      updatedSession={
@@ -659,6 +691,7 @@ export function createPayByPhoneAssistant({
      };
      sessions.set(sessionId,updatedSession);
     }else{
+     cancelledReminderIds=Object.freeze(buildExpirationReminders(targetSession,{now:afterTime}).map(item=>item.id));
      updatedSession={
       ...targetSession,
       providerSessionId:providerResponse.providerSessionId,
@@ -677,7 +710,8 @@ export function createPayByPhoneAssistant({
      duplicate:false,
      directPaymentSupported:true,
      session:sessionView,
-     reminders
+     reminders,
+     ...(pending.payload.operation==='extend'?{cancelledReminderIds}:{})
     });
     idempotencyStore.set(key,{status:'succeeded',memberId:auth.member.id,digest:pending.digest,result});
     await emitAudit({
@@ -721,6 +755,8 @@ export function createPayByPhoneAssistant({
     });
     resolveInFlight(failureResult);
     return failureResult;
+   }finally{
+    if(targetSession)inFlightSessionExtensions.delete(targetSession.sessionId);
    }
   },
 
@@ -745,8 +781,11 @@ export function createPayByPhoneAssistant({
    }
    const totalCostCents=details.totalCostCents===undefined?0:details.totalCostCents;
    const currency=details.currency===undefined?zone.currency:details.currency;
-   if(!Number.isSafeInteger(totalCostCents)||totalCostCents<0||typeof currency!=='string'||!CURRENCY_PATTERN.test(currency)){
+   if(!Number.isSafeInteger(totalCostCents)||totalCostCents<0||totalCostCents>MAX_PARKING_COST_CENTS||typeof currency!=='string'||!CURRENCY_PATTERN.test(currency)){
     return {ok:false,code:'invalid_amount',error:'Invalid parking cost or currency.'};
+   }
+   if(currency!==zone.currency){
+    return {ok:false,code:'currency_mismatch',error:`Manual session currency (${currency}) must match zone ${zone.code} currency (${zone.currency}).`};
    }
    const sessionId=crypto.randomUUID();
    const record={
@@ -810,17 +849,39 @@ export function createPayByPhoneAssistant({
     await emitAudit({action:'parse_receipt',memberId:auth.member.id,outcome:'rejected',reason:'untrusted_sender'});
     return {ok:false,code:'untrusted_sender',error:'Receipt sender is not an official PayByPhone domain.'};
    }
+   const verification=email.emailVerification;
+   const senderAuthenticated=isPlainObject(verification)&&verification.dkimAligned===true&&verification.dmarcPass===true&&
+    (verification.verifiedDomain===undefined||verification.verifiedDomain.toLowerCase()===domain);
+   if(!senderAuthenticated){
+    await emitAudit({action:'parse_receipt',memberId:auth.member.id,outcome:'rejected',reason:'unverified_sender'});
+    return {ok:false,code:'unverified_sender',error:'Receipt sender requires trusted aligned DKIM and DMARC verification.'};
+   }
    const combined=redactSecrets(`${email.subject}\n${email.text}`);
    const zoneMatch=/\b(?:location|zone)\s*(?:#|code|id)?\s*[:#]?\s*([A-Za-z0-9-]{2,16})\b/i.exec(combined);
-   const amountMatch=/\b(USD|CAD|GBP|EUR|CHF)?\s*([$£€])?\s*(\d{1,5}\.\d{2})\s*(USD|CAD|GBP|EUR|CHF)?\b/i.exec(combined);
-   const durationMatch=/\b(\d{1,4})\s*(minutes?|mins?|hours?|hrs?)\b/i.exec(combined);
-   if(!zoneMatch||!amountMatch){
-    await emitAudit({action:'parse_receipt',memberId:auth.member.id,outcome:'rejected',reason:'unparseable_receipt'});
-    return {ok:false,code:'unparseable_receipt',error:'Could not extract verified zone and amount from receipt.'};
-   }
    const symbolCurrency={'$':'USD','£':'GBP','€':'EUR'};
-   const currency=(amountMatch[1]||amountMatch[4]||symbolCurrency[amountMatch[2]]||'USD').toUpperCase();
-   const amountCents=Math.round(Number(amountMatch[3])*100);
+   const symbolCompatible={'$':new Set(['USD','CAD']),'£':new Set(['GBP']),'€':new Set(['EUR'])};
+   const amountMatches=[...combined.matchAll(TOTAL_AMOUNT_PATTERN)];
+   let parsedAmount=null;
+   for(const match of amountMatches){
+    const isoCodes=[...new Set([match[1],match[4]].filter(Boolean).map(c=>c.toUpperCase()))];
+    if(isoCodes.length>1){parsedAmount=null;break;}
+    const iso=isoCodes[0]||null;
+    const sym=match[2]||null;
+    if(sym&&iso&&!symbolCompatible[sym].has(iso)){parsedAmount=null;break;}
+    const resolvedCurrency=iso||(sym?symbolCurrency[sym]:null);
+    if(!resolvedCurrency){parsedAmount=null;break;}
+    const candidate={amountCents:Math.round(Number(match[3])*100),currency:resolvedCurrency};
+    if(parsedAmount&&(parsedAmount.amountCents!==candidate.amountCents||parsedAmount.currency!==candidate.currency)){
+     parsedAmount=null;break;
+    }
+    parsedAmount=candidate;
+   }
+   const durationMatch=/\b(\d{1,4})\s*(minutes?|mins?|hours?|hrs?)\b/i.exec(combined);
+   if(!zoneMatch||!parsedAmount){
+    await emitAudit({action:'parse_receipt',memberId:auth.member.id,outcome:'rejected',reason:'unparseable_receipt'});
+    return {ok:false,code:'unparseable_receipt',error:'Could not extract verified zone and total amount from receipt.'};
+   }
+   const {amountCents,currency}=parsedAmount;
    let durationMinutes=null;
    if(durationMatch){
     const qty=Number(durationMatch[1]);
@@ -828,6 +889,7 @@ export function createPayByPhoneAssistant({
    }
    const expense=Object.freeze({
     vendor:'PayByPhone',
+    senderVerified:true,
     zoneCode:zoneMatch[1],
     amountCents,
     currency,

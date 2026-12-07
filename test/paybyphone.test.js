@@ -202,25 +202,27 @@ test('Tesla parked-location suggestion ranks nearby zones safely and never auto-
 
  // Low accuracy warning between 101m and 250m
  const warn=await f.assistant.suggestZonesFromTeslaLocation('owner-1',{
-  vehicleId:'tesla-y',lat:47.61015,lon:-122.20145,parkedAt:BASE_TIME-1000,accuracyMeters:180
+  vehicleId:'tesla-y',lat:47.61015,lon:-122.20145,parkedAt:BASE_TIME-1000,shiftState:'P',accuracyMeters:180
  });
  assert.equal(warn.ok,true);
  assert.equal(warn.lowAccuracyWarning,true);
 
  // Far away returns empty list rather than guessing
  const far=await f.assistant.suggestZonesFromTeslaLocation('owner-1',{
-  vehicleId:'tesla-y',lat:37.7749,lon:-122.4194,parkedAt:BASE_TIME-1000
+  vehicleId:'tesla-y',lat:37.7749,lon:-122.4194,parkedAt:BASE_TIME-1000,shiftState:'P',accuracyMeters:20
  });
  assert.equal(far.ok,true);
  assert.deepEqual(far.candidates,[]);
 
- // Rejections: moving vehicle, stale snapshot, future timestamp, bad accuracy, unknown vehicle
- assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME,shiftState:'D'})).code,'vehicle_not_parked');
- assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME-20*60*1000})).code,'location_stale');
- assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME+120*1000})).code,'location_stale');
- assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME,accuracyMeters:400})).code,'location_inaccurate');
- assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME,accuracyMeters:-5})).code,'invalid_location');
- assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'unknown-car',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME})).code,'invalid_location');
+ // Rejections: missing/moving shiftState, stale snapshot, future timestamp, missing/bad accuracy, unknown vehicle
+ assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME,accuracyMeters:15})).code,'vehicle_not_parked');
+ assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME,shiftState:'D',accuracyMeters:15})).code,'vehicle_not_parked');
+ assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME-20*60*1000,shiftState:'P',accuracyMeters:15})).code,'location_stale');
+ assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME+120*1000,shiftState:'P',accuracyMeters:15})).code,'location_stale');
+ assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME,shiftState:'P'})).code,'invalid_location');
+ assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME,shiftState:'P',accuracyMeters:400})).code,'location_inaccurate');
+ assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'tesla-y',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME,shiftState:'P',accuracyMeters:-5})).code,'invalid_location');
+ assert.equal((await f.assistant.suggestZonesFromTeslaLocation('owner-1',{vehicleId:'unknown-car',lat:47.6101,lon:-122.2015,parkedAt:BASE_TIME,shiftState:'P',accuracyMeters:15})).code,'invalid_location');
 });
 
 test('rejects unverified zones/vehicles, bad durations, missing confirmations, and mismatched costs',async()=>{
@@ -290,15 +292,16 @@ test('falls back to regional official PayByPhone handoff when direct payments ar
  assert.equal(manual.reminders.length,2);
  assert.equal(manual.reminders[0].leadMinutes,15);
  assert.equal(manual.reminders[1].leadMinutes,5);
- assert.equal(manual.reminders[0].id,`paybyphone:${manual.session.sessionId}:15m`);
+ assert.equal(manual.reminders[0].id,`paybyphone:${manual.session.sessionId}:${manual.session.expiresAt}:15m`);
 
- // Invalid manual session inputs rejected
+ // Invalid manual session inputs rejected (including currency mismatch)
  assert.equal((await f.assistant.recordManualSession('owner-1',null)).code,'invalid_request');
  assert.equal((await f.assistant.recordManualSession('owner-1',{zoneCode:'bad',vehicleId:'tesla-y',expiresAt:f.now()+3600000})).code,'invalid_zone');
  assert.equal((await f.assistant.recordManualSession('owner-1',{zoneCode:'75001',vehicleId:'bad',expiresAt:f.now()+3600000})).code,'invalid_vehicle');
  assert.equal((await f.assistant.recordManualSession('owner-1',{zoneCode:'75001',vehicleId:'tesla-y',expiresAt:f.now()-1000})).code,'invalid_session_window');
  assert.equal((await f.assistant.recordManualSession('owner-1',{zoneCode:'75001',vehicleId:'tesla-y',expiresAt:f.now()+300*60*1000})).code,'invalid_duration');
  assert.equal((await f.assistant.recordManualSession('owner-1',{zoneCode:'75001',vehicleId:'tesla-y',expiresAt:f.now()+60*60*1000,totalCostCents:-1})).code,'invalid_amount');
+ assert.equal((await f.assistant.recordManualSession('owner-1',{zoneCode:'75001',vehicleId:'tesla-y',expiresAt:f.now()+60*60*1000,totalCostCents:300,currency:'USD'})).code,'currency_mismatch');
 });
 
 test('direct provider start, extend, quote override, expired session rejection, and expiration reminders',async()=>{
@@ -309,6 +312,7 @@ test('direct provider start, extend, quote override, expired session rejection, 
   async quote(req){
    if(quoteMode==='throw')throw Error('upstream timeout');
    if(quoteMode==='invalid')return {totalCostCents:-5,currency:'USD'};
+   if(quoteMode==='eur')return {totalCostCents:req.durationMinutes*10,currency:'EUR'};
    return {totalCostCents:req.durationMinutes*10,currency:'USD'};
   },
   async startSession(req){
@@ -317,9 +321,13 @@ test('direct provider start, extend, quote override, expired session rejection, 
   },
   async extendSession(req){
    calls.push({op:'extend',req});
+   if(req.idempotencyKey==='idem-no-advance-1'){
+    return {providerSessionId:'pbp-sess-same',expiresAt:startedExpiry};
+   }
    return {providerSessionId:'pbp-sess-1-ext',expiresAt:f.now()+90*60000};
   }
  };
+ let startedExpiry=0;
  const f=makeFixture({provider});
 
  // Quote error / invalid quote fails closed and provides handoff
@@ -340,15 +348,38 @@ test('direct provider start, extend, quote override, expired session rejection, 
  assert.equal(started.status,'confirmed');
  assert.equal(started.session.totalCostCents,600);
  assert.equal(started.reminders.length,2);
+ startedExpiry=started.session.expiresAt;
 
- // Extension validations: non-extendable zone, missing session, mismatched zone/vehicle, max stay exceeded
+ // Extension validations: non-extendable zone, missing session, mismatched zone/vehicle, max stay exceeded, currency mismatch
  assert.equal((await f.assistant.prepareConfirmation('owner-1',{operation:'extend',zoneCode:'50124',vehicleId:'tesla-y',durationMinutes:30,sessionId:started.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true})).code,'extension_not_allowed');
  assert.equal((await f.assistant.prepareConfirmation('owner-1',{operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:30,sessionId:'missing',zoneVerifiedByUser:true,vehicleVerifiedByUser:true})).code,'session_not_found');
  assert.equal((await f.assistant.prepareConfirmation('owner-1',{operation:'extend',zoneCode:'50123',vehicleId:'sedan-2',durationMinutes:30,sessionId:started.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true})).code,'session_mismatch');
  assert.equal((await f.assistant.prepareConfirmation('owner-1',{operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:150,sessionId:started.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true})).code,'max_stay_exceeded');
+ quoteMode='eur';
+ assert.equal((await f.assistant.prepareConfirmation('owner-1',{operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:30,sessionId:started.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true})).code,'currency_mismatch');
+ quoteMode='ok';
 
- // Valid extend after 30 minutes
+ // Extension response that fails to advance current session expiration is treated as uncertain
  f.advance(30*60*1000);
+ const noAdvPrep=await f.assistant.prepareConfirmation('owner-1',{
+  operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:30,
+  sessionId:started.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ });
+ const noAdvExec=await f.assistant.executeParkingAction('owner-1',{
+  idempotencyKey:'idem-no-advance-1',
+  confirmationId:noAdvPrep.confirmationId,
+  confirmationDigest:noAdvPrep.confirmationDigest,
+  confirmExactCharge:true,
+  confirmedDetails:{
+   vehicleId:'tesla-y',zoneCode:'50123',durationMinutes:30,
+   totalCostCents:noAdvPrep.summary.totalCostCents,currency:'USD',sessionId:started.session.sessionId
+  }
+ });
+ assert.equal(noAdvExec.ok,false);
+ assert.equal(noAdvExec.code,'payment_uncertain');
+ assert.equal((await f.assistant.getSession('owner-1',started.session.sessionId)).session.totalMinutes,60);
+
+ // Valid extend after 30 minutes produces revisioned reminder IDs and returns superseded reminder IDs
  const extPrep=await f.assistant.prepareConfirmation('owner-1',{
   operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:60,
   sessionId:started.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true
@@ -367,7 +398,10 @@ test('direct provider start, extend, quote override, expired session rejection, 
  assert.equal(extended.ok,true);
  assert.equal(extended.session.totalMinutes,120);
  assert.equal(extended.session.totalCostCents,1200);
- assert.equal(calls.length,2);
+ assert.deepEqual(extended.cancelledReminderIds,started.reminders.map(r=>r.id));
+ assert.notEqual(extended.reminders[0].id,started.reminders[0].id);
+ assert.equal(extended.reminders[0].id,`paybyphone:${started.session.sessionId}:${extended.session.expiresAt}:15m`);
+ assert.equal(calls.length,3);
 
  // Active reminder listing
  const list1=await f.assistant.listExpirationReminders('owner-1',{leadMinutes:[15,5],room:'family'});
@@ -396,7 +430,7 @@ test('direct provider start, extend, quote override, expired session rejection, 
   }
  });
  assert.equal(lateExtExec.code,'session_expired');
- assert.equal(calls.length,2);
+ assert.equal(calls.length,3);
 
  // Expired session cannot be prepared for extend and produces zero reminders
  assert.equal((await f.assistant.prepareConfirmation('owner-1',{
@@ -499,17 +533,90 @@ test('prevents duplicate payments under sequential replay, concurrent race, and 
  assert.equal(startCalls,4);
 });
 
-test('parses verified PayByPhone receipt emails while rejecting spoofed senders and redacting card digits',async()=>{
+test('serializes concurrent extensions and revalidates cumulative maximum stay at execution time',async()=>{
+ let extendCalls=0;
+ let releaseFirstExtend;
+ let markExtendEntered;
+ const extendEntered=new Promise(resolve=>{markExtendEntered=resolve;});
+ const provider={
+  supportsDirectPayment:true,
+  async startSession(req){
+   return {providerSessionId:'pbp-max-1',startedAt:f.now(),expiresAt:f.now()+req.durationMinutes*60000};
+  },
+  async extendSession(req){
+   extendCalls++;
+   if(extendCalls===1){
+    markExtendEntered();
+    await new Promise(resolve=>{releaseFirstExtend=resolve;});
+   }
+   return {providerSessionId:`pbp-max-ext-${extendCalls}`,expiresAt:f.now()+(60+extendCalls*120)*60000};
+  }
+ };
+ const f=makeFixture({provider});
+ const startPrep=await prepareAndConfirmStart(f.assistant,'owner-1',{durationMinutes:60});
+ const started=await f.assistant.executeParkingAction('owner-1',startPrep.confirmPayload('idem-ser-start-1'));
+ const sid=started.session.sessionId;
+
+ // Prepare two separate 120-minute extensions against the 60-minute session in a 180-minute zone
+ const extA=await f.assistant.prepareConfirmation('owner-1',{
+  operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:120,
+  sessionId:sid,zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ });
+ const extB=await f.assistant.prepareConfirmation('owner-1',{
+  operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:120,
+  sessionId:sid,zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ });
+ assert.equal(extA.ok,true);
+ assert.equal(extB.ok,true);
+
+ const makeExec=(prep,key)=>({
+  idempotencyKey:key,
+  confirmationId:prep.confirmationId,
+  confirmationDigest:prep.confirmationDigest,
+  confirmExactCharge:true,
+  confirmedDetails:{
+   vehicleId:'tesla-y',zoneCode:'50123',durationMinutes:120,
+   totalCostCents:prep.summary.totalCostCents,currency:'USD',sessionId:sid
+  }
+ });
+
+ // Concurrent execution of extB while extA is in flight is rejected without invoking provider
+ const execA=f.assistant.executeParkingAction('owner-1',makeExec(extA,'idem-ser-ext-a'));
+ await extendEntered;
+ const concurrentB=await f.assistant.executeParkingAction('owner-1',makeExec(extB,'idem-ser-ext-b-race'));
+ assert.equal(concurrentB.ok,false);
+ assert.equal(concurrentB.code,'extension_in_progress');
+ assert.equal(extendCalls,1);
+
+ releaseFirstExtend();
+ const resultA=await execA;
+ assert.equal(resultA.ok,true);
+ assert.equal(resultA.session.totalMinutes,180);
+
+ // Sequential execution of extB after extA completes fails cumulative max-stay revalidation
+ const sequentialB=await f.assistant.executeParkingAction('owner-1',makeExec(extB,'idem-ser-ext-b-seq'));
+ assert.equal(sequentialB.ok,false);
+ assert.equal(sequentialB.code,'max_stay_exceeded');
+ assert.equal(extendCalls,1);
+ assert.equal((await f.assistant.getSession('owner-1',sid)).session.totalMinutes,180);
+});
+
+test('parses verified PayByPhone receipt emails while requiring sender auth, preserving symbols, and parsing totals',async()=>{
  const f=makeFixture();
+ const verifiedAuth={dkimAligned:true,dmarcPass:true};
+
+ // Prefers labeled Total paid over earlier Parking fee / Service fee lines and redacts card/token
  const ok=await f.assistant.parseReceiptEmail('owner-1',{
   from:'"PayByPhone Receipts" <receipts@notify.paybyphone.com>',
+  emailVerification:{...verifiedAuth,verifiedDomain:'notify.paybyphone.com'},
   subject:'Your PayByPhone Parking Receipt',
-  text:'Location: 50123\nDuration: 2 hours\nTotal paid: $8.35 USD\nCard: 4111 1111 1111 1111\nAuthorization: Bearer tok_live_123456',
+  text:'Location: 50123\nDuration: 2 hours\nParking fee: $8.00\nService fee: $0.35\nTotal paid: $8.35 USD\nCard: 4111 1111 1111 1111\nAuthorization: Bearer tok_live_123456',
   receivedAt:BASE_TIME
  });
  assert.equal(ok.ok,true);
  assert.deepEqual(ok.expense,{
   vendor:'PayByPhone',
+  senderVerified:true,
   zoneCode:'50123',
   amountCents:835,
   currency:'USD',
@@ -519,23 +626,50 @@ test('parses verified PayByPhone receipt emails while rejecting spoofed senders 
  assert.ok(!JSON.stringify(ok).includes('4111'));
  assert.ok(!JSON.stringify(ok).includes('tok_live'));
 
- // UK GBP + minutes parsing
+ // Preserves currency symbols after punctuation (£ and €) and Canadian $ CAD
  const uk=await f.assistant.parseReceiptEmail('parent-1',{
   from:'receipts@paybyphone.co.uk',
+  emailVerification:verifiedAuth,
   subject:'Parking receipt Zone #50124',
-  text:'Paid £4.50 for 45 mins'
+  text:'Total paid: £4.50 for 45 mins'
  });
  assert.equal(uk.ok,true);
  assert.equal(uk.expense.currency,'GBP');
  assert.equal(uk.expense.amountCents,450);
  assert.equal(uk.expense.durationMinutes,45);
 
- // Spoofed senders, malformed headers, unparseable body, and secret keys rejected
- assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'"receipts@paybyphone.com" <attacker@evil.example>',subject:'Receipt',text:'Zone 50123 $5.00'})).code,'untrusted_sender');
- assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com.evil.example',subject:'Receipt',text:'Zone 50123 $5.00'})).code,'untrusted_sender');
- assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com\r\nBcc: evil@example.com',subject:'Receipt',text:'Zone 50123 $5.00'})).code,'untrusted_sender');
- assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com',subject:'Hello',text:'No pricing info here'})).code,'unparseable_receipt');
- assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com',subject:'Receipt',text:'Zone 50123 $5.00',password:'secret'})).code,'sensitive_data_rejected');
+ const eu=await f.assistant.parseReceiptEmail('owner-1',{
+  from:'receipts@paybyphone.fr',
+  emailVerification:verifiedAuth,
+  subject:'Receipt Zone 75001',
+  text:'Total: €8.35 for 60 minutes'
+ });
+ assert.equal(eu.ok,true);
+ assert.equal(eu.expense.currency,'EUR');
+ assert.equal(eu.expense.amountCents,835);
+
+ const ca=await f.assistant.parseReceiptEmail('owner-1',{
+  from:'receipts@paybyphone.com',
+  emailVerification:verifiedAuth,
+  subject:'Receipt Zone 50123',
+  text:'Total paid: $6.25 CAD'
+ });
+ assert.equal(ca.ok,true);
+ assert.equal(ca.expense.currency,'CAD');
+ assert.equal(ca.expense.amountCents,625);
+
+ // Rejects unauthenticated From header, mismatched verifiedDomain, spoofed senders, ambiguous/conflicting totals, and secrets
+ assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com',subject:'Receipt',text:'Zone 50123 Total: $5.00'})).code,'unverified_sender');
+ assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com',emailVerification:{dkimAligned:true,dmarcPass:false},subject:'Receipt',text:'Zone 50123 Total: $5.00'})).code,'unverified_sender');
+ assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com',emailVerification:{dkimAligned:true,dmarcPass:true,verifiedDomain:'other.paybyphone.com'},subject:'Receipt',text:'Zone 50123 Total: $5.00'})).code,'unverified_sender');
+ assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'"receipts@paybyphone.com" <attacker@evil.example>',emailVerification:verifiedAuth,subject:'Receipt',text:'Zone 50123 Total: $5.00'})).code,'untrusted_sender');
+ assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com.evil.example',emailVerification:verifiedAuth,subject:'Receipt',text:'Zone 50123 Total: $5.00'})).code,'untrusted_sender');
+ assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com\r\nBcc: evil@example.com',emailVerification:verifiedAuth,subject:'Receipt',text:'Zone 50123 Total: $5.00'})).code,'untrusted_sender');
+ assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com',emailVerification:verifiedAuth,subject:'Hello',text:'No pricing info here'})).code,'unparseable_receipt');
+ assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com',emailVerification:verifiedAuth,subject:'Zone 50123',text:'Total: £8.35 USD'})).code,'unparseable_receipt');
+ assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com',emailVerification:verifiedAuth,subject:'Zone 50123',text:'Total: $8.35\nPaid: $9.00'})).code,'unparseable_receipt');
+ assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com',emailVerification:verifiedAuth,subject:'Zone 50123',text:'Total: 8.35'})).code,'unparseable_receipt');
+ assert.equal((await f.assistant.parseReceiptEmail('owner-1',{from:'receipts@paybyphone.com',emailVerification:verifiedAuth,subject:'Receipt',text:'Zone 50123 Total: $5.00',password:'secret'})).code,'sensitive_data_rejected');
  assert.equal((await f.assistant.parseReceiptEmail('owner-1',null)).code,'invalid_receipt');
 });
 
@@ -564,6 +698,10 @@ test('rejects card details and account secrets everywhere and keeps audit logs r
  assert.equal((await f.assistant.recordManualSession('owner-1',{
   zoneCode:'50123',vehicleId:'tesla-y',expiresAt:BASE_TIME+3600000,accountPin:'9876'
  })).code,'sensitive_data_rejected');
+ // Numeric card number in amount field is rejected and never retained
+ assert.equal((await f.assistant.recordManualSession('owner-1',{
+  zoneCode:'50123',vehicleId:'tesla-y',expiresAt:BASE_TIME+3600000,totalCostCents:4111111111111111
+ })).code,'sensitive_data_rejected');
 
  // Failing audit callback must never break a valid operation
  failAudit=true;
@@ -576,22 +714,28 @@ test('rejects card details and account secrets everywhere and keeps audit logs r
  const log=await f.assistant.getAuditLog('owner-1');
  assert.equal(log.ok,true);
  const serialized=JSON.stringify(log.entries);
- for(const forbidden of ['4242','9876','abcdef123456','cvv','accountPin','password'])assert.ok(!serialized.includes(forbidden));
+ for(const forbidden of ['4111111111111111','4242','9876','abcdef123456','cvv','accountPin','password'])assert.ok(!serialized.includes(forbidden));
 
- // Direct sanitizeAuditEntry verification (including 13-digit Luhn card & non-object)
+ // Direct sanitizeAuditEntry verification (numeric card numbers, 13-digit Luhn card, timestamps, non-object)
  const cleaned=sanitizeAuditEntry({
   action:'test',
+  timestamp:BASE_TIME,
   cardNumber:'4111111111111111',
   cvv:'999',
   message:'Paid 4000000000006 with Bearer supersecret123',
-  amount:400,
+  amount:4111111111111111,
+  luhn13:4000000000006,
+  totalCostCents:400,
   ok:true,
   ignored:null
  });
  assert.equal(cleaned.cardNumber,undefined);
  assert.equal(cleaned.cvv,undefined);
+ assert.equal(cleaned.timestamp,BASE_TIME);
  assert.equal(cleaned.message,'Paid [REDACTED_CARD] with [REDACTED_TOKEN]');
- assert.equal(cleaned.amount,400);
+ assert.equal(cleaned.amount,'[REDACTED_CARD]');
+ assert.equal(cleaned.luhn13,'[REDACTED_CARD]');
+ assert.equal(cleaned.totalCostCents,400);
  assert.equal(cleaned.ok,true);
  assert.deepEqual(sanitizeAuditEntry(null),{});
  assert.ok(auditSink.length>0);
