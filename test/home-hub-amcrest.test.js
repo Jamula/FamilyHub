@@ -1576,13 +1576,16 @@ test('rechecks member identity and authorization after AI consent verification a
  assert.equal(replayRevoked.code, 'consent_replayed');
  assert.equal(verifierCalls, 1);
 
- // 2. Member identity changes for the session while verifyAiMediaConsent is pending.
+ // 2. Member identity changes for the session while verifyAiMediaConsent is pending
+ // (must short-circuit before downstream authorizeAccess/verifyDeviceApproval for the new member).
  let currentMember = { id: 'owner-1', role: 'owner' };
  let identityCalls = 0;
+ let identityAuthzCalls = 0;
+ let identityApprovalCalls = 0;
  const identityFix = createFixture({
   resolveMember: async () => currentMember,
-  authorizeAccess: async () => true,
-  verifyDeviceApproval: async () => true,
+  authorizeAccess: async () => { identityAuthzCalls++; return true; },
+  verifyDeviceApproval: async () => { identityApprovalCalls++; return true; },
   verifyAiMediaConsent: async () => {
    identityCalls++;
    currentMember = { id: 'owner-2', role: 'owner' };
@@ -1602,6 +1605,8 @@ test('rechecks member identity and authorization after AI consent verification a
  assert.equal(changedIdentity.ok, false);
  assert.equal(changedIdentity.code, 'unauthorized_member');
  assert.equal(identityCalls, 1);
+ assert.equal(identityAuthzCalls, 1);
+ assert.equal(identityApprovalCalls, 1);
  assert.equal(identityFix.audits.at(-1).code, 'unauthorized_member');
 
  // Replaying the burned consentId fails as replayed even if member identity is restored.
@@ -1619,6 +1624,125 @@ test('rechecks member identity and authorization after AI consent verification a
  assert.equal(replayChanged.ok, false);
  assert.equal(replayChanged.code, 'consent_replayed');
  assert.equal(identityCalls, 1);
+
+ // 3. Capability grant revoked while verifyAiMediaConsent is pending.
+ let grantCalls = 0;
+ let grantFix;
+ grantFix = createFixture({
+  verifyAiMediaConsent: async () => {
+   grantCalls++;
+   grantFix.grants.delete('owner-1:front-porch:snapshot');
+   return true;
+  }
+ });
+ const revokedGrant = await grantFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-revoke-grant',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'signed'
+ });
+ assert.equal(revokedGrant.ok, false);
+ assert.equal(revokedGrant.code, 'capability_denied');
+ assert.equal(grantCalls, 1);
+
+ grantFix.grants.add('owner-1:front-porch:snapshot');
+ const replayGrant = await grantFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-revoke-grant',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'signed'
+ });
+ assert.equal(replayGrant.ok, false);
+ assert.equal(replayGrant.code, 'consent_replayed');
+ assert.equal(grantCalls, 1);
+
+ // 4. Session revoked while verifyAiMediaConsent is pending.
+ let activeMember = { id: 'owner-1', role: 'owner' };
+ let sessionCalls = 0;
+ const sessionFix = createFixture({
+  resolveMember: async () => activeMember,
+  verifyAiMediaConsent: async () => {
+   sessionCalls++;
+   activeMember = null;
+   return true;
+  }
+ });
+ const revokedSession = await sessionFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-revoke-session',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'signed'
+ });
+ assert.equal(revokedSession.ok, false);
+ assert.equal(revokedSession.code, 'unauthorized_member');
+ assert.equal(sessionCalls, 1);
+
+ activeMember = { id: 'owner-1', role: 'owner' };
+ const replaySession = await sessionFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-revoke-session',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 30_000,
+  confirmation: 'signed'
+ });
+ assert.equal(replaySession.ok, false);
+ assert.equal(replaySession.code, 'consent_replayed');
+ assert.equal(sessionCalls, 1);
+
+ // 5. Expiry during post-verification recheck denies and keeps burned ID retained on denial.
+ let approveCheckCount = 0;
+ let lateRecheckFix;
+ lateRecheckFix = createFixture({
+  verifyDeviceApproval: async ({ deviceId }) => {
+   approveCheckCount++;
+   if (approveCheckCount === 2) {
+    lateRecheckFix.advance(5_000);
+    return false;
+   }
+   return lateRecheckFix.approvedDevices.has(deviceId);
+  },
+  verifyAiMediaConsent: async () => true
+ });
+ const lateRevoked = await lateRecheckFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-late-recheck-deny',
+  purpose: 'Check porch',
+  expiresAt: BASE_TIME + 5_000,
+  confirmation: 'signed'
+ });
+ assert.equal(lateRevoked.ok, false);
+ assert.equal(lateRevoked.code, 'device_unapproved');
+
+ const replayAfterLateDeny = await lateRecheckFix.hub.authorizeAiMediaExport('owner-sess', {
+  deviceId: 'front-porch',
+  capability: AMCREST_CAPABILITIES.SNAPSHOT,
+  mediaId: 'snap-1',
+  provider: 'synthetic-ai',
+  consentId: 'consent-late-recheck-deny',
+  purpose: 'Retry after late denial',
+  expiresAt: lateRecheckFix.now() + 30_000,
+  confirmation: 'signed'
+ });
+ assert.equal(replayAfterLateDeny.ok, false);
+ assert.equal(replayAfterLateDeny.code, 'consent_replayed');
 });
 
 test('getDeviceStatus defaults observedAt only when omitted and rejects malformed or negative timestamps', async () => {

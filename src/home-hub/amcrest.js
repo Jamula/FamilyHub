@@ -416,7 +416,7 @@ export function createAmcrestLocalHub({
   }
  }
 
- async function checkAuthorized(action, session, deviceId, capability, requestId = null) {
+ async function checkAuthorized(action, session, deviceId, capability, requestId = null, expectedMemberId = null) {
   const member = await resolveVerifiedMember(session);
   if (!member) {
    emitAudit({ action, outcome: 'denied', code: 'unauthorized_member', deviceId: typeof deviceId === 'string' && ID_PATTERN.test(deviceId) ? deviceId : null, capability, requestId });
@@ -430,6 +430,10 @@ export function createAmcrestLocalHub({
   if (!device) {
    emitAudit({ action, outcome: 'denied', code: 'device_not_found', memberId: member.id, memberRole: member.role, deviceId, capability, requestId });
    return { ok: false, response: Object.freeze({ ok: false, code: 'device_not_found', error: 'Camera unavailable' }) };
+  }
+  if (expectedMemberId !== null && member.id !== expectedMemberId) {
+   emitAudit({ action, outcome: 'denied', code: 'unauthorized_member', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability, requestId });
+   return { ok: false, response: Object.freeze({ ok: false, code: 'unauthorized_member', error: 'Unauthorized member' }) };
   }
   if (!allowCameraRoom(member, device.room)) {
    emitAudit({ action, outcome: 'denied', code: 'room_denied', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability, requestId });
@@ -1085,6 +1089,7 @@ export function createAmcrestLocalHub({
    });
    let retentionUntil = expiresAt;
    let verified = false;
+   let finalMember = member;
    try {
     try {
      verified = (await verifyAiMediaConsent(session, details, confirmation)) === true;
@@ -1095,24 +1100,24 @@ export function createAmcrestLocalHub({
      emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'ai_media_consent_denied', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability });
      return Object.freeze({ ok: false, code: 'ai_media_consent_denied', error: 'Explicit per-use AI media consent was denied' });
     }
+    const recheck = await checkAuthorized('media.ai_export', session, device.id, capability, null, member.id);
     const verifiedAt = currentTime();
-    if (verifiedAt >= expiresAt) {
-     retentionUntil = verifiedAt + maxAiConsentTtlMs;
-     emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'consent_expired', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability });
-     return Object.freeze({ ok: false, code: 'consent_expired', error: 'Per-use AI media consent expired before verification completed' });
-    }
-    const recheck = await checkAuthorized('media.ai_export', session, deviceId, capability);
     if (!recheck.ok) {
+     if (verifiedAt >= retentionUntil) {
+      retentionUntil = verifiedAt + maxAiConsentTtlMs;
+     }
      return recheck.response;
     }
-    if (recheck.member.id !== member.id) {
-     emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'unauthorized_member', memberId: recheck.member.id, memberRole: recheck.member.role, deviceId: device.id, room: device.room, capability });
-     return Object.freeze({ ok: false, code: 'unauthorized_member', error: 'Unauthorized member' });
+    if (verifiedAt >= expiresAt) {
+     retentionUntil = verifiedAt + maxAiConsentTtlMs;
+     emitAudit({ action: 'media.ai_export', outcome: 'denied', code: 'consent_expired', memberId: recheck.member.id, memberRole: recheck.member.role, deviceId: device.id, room: device.room, capability });
+     return Object.freeze({ ok: false, code: 'consent_expired', error: 'Per-use AI media consent expired before verification completed' });
     }
+    finalMember = recheck.member;
    } finally {
     usedConsentIds.set(consentId, retentionUntil);
    }
-   emitAudit({ action: 'media.ai_export', outcome: 'allowed', code: 'ok', memberId: member.id, memberRole: member.role, deviceId: device.id, room: device.room, capability });
+   emitAudit({ action: 'media.ai_export', outcome: 'allowed', code: 'ok', memberId: finalMember.id, memberRole: finalMember.role, deviceId: device.id, room: device.room, capability });
    return Object.freeze({
     ok: true,
     approved: true,
