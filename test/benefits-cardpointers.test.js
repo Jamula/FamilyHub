@@ -503,12 +503,13 @@ test('reconciliation distinguishes all four states, partial credits, reversed cr
  assert.equal(staleRes.entitlements.find(e => e.merchant === 'SyntheticBooks').status, RECONCILIATION_STATUS.UNVERIFIED);
  assert.equal(staleRes.entitlements.find(e => e.merchant === 'SyntheticBooks').confidence, CONFIDENCE_LEVEL.LOW);
 
- // Case D: Single credit ID cannot be consumed twice across two entitlements
+ // Case D: Ambiguous credit matching two same-account promotions stays unverified instead of assigning by iteration order;
+ // explicit entitlementId resolves the credit to one entitlement only.
  const twoSameMonth = deduplicateOffers([
   { id: 'a1', cardId: 'c1', merchant: 'SyntheticStream', title: 'Plan A', periodKey: '2026-12', valueCents: 1000, status: 'active' },
   { id: 'a2', cardId: 'c1', merchant: 'SyntheticStream', title: 'Plan B', periodKey: '2026-12', valueCents: 1000, status: 'active' }
  ], cards).entitlements;
- const singleCreditRes = reconcileEntitlements({
+ const ambiguousRes = reconcileEntitlements({
   entitlements: twoSameMonth,
   cardPointersFreshness: cpFresh,
   financialFreshness: finFresh,
@@ -517,8 +518,21 @@ test('reconciliation distinguishes all four states, partial credits, reversed cr
    { id: 'one-credit-id', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticStream', amountCents: 1000, periodKey: '2026-12' }
   ]
  });
- assert.equal(singleCreditRes.totals.verifiedRedeemedCount, 1);
- assert.equal(singleCreditRes.totals.verifiedUnusedCount, 1);
+ assert.equal(ambiguousRes.totals.verifiedRedeemedCount, 0);
+ assert.equal(ambiguousRes.totals.unverifiedCount, 2);
+ assert.ok(ambiguousRes.entitlements.every(e => e.drift === 'ambiguous_financial_match'));
+
+ const targetedRes = reconcileEntitlements({
+  entitlements: twoSameMonth,
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finFresh,
+  now: fixedNow,
+  financialEvidence: [
+   { id: 'one-credit-id', entitlementId: twoSameMonth[0].entitlementId, type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticStream', amountCents: 1000, periodKey: '2026-12' }
+  ]
+ });
+ assert.equal(targetedRes.totals.verifiedRedeemedCount, 1);
+ assert.equal(targetedRes.totals.verifiedUnusedCount, 1);
 });
 
 test('manual snapshot adapter provides offline read-only sync with explicit manual and stale freshness states', async () => {
@@ -1530,4 +1544,102 @@ test('review regressions: PAN screening across metadata, canonical/discriminator
  });
  assert.equal(microExpRes.outcome, WRITE_OUTCOME.DENIED);
  assert.equal(microExpRes.reason, 'consent_expired');
+
+ // 7. Additional second-pass review regressions
+ // PAN in expiration rejected while numeric timestamp preserved; PAN in financial timestamp sanitized
+ const numericTsOffer = deduplicateOffers([
+  { id: 'o-num-ts', cardId: 'c1', merchant: 'SyntheticNum', title: 'Numeric Added', addedDate: 1765000000000, valueCents: 500, status: 'active' },
+  { id: 'o-pan-exp', cardId: 'c1', merchant: 'SyntheticPanExp', title: 'Bad Expiry', expiration: '4111 1111 1111 1111', valueCents: 500 }
+ ], cleanCards);
+ assert.equal(numericTsOffer.entitlements.length, 1);
+ assert.equal(numericTsOffer.droppedInvalidCount, 1);
+
+ // Same last4 with conflicting approval_date stays distinct (not merged)
+ const sameLast4DiffOpen = deduplicateCards([
+  { id: 'sl-1', bank: 'SyntheticBank', card: 'Platinum', profile: 'p1', last4: '7777', approval_date: '2023-01-01' },
+  { id: 'sl-2', bank: 'SyntheticBank', card: 'Platinum', profile: 'p1', last4: '7777', approval_date: '2025-06-01' }
+ ]);
+ assert.equal(sameLast4DiffOpen.cards.length, 2);
+
+ // Distinguishing max_times and subtitle produce distinct promotion keys; explicit unknown status stays 'unknown'
+ const distinctTerms = deduplicateOffers([
+  { id: 'dt-1', cardId: 'c1', merchant: 'SyntheticStore', title: 'Store Offer', valueCents: 1000, expiration: '2026-12-31', max_times: 1, subtitle: 'In-store only' },
+  { id: 'dt-2', cardId: 'c1', merchant: 'SyntheticStore', title: 'Store Offer', valueCents: 1000, expiration: '2026-12-31', max_times: 2, subtitle: 'Online only' },
+  { id: 'dt-unk', cardId: 'c1', merchant: 'SyntheticWeird', title: 'Weird Status', valueCents: 1000, status: 'paused_custom' }
+ ], cleanCards);
+ assert.equal(distinctTerms.entitlements.length, 3);
+ assert.equal(distinctTerms.entitlements.find(e => e.merchant === 'SyntheticWeird').cardPointersStatus, 'unknown');
+
+ // Profile-aware & uniqueness-checked financial last4 matching across P1/P2 sharing last4
+ const sharedLast4Cards = deduplicateCards([
+  { id: 'p1-c', accountId: 'p1-acct', bank: 'SyntheticBank', card: 'Plat', profile: 'p1', last4: '6666' },
+  { id: 'p2-c', accountId: 'p2-acct', bank: 'SyntheticBank', card: 'Plat', profile: 'p2', last4: '6666' }
+ ]).cards;
+ const sharedLast4Ents = deduplicateOffers([
+  { id: 'p1-o', cardId: 'p1-c', merchant: 'SyntheticShared', title: 'Monthly', cadence: 'monthly', periodKey: '2026-12', valueCents: 1000, status: 'active' },
+  { id: 'p2-o', cardId: 'p2-c', merchant: 'SyntheticShared', title: 'Monthly', cadence: 'monthly', periodKey: '2026-12', valueCents: 1000, status: 'active' }
+ ], sharedLast4Cards).entitlements;
+ const p2CreditRec = reconcileEntitlements({
+  entitlements: sharedLast4Ents,
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finFresh,
+  now: fixedNow,
+  financialEvidence: [
+   { id: 'cr-p2', type: 'statement_credit', status: 'posted', issuer: 'SyntheticBank', last4: '6666', profile: 'p2', merchant: 'SyntheticShared', amountCents: 1000, postedAt: '2026-12-04T10:00:00Z' },
+   // Ambiguous last4 without profile must NOT match P1
+   { id: 'cr-ambig-l4', type: 'statement_credit', status: 'posted', issuer: 'SyntheticBank', last4: '6666', merchant: 'SyntheticShared', amountCents: 1000, postedAt: '2026-12-04T10:00:00Z' }
+  ]
+ });
+ assert.equal(p2CreditRec.entitlements.find(e => e.profileId === 'p2').status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+ assert.equal(p2CreditRec.entitlements.find(e => e.profileId === 'p1').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+
+ // Narrow validity bounds inside periodKey, reversed row invalidating posted copy, ID-less credit, partial+pending, and redeemed+charge conservative 0 balance
+ const edgeEnts = deduplicateOffers([
+  { id: 'e-narrow', cardId: 'c1', merchant: 'SyntheticNarrow', title: 'Mid-Dec Offer', periodKey: '2026-12', periodStart: '2026-12-10', expiration: '2026-12-20', valueCents: 1000, status: 'active' },
+  { id: 'e-rev', cardId: 'c1', merchant: 'SyntheticRev', title: 'Reversed Credit Offer', periodKey: '2026-12', valueCents: 1000, status: 'active' },
+  { id: 'e-noid', cardId: 'c1', merchant: 'SyntheticNoId', title: 'ID-less Credit Offer', periodKey: '2026-12', valueCents: 1000, status: 'active' },
+  { id: 'e-part-pend', cardId: 'c1', merchant: 'SyntheticPartPend', title: 'Partial Plus Pending', periodKey: '2026-12', valueCents: 1500, status: 'active' },
+  { id: 'e-red-chg', cardId: 'c1', merchant: 'SyntheticRedChg', title: 'Redeemed With Charge', periodKey: '2026-12', valueCents: 1000, status: 'redeemed' }
+ ], cleanCards).entitlements;
+ const edgeRec = reconcileEntitlements({
+  entitlements: edgeEnts,
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finFresh,
+  now: fixedNow,
+  financialEvidence: [
+   { id: 'cr-before-narrow', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticNarrow', amountCents: 1000, postedAt: '2026-12-05T10:00:00Z' },
+   { id: 'cr-after-narrow', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticNarrow', amountCents: 1000, postedAt: '2026-12-25T10:00:00Z' },
+   { id: 'cr-month-only-narrow', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticNarrow', amountCents: 1000, periodKey: '2026-12' },
+   // Posted followed by reversed with same ID -> reversed invalidates posted
+   { id: 'cr-rev-both', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticRev', amountCents: 1000, postedAt: '2026-12-03T10:00:00Z' },
+   { id: 'cr-rev-both', type: 'statement_credit', status: 'reversed', stableAccountId: 'acct:syn-1', merchant: 'SyntheticRev', amountCents: 1000, postedAt: '2026-12-05T10:00:00Z' },
+   // ID-less posted credit retained as unverified, never double-counted
+   { type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticNoId', amountCents: 1000, periodKey: '2026-12', observedAt: '4111 1111 1111 1111' },
+   // Partial posted ($6) + pending ($9) -> unverified with pending drift, preserving partial amounts
+   { id: 'cr-pp-1', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticPartPend', amountCents: 600, postedAt: '2026-12-02T10:00:00Z' },
+   { id: 'cr-pp-2', type: 'statement_credit', status: 'pending', stableAccountId: 'acct:syn-1', merchant: 'SyntheticPartPend', amountCents: 900, postedAt: '2026-12-05T10:00:00Z' },
+   // Already redeemed in CP + matching charge -> conservative 0 remaining balance
+   { id: 'chg-red', type: 'charge', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticRedChg', amountCents: 1000, postedAt: '2026-12-04T10:00:00Z' }
+  ]
+ });
+ const byM = m => edgeRec.entitlements.find(e => e.merchant === m);
+ assert.equal(byM('SyntheticNarrow').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(byM('SyntheticRev').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(byM('SyntheticNoId').status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(byM('SyntheticNoId').evidence.find(ev => ev.kind === 'unidentified_statement_credit').observedAt, null);
+ assert.equal(byM('SyntheticPartPend').status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(byM('SyntheticPartPend').redeemedAmountCents, 600);
+ assert.equal(byM('SyntheticPartPend').remainingAmountCents, 900);
+ assert.equal(byM('SyntheticPartPend').drift, 'pending_reimbursement_confirmation');
+ assert.equal(byM('SyntheticRedChg').status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(byM('SyntheticRedChg').remainingAmountCents, 0);
+
+ // updateRedemption rejects PAN-like strings in stableAccountId or entitlementId before adapter/consent
+ const panAcctWrite = await svcExpAdapter.updateRedemption({
+  actor: { id: 'owner-1' },
+  entitlement: { entitlementId: 'ent-1', stableAccountId: 'acct:4111111111111111' },
+  idempotencyKey: 'k-pan-acct'
+ });
+ assert.equal(panAcctWrite.outcome, WRITE_OUTCOME.DENIED);
+ assert.equal(panAcctWrite.reason, 'invalid_entitlement');
 });
