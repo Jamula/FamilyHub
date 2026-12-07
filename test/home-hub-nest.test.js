@@ -779,6 +779,95 @@ test('explicit approval is required for every control and valid bounded controls
     assert.equal('internalSecret' in res, false);
   }
   assert.equal(h.calls.execute, cases.length);
+
+  // Replaying an executed setpoint request after mode changes to OFF, MANUAL_ECO, or offline returns saved receipt
+  const replayHeatReq = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_heat',
+    params: { heatCelsius: 20.54 },
+    requestId: 'req-ok-2',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_heat', requestId: 'req-ok-2' }
+  };
+  for (const mutated of [
+    thermostatFixture({
+      traits: {
+        ...thermostatFixture().traits,
+        'sdm.devices.traits.ThermostatMode': { mode: 'OFF', availableModes: ['HEAT', 'COOL', 'HEATCOOL', 'OFF'] }
+      }
+    }),
+    thermostatFixture({
+      traits: {
+        ...thermostatFixture().traits,
+        'sdm.devices.traits.ThermostatEco': { mode: 'MANUAL_ECO', heatCelsius: 15, coolCelsius: 26 }
+      }
+    }),
+    thermostatFixture({ online: false })
+  ]) {
+    h.devices.set('nest-thermostat-living', mutated);
+    const replayed = await h.adapter.executeControl('sess-owner', replayHeatReq);
+    assert.equal(replayed.ok, true);
+    assert.equal(replayed.status, 'executed');
+    assert.equal(replayed.replayed, true);
+  }
+  assert.equal(h.calls.execute, cases.length);
+
+  // Rejected new setpoint in OFF releases its claim so retrying once back in HEAT succeeds
+  const recoverReq = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_heat',
+    params: { heatCelsius: 21 },
+    requestId: 'req-sp-release-recover',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_heat', requestId: 'req-sp-release-recover' }
+  };
+  h.devices.set(
+    'nest-thermostat-living',
+    thermostatFixture({
+      traits: {
+        ...thermostatFixture().traits,
+        'sdm.devices.traits.ThermostatMode': { mode: 'OFF', availableModes: ['HEAT', 'COOL', 'HEATCOOL', 'OFF'] }
+      }
+    })
+  );
+  assert.equal((await h.adapter.executeControl('sess-owner', recoverReq)).code, 'unsupported_trait');
+  h.devices.set('nest-thermostat-living', thermostatFixture());
+  const recoveredSp = await h.adapter.executeControl('sess-owner', recoverReq);
+  assert.equal(recoveredSp.ok, true);
+  assert.equal(recoveredSp.replayed, false);
+
+  // Replaying an uncertain setpoint outcome after mode/Eco change still returns uncertain_outcome
+  const hUncertainSp = createHarness({
+    options: { timeoutMs: 50, maxRetries: 0 },
+    provider: {
+      async executeCommand() {
+        hUncertainSp.calls.execute++;
+        return new Promise(() => {});
+      }
+    }
+  });
+  const uncSpReq = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_heat',
+    params: { heatCelsius: 21 },
+    requestId: 'req-unc-sp-1',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_heat', requestId: 'req-unc-sp-1' }
+  };
+  const uncFirst = await hUncertainSp.adapter.executeControl('sess-owner', uncSpReq);
+  assert.equal(uncFirst.code, 'uncertain_outcome');
+  hUncertainSp.devices.set(
+    'nest-thermostat-living',
+    thermostatFixture({
+      traits: {
+        ...thermostatFixture().traits,
+        'sdm.devices.traits.ThermostatMode': { mode: 'OFF', availableModes: ['HEAT', 'COOL', 'HEATCOOL', 'OFF'] },
+        'sdm.devices.traits.ThermostatEco': { mode: 'MANUAL_ECO', heatCelsius: 15, coolCelsius: 26 }
+      }
+    })
+  );
+  const uncReplay = await hUncertainSp.adapter.executeControl('sess-owner', uncSpReq);
+  assert.equal(uncReplay.ok, false);
+  assert.equal(uncReplay.code, 'uncertain_outcome');
+  assert.equal(uncReplay.replayed, true);
+  assert.equal(hUncertainSp.calls.execute, 1);
 });
 
 test('idempotency, concurrent deduplication, and conflicting requestId detection work safely', async () => {

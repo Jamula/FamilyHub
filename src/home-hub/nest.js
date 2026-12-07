@@ -872,14 +872,6 @@ export function createHomeHubNestAdapter({
           return Object.freeze({ ok: false, code: 'unsupported_trait', error: 'Device does not support the requested thermostat mode' });
         }
       }
-      if (Object.hasOwn(SETPOINT_REQUIRED_MODE, command)) {
-        const ecoMode = device.traits.thermostat_eco?.mode;
-        const currentMode = device.traits.thermostat_mode?.mode;
-        if (ecoMode === 'MANUAL_ECO' || currentMode !== SETPOINT_REQUIRED_MODE[command]) {
-          await emitAudit({ operation: 'execute_control', outcome: 'denied', code: 'unsupported_trait', member, deviceId, room: device.room, command, requestId, provider: spec.provider });
-          return Object.freeze({ ok: false, code: 'unsupported_trait', error: 'Thermostat mode or Eco state does not allow this setpoint command' });
-        }
-      }
       let approved = false;
       if (approval !== undefined && approval !== null) {
         try {
@@ -954,17 +946,6 @@ export function createHomeHubNestAdapter({
       const earlyLocal = resolveLocalControl();
       if (earlyLocal) return earlyLocal;
 
-      if (!device.online) {
-        await emitAudit({ ...auditBase, outcome: 'error', code: 'device_offline' });
-        return Object.freeze({
-          ok: false,
-          code: 'device_offline',
-          retryable: true,
-          error: 'Device is offline; command was not sent',
-          recovery: offlineRecovery(device)
-        });
-      }
-
       let claim;
       try {
         claim = await backingStore.claimControl(requestId, fingerprint);
@@ -995,6 +976,36 @@ export function createHomeHubNestAdapter({
       if (claim.status !== 'claimed') {
         await emitAudit({ ...auditBase, outcome: 'error', code: 'storage_unavailable' });
         return Object.freeze({ ok: false, code: 'storage_unavailable', error: 'Idempotency store unavailable' });
+      }
+
+      if (Object.hasOwn(SETPOINT_REQUIRED_MODE, command)) {
+        const ecoMode = device.traits.thermostat_eco?.mode;
+        const currentMode = device.traits.thermostat_mode?.mode;
+        if (ecoMode === 'MANUAL_ECO' || currentMode !== SETPOINT_REQUIRED_MODE[command]) {
+          try {
+            await backingStore.releaseControl(requestId, fingerprint);
+          } catch {
+            // Fail closed by leaving the claim intact if release fails.
+          }
+          await emitAudit({ ...auditBase, outcome: 'denied', code: 'unsupported_trait' });
+          return Object.freeze({ ok: false, code: 'unsupported_trait', error: 'Thermostat mode or Eco state does not allow this setpoint command' });
+        }
+      }
+
+      if (!device.online) {
+        try {
+          await backingStore.releaseControl(requestId, fingerprint);
+        } catch {
+          // Fail closed by leaving the claim intact if release fails.
+        }
+        await emitAudit({ ...auditBase, outcome: 'error', code: 'device_offline' });
+        return Object.freeze({
+          ok: false,
+          code: 'device_offline',
+          retryable: true,
+          error: 'Device is offline; command was not sent',
+          recovery: offlineRecovery(device)
+        });
       }
 
       const run = (async () => {
