@@ -584,10 +584,17 @@ function resolveEntitlementSummary({
 
   // DoorDash enforces one DashPass promo per order and caps discount at both
   // perOrderLimitCents and order subtotal (excluding taxes, fees, and tip).
-  const orderedMatches = [...matchingOrders].sort(
-    (a, b) => a.redeemedAt - b.redeemedAt || a.orderId.localeCompare(b.orderId)
-  );
-  const appliedOrders = orderedMatches.map(order => {
+  // Prioritize explicitly attributed orders so earlier untagged excess orders
+  // cannot displace a tagged redemption, then restore chronological ordering.
+  const prioritizedMatches = [...matchingOrders].sort((a, b) => {
+    const aTagged = a.entitlementId === entitlement.id ? 0 : 1;
+    const bTagged = b.entitlementId === entitlement.id ? 0 : 1;
+    return aTagged - bTagged || a.redeemedAt - b.redeemedAt || a.orderId.localeCompare(b.orderId);
+  });
+  const selectedMatches = prioritizedMatches
+    .slice(0, entitlement.maxRedemptions)
+    .sort((a, b) => a.redeemedAt - b.redeemedAt || a.orderId.localeCompare(b.orderId));
+  const countedRedemptions = selectedMatches.map(order => {
     const appliedValueCents = Math.min(order.promoAppliedCents, entitlement.perOrderLimitCents, order.subtotalCents);
     const cappedByPerOrderLimit = order.promoAppliedCents > entitlement.perOrderLimitCents;
     const cappedBySubtotal = order.promoAppliedCents > order.subtotalCents;
@@ -610,9 +617,8 @@ function resolveEntitlementSummary({
     });
   });
 
-  const countedRedemptions = appliedOrders.slice(0, entitlement.maxRedemptions);
   const recordedRedemptionsUsed = countedRedemptions.length;
-  const excessRedemptions = Math.max(0, appliedOrders.length - entitlement.maxRedemptions);
+  const excessRedemptions = Math.max(0, matchingOrders.length - entitlement.maxRedemptions);
   const recordedRemaining = Math.max(0, entitlement.maxRedemptions - recordedRedemptionsUsed);
   const redeemedValueCents = countedRedemptions.reduce((sum, item) => sum + item.appliedValueCents, 0);
   const fullyDiscountedOrderCount = countedRedemptions.filter(item => item.isFullyDiscounted).length;
@@ -864,6 +870,9 @@ export function createDoorDashBenefitsAdapter({
           throw new Error('Malformed store response');
         }
         if (result.created) {
+          if (stableEntrySignature(stored) !== stableEntrySignature(entry)) {
+            throw new Error('Malformed store response');
+          }
           return Object.freeze({ ok: true, deduplicated: false, entry: stored });
         }
         if (stableEntrySignature(stored) === stableEntrySignature(entry)) {
@@ -954,9 +963,12 @@ export function createDoorDashBenefitsAdapter({
         const normalizedRedemptions = snapshot.redemptions.map(item =>
           normalizeRedemption(item, EVIDENCE_SOURCES.DIRECT_API)
         );
-        const confirmedAccounts = Array.isArray(snapshot.confirmedAccountIds)
-          ? snapshot.confirmedAccountIds
-          : accountIds;
+        if (snapshot.confirmedAccountIds !== undefined && !Array.isArray(snapshot.confirmedAccountIds)) {
+          throw new Error('Malformed direct snapshot');
+        }
+        const confirmedAccounts = snapshot.confirmedAccountIds === undefined
+          ? accountIds
+          : snapshot.confirmedAccountIds.map(id => assertSafeId(id, 'confirmedAccountIds[]'));
         directRedemptions = normalizedRedemptions;
         for (const accountId of confirmedAccounts) {
           directAccountStates.set(accountId, { ok: true, fetchedAt });
@@ -995,7 +1007,12 @@ export function createDoorDashBenefitsAdapter({
         const normalizedReceipts = result.receipts.map(item =>
           normalizeRedemption(item, EVIDENCE_SOURCES.RECEIPT)
         );
-        const syncedAccounts = Array.isArray(result.syncedAccountIds) ? result.syncedAccountIds : accountIds;
+        if (result.syncedAccountIds !== undefined && !Array.isArray(result.syncedAccountIds)) {
+          throw new Error('Malformed receipt response');
+        }
+        const syncedAccounts = result.syncedAccountIds === undefined
+          ? accountIds
+          : result.syncedAccountIds.map(id => assertSafeId(id, 'syncedAccountIds[]'));
         receiptRedemptions = normalizedReceipts;
         for (const accountId of syncedAccounts) {
           receiptSyncByAccount.set(accountId, syncedAt);

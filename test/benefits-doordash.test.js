@@ -1916,3 +1916,99 @@ test('rejects duplicate card transaction IDs and fails closed on malformed listM
     assert.equal(res.error, 'Benefits store unavailable');
   }
 });
+
+test('review regressions: store created payload mismatch, malformed coverage metadata, and tagged order precedence over excess', async () => {
+  // 1. Store returning created: true with altered normalized payload fails closed with 503.
+  const tamperedStoreAdapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => OCT_MID,
+    store: {
+      async putManualEntryIfAbsent(entry) {
+        return { created: true, entry: { ...entry, remainingCount: 2 } };
+      },
+      async listManualEntries() { return []; }
+    }
+  });
+  const tamperedRes = await tamperedStoreAdapter.recordManualFallback(OWNER, {
+    kind: 'confirm_unused',
+    idempotencyKey: 'tamper-create-key',
+    entitlementId: 'dashpass-2026-10-non-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+    attestedAt: OCT_MID,
+    remainingCount: 1
+  });
+  assert.equal(tamperedRes.ok, false);
+  assert.equal(tamperedRes.status, 503);
+  assert.equal(tamperedRes.error, 'Benefits store unavailable');
+
+  // 2. Non-array confirmedAccountIds / syncedAccountIds fail closed without marking accounts confirmed/synced.
+  const badCoverageAdapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => OCT_MID,
+    directProvider: {
+      async fetchAccountSnapshot() {
+        return { fetchedAt: OCT_MID, confirmedAccountIds: 'acct-consumer', redemptions: [] };
+      }
+    },
+    receiptProvider: {
+      async fetchReceipts() {
+        return { syncedAt: OCT_MID, syncedAccountIds: 'acct-consumer', receipts: [] };
+      }
+    }
+  });
+  const badCovRes = await badCoverageAdapter.syncAndReconcile(OWNER, { entitlements: sampleEntitlements() });
+  assert.equal(badCovRes.ok, true);
+  assert.equal(badCovRes.capabilities.directAccountApi.state, 'error');
+  assert.equal(badCovRes.capabilities.receiptEvidence.state, 'error');
+  for (const item of badCovRes.entitlements) {
+    assert.equal(item.status, BENEFIT_EVIDENCE_STATUS.UNVERIFIED);
+  }
+
+  // 3. Earlier untagged excess order cannot displace a later explicitly tagged redemption.
+  const oct4 = Date.parse('2026-10-04T12:00:00.000Z');
+  const oct8 = Date.parse('2026-10-08T12:00:00.000Z');
+  const excessAdapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => OCT_MID,
+    receiptProvider: {
+      async fetchReceipts() {
+        return {
+          syncedAt: OCT_MID,
+          receipts: [
+            {
+              orderId: 'untagged-excess-oct4',
+              accountId: 'acct-consumer',
+              category: DOORDASH_PROMO_CATEGORIES.RESTAURANT,
+              redeemedAt: oct4,
+              promoAppliedCents: 650,
+              cardChargeCents: 500
+            }
+          ]
+        };
+      }
+    }
+  });
+  await excessAdapter.recordManualFallback(OWNER, {
+    kind: 'redemption',
+    idempotencyKey: 'tagged-oct8-key',
+    entitlementId: 'dashpass-2026-10-restaurant',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.RESTAURANT,
+    orderId: 'tagged-oct8',
+    redeemedAt: oct8,
+    promoAppliedCents: 1500,
+    cardChargeCents: 0
+  });
+  const excessRes = await excessAdapter.syncAndReconcile(OWNER, {
+    entitlements: [sampleEntitlements()[0]]
+  });
+  const restItem = excessRes.entitlements[0];
+  assert.equal(restItem.status, BENEFIT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+  assert.equal(restItem.redeemedValueCents, 1500);
+  assert.equal(restItem.excessRedemptions, 1);
+  assert.deepEqual(restItem.redemptions.map(r => r.orderId), ['tagged-oct8']);
+});
