@@ -532,16 +532,40 @@ function addUniqueIndex(map, key, card) {
  if (map.get(key) !== card) map.set(key, AMBIGUOUS);
 }
 
+const POSTING_LAG_SECONDS = 14 * 86400;
+
 function resolveOfferCardIdentity(offer, indexes) {
  const { cardsBySourceId, cardsByAccountId, byDescriptor, byIssuerLast4, byProfileLast4, byOpened, byLast4Opened } = indexes;
  const rawStableId = firstText(offer, ['stableAccountId'], 210).toLowerCase();
- if (rawStableId && cardsByAccountId.has(rawStableId)) {
-  return cardsByAccountId.get(rawStableId);
+ if (rawStableId) {
+  if (cardsByAccountId.has(rawStableId)) return cardsByAccountId.get(rawStableId);
+  return normalizeAccountIdentity({
+   stableAccountId: offer.stableAccountId,
+   issuer: offer.issuer,
+   bank: offer.bank,
+   cardName: offer.cardName,
+   card: offer.card,
+   product: offer.product,
+   profileId: offer.profileId,
+   profile: offer.profile,
+   last4: offer.last4
+  });
  }
  const directAccountId = firstText(offer, ['accountId'], 128);
  if (directAccountId) {
   const key = `acct:${directAccountId.toLowerCase()}`;
   if (cardsByAccountId.has(key)) return cardsByAccountId.get(key);
+  return normalizeAccountIdentity({
+   accountId: offer.accountId,
+   issuer: offer.issuer,
+   bank: offer.bank,
+   cardName: offer.cardName,
+   card: offer.card,
+   product: offer.product,
+   profileId: offer.profileId,
+   profile: offer.profile,
+   last4: offer.last4
+  });
  }
  const refCardId = firstText(offer, ['cardId'], 128);
  if (refCardId && cardsBySourceId.has(refCardId)) {
@@ -682,6 +706,8 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
   const cadence = canonicalCadence(firstText(raw, ['cadence'], 40));
   const totalUsed = firstNonNegNumber(raw, ['totalUsed', 'total_used'], 0);
   const totalAvailable = firstNonNegNumber(raw, ['totalAvailable', 'total_available'], 1);
+  const maxTimes = firstNonNegNumber(raw, ['maxTimes', 'max_times'], 0);
+  const capMode = (raw.capMode === 'per_use' || raw.capMode === 'total') ? raw.capMode : 'unspecified';
 
   const existing = byEntitlement.get(entitlementId);
   if (!existing) {
@@ -704,6 +730,8 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
     cardPointersStatus,
     totalUsed,
     totalAvailable,
+    maxTimes,
+    capMode,
     redeemedDate,
     syncedAt,
     sourceOfferIds: sourceOfferId ? [sourceOfferId] : []
@@ -775,35 +803,39 @@ function evidenceMatchesExplicitRefs(record, entitlement) {
  return true;
 }
 
-function evidenceMatchesAccount(record, entitlement, accountLast4Index) {
+function evidenceAccountMatchStatus(record, entitlement, accountLast4Index) {
  const recProfile = normalizeToken(firstText(record, ['profileId', 'profile'], 64));
- if (recProfile && entitlement.profileId && recProfile !== entitlement.profileId) return false;
+ if (recProfile && entitlement.profileId && recProfile !== entitlement.profileId) return 'none';
  const hasStable = Boolean(record.stableAccountId);
  const hasAccount = Boolean(record.accountId);
  const recordLast4 = normalizeLast4(record.last4);
- if (recordLast4 === null) return false;
+ if (recordLast4 === null) return 'none';
  const recordIssuer = normalizeToken(firstText(record, ['issuer', 'bank'], 80));
  const hasAccountMeta = Boolean(recProfile || hasStable || hasAccount || recordLast4 || recordIssuer);
 
- if (hasStable && String(record.stableAccountId).trim().toLowerCase() !== entitlement.stableAccountId) return false;
- if (hasAccount && `acct:${String(record.accountId).trim().toLowerCase()}` !== entitlement.stableAccountId) return false;
- if (recordIssuer && recordIssuer !== normalizeToken(entitlement.issuer)) return false;
+ if (hasStable && String(record.stableAccountId).trim().toLowerCase() !== entitlement.stableAccountId) return 'none';
+ if (hasAccount && `acct:${String(record.accountId).trim().toLowerCase()}` !== entitlement.stableAccountId) return 'none';
+ if (recordIssuer && recordIssuer !== normalizeToken(entitlement.issuer)) return 'none';
  if (recordLast4) {
-  if (!entitlement.last4 || recordLast4 !== entitlement.last4) return false;
+  if (!entitlement.last4 || recordLast4 !== entitlement.last4) return 'none';
   if (!hasStable && !hasAccount && rawRefText(record, 'entitlementId') !== entitlement.entitlementId && accountLast4Index) {
    const key = recProfile
     ? (recordIssuer ? `pi:${recProfile}:${recordIssuer}:${recordLast4}` : `p:${recProfile}:${recordLast4}`)
     : (recordIssuer ? `i:${recordIssuer}:${recordLast4}` : `l:${recordLast4}`);
    const resolved = accountLast4Index.get(key);
-   if (resolved === AMBIGUOUS) return false;
-   if (resolved && resolved !== entitlement.stableAccountId) return false;
+   if (resolved === AMBIGUOUS) return 'ambiguous';
+   if (resolved && resolved !== entitlement.stableAccountId) return 'none';
   }
  }
 
- if (rawRefText(record, 'entitlementId') === entitlement.entitlementId) return true;
- if (hasStable || hasAccount) return true;
- if (!hasAccountMeta) return false;
- return Boolean(recordLast4);
+ if (rawRefText(record, 'entitlementId') === entitlement.entitlementId) return 'match';
+ if (hasStable || hasAccount) return 'match';
+ if (!hasAccountMeta) return 'none';
+ return recordLast4 ? 'match' : 'none';
+}
+
+function evidenceMatchesAccount(record, entitlement, accountLast4Index) {
+ return evidenceAccountMatchStatus(record, entitlement, accountLast4Index) === 'match';
 }
 
 function evidenceMatchesMerchant(record, entitlement) {
@@ -815,7 +847,12 @@ function evidenceMatchesMerchant(record, entitlement) {
  return [entMerchant, entTitle].some(term => term && (recMerchant.includes(term) || term.includes(recMerchant)));
 }
 
-function evidenceMatchesPeriod(record, entitlement) {
+function isFinancialCreditRecord(item) {
+ const itemType = normalizeToken(firstText(item, ['type'], 40));
+ return itemType === 'statement credit' || itemType === 'reimbursement' || itemType === 'credit' || item.isReimbursement === true;
+}
+
+function evidenceMatchesPeriod(record, entitlement, { isCredit = false } = {}) {
  const entPeriod = entitlement.periodKey;
  const explicitRecPeriod = firstText(record, ['periodKey'], 16);
  const recPeriod = deriveEvidencePeriod(record);
@@ -833,12 +870,20 @@ function evidenceMatchesPeriod(record, entitlement) {
  const hasExplicitBounds = Boolean(entitlement.periodStart || entitlement.expiration);
  const startSec = hasExplicitBounds ? parseBoundarySeconds(entitlement.periodStart, false) : null;
  const endSec = hasExplicitBounds ? parseBoundarySeconds(entitlement.expiration, true) : null;
+ const qualifyingSec = isCredit ? firstTimestamp(record, ['qualifyingChargeAt', 'qualifyingChargeDate', 'chargeDate']) : null;
  const recSec = firstTimestamp(record, ['postedAt', 'observedAt']) ?? parseBoundarySeconds(recPeriod, false);
+ const effectiveCreditEndSec = endSec !== null
+  ? (isCredit && (qualifyingSec !== null || (entPeriod && explicitRecPeriod)) ? endSec + POSTING_LAG_SECONDS : endSec)
+  : null;
 
  if (exactRefMatch) {
+  if (qualifyingSec !== null) {
+   if (startSec !== null && qualifyingSec < startSec) return false;
+   if (endSec !== null && qualifyingSec > endSec) return false;
+  }
   if (recSec !== null) {
    if (startSec !== null && recSec < startSec) return false;
-   if (endSec !== null && recSec > endSec) return false;
+   if (effectiveCreditEndSec !== null && recSec > effectiveCreditEndSec) return false;
   }
   return true;
  }
@@ -852,12 +897,16 @@ function evidenceMatchesPeriod(record, entitlement) {
  }
 
  if (hasExplicitBounds) {
+  if (qualifyingSec !== null) {
+   if (startSec !== null && qualifyingSec < startSec) return false;
+   if (endSec !== null && qualifyingSec > endSec) return false;
+  }
   if (recSec === null) {
    // Narrower date bounds require a concrete date when periodKey alone is insufficient.
    if (!entPeriod || startSec !== null) return false;
   } else {
    if (startSec !== null && recSec < startSec) return false;
-   if (endSec !== null && recSec > endSec) return false;
+   if (effectiveCreditEndSec !== null && recSec > effectiveCreditEndSec) return false;
   }
  }
  return true;
@@ -935,7 +984,7 @@ export function reconcileEntitlements({
  const reversedUnscopedBySource = new Set();
  for (const item of financialEvidence) {
   if (!item || typeof item !== 'object') continue;
-  const itemStatus = normalizeToken(firstText(item, ['status'], 32) || 'posted');
+  const itemStatus = normalizeToken(firstText(item, ['status'], 32)) || 'unknown';
   const evidenceId = firstText(item, ['id', 'evidenceId'], 128);
   if (!evidenceId || (itemStatus !== 'reversed' && itemStatus !== 'void')) continue;
   const srcScope = financialSourceOf(item);
@@ -952,9 +1001,8 @@ export function reconcileEntitlements({
  const creditCandidateEntIds = new Map();
  for (const item of financialEvidence) {
   if (!item || typeof item !== 'object' || isFutureItem(item)) continue;
-  const itemStatus = normalizeToken(firstText(item, ['status'], 32) || 'posted');
-  const itemType = normalizeToken(firstText(item, ['type'], 40));
-  const isCredit = itemType === 'statement credit' || itemType === 'reimbursement' || itemType === 'credit' || item.isReimbursement === true;
+  const itemStatus = normalizeToken(firstText(item, ['status'], 32)) || 'unknown';
+  const isCredit = isFinancialCreditRecord(item);
   const evidenceId = firstText(item, ['id', 'evidenceId'], 128);
   if (!isCredit || itemStatus !== 'posted' || !evidenceId) continue;
   const srcScope = financialSourceOf(item);
@@ -963,7 +1011,7 @@ export function reconcileEntitlements({
    if (evidenceMatchesExplicitRefs(item, ent) &&
        evidenceMatchesAccount(item, ent, accountLast4Index) &&
        evidenceMatchesMerchant(item, ent) &&
-       evidenceMatchesPeriod(item, ent)) {
+       evidenceMatchesPeriod(item, ent, { isCredit: true })) {
     const key = scopedTxKey(ent.stableAccountId, srcScope, evidenceId);
     postedCreditScopedIds.add(key);
     let candidates = creditCandidateEntIds.get(key);
@@ -987,17 +1035,21 @@ export function reconcileEntitlements({
   const matchingCharges = [];
   const ambiguousCredits = [];
   const unidentifiedCredits = [];
+  const unknownStatusCredits = [];
   const futureDatedEntries = [];
 
   for (const item of financialEvidence) {
    if (!item || typeof item !== 'object') continue;
+   const isCredit = isFinancialCreditRecord(item);
    if (!evidenceMatchesExplicitRefs(item, ent) ||
-       !evidenceMatchesAccount(item, ent, accountLast4Index) ||
        !evidenceMatchesMerchant(item, ent) ||
-       !evidenceMatchesPeriod(item, ent)) {
+       !evidenceMatchesPeriod(item, ent, { isCredit })) {
     continue;
    }
-   const itemStatus = normalizeToken(firstText(item, ['status'], 32) || 'posted');
+   const acctMatch = evidenceAccountMatchStatus(item, ent, accountLast4Index);
+   if (acctMatch === 'none') continue;
+
+   const itemStatus = normalizeToken(firstText(item, ['status'], 32)) || 'unknown';
    const itemType = normalizeToken(firstText(item, ['type'], 40));
    const amountCents = toCents(item, 'amountCents', 'amount');
    const evidenceId = firstText(item, ['id', 'evidenceId'], 128);
@@ -1006,7 +1058,7 @@ export function reconcileEntitlements({
    const observedAt = safeDateText(item, ['postedAt', 'observedAt'], 40);
 
    if (itemStatus === 'reversed' || itemStatus === 'void' || isReversedFor(ent.stableAccountId, srcScope, evidenceId)) {
-    if (itemStatus === 'reversed' || itemStatus === 'void') {
+    if (acctMatch === 'match' && (itemStatus === 'reversed' || itemStatus === 'void')) {
      const reversedKind = Object.hasOwn(ALLOWED_REVERSED_KINDS, itemType)
       ? ALLOWED_REVERSED_KINDS[itemType]
       : 'transaction_reversed';
@@ -1022,12 +1074,18 @@ export function reconcileEntitlements({
     continue;
    }
 
+   if (acctMatch === 'ambiguous') {
+    if (isCredit) {
+     ambiguousCredits.push({ scopedId: scopedId || `ambig:${observedAt}:${amountCents}`, amountCents, observedAt });
+    }
+    continue;
+   }
+
    if (isFutureItem(item)) {
     futureDatedEntries.push({ amountCents, observedAt });
     continue;
    }
 
-   const isCredit = itemType === 'statement credit' || itemType === 'reimbursement' || itemType === 'credit' || item.isReimbursement === true;
    if (isCredit) {
     if (itemStatus === 'posted') {
      if (!evidenceId) {
@@ -1040,8 +1098,13 @@ export function reconcileEntitlements({
       continue;
      }
      if (consumedCreditIds.has(scopedId)) continue;
-    } else if (scopedId && postedCreditScopedIds.has(scopedId)) {
-     // Pending copy superseded by a posted snapshot of the same transaction ID.
+    } else if (itemStatus === 'pending') {
+     if (scopedId && postedCreditScopedIds.has(scopedId)) {
+      // Pending copy superseded by a posted snapshot of the same transaction ID.
+      continue;
+     }
+    } else {
+     unknownStatusCredits.push({ amountCents, observedAt });
      continue;
     }
     matchingCredits.push({ itemStatus, amountCents, scopedId, observedAt });
@@ -1104,6 +1167,17 @@ export function reconcileEntitlements({
    });
   }
 
+  for (const unk of unknownStatusCredits) {
+   evidence.push({
+    source: 'financial',
+    kind: 'unknown_status_statement_credit',
+    verified: false,
+    observedAt: unk.observedAt,
+    amountCents: unk.amountCents,
+    summary: 'Statement credit missing explicit posted status; retained as unverified'
+   });
+  }
+
   for (const fut of futureDatedEntries) {
    evidence.push({
     source: 'financial',
@@ -1154,7 +1228,11 @@ export function reconcileEntitlements({
   const cpReportsUnused = ent.cardPointersStatus === 'active' || ent.cardPointersStatus === 'snoozed';
   const conservativeZeroBalance = expired || ent.cardPointersStatus === 'redeemed' || ent.cardPointersStatus === 'unknown';
   const finAuthoritative = finFreshness.status === SOURCE_STATE.FRESH && finFreshness.authoritative === true;
-  const entitlementAmountCents = ent.valueCents;
+  const useCount = Math.max(1, Math.trunc(ent.totalAvailable || 1), Math.trunc(ent.maxTimes || 0));
+  const multiUseCapAmbiguous = useCount > 1 && ent.capMode !== 'per_use' && ent.capMode !== 'total';
+  const entitlementAmountCents = useCount > 1 && ent.capMode === 'per_use'
+   ? ent.valueCents * useCount
+   : ent.valueCents;
 
   let status;
   let confidence;
@@ -1172,7 +1250,10 @@ export function reconcileEntitlements({
   const receiptTotalCents = matchingReceipts.reduce((sum, r) => sum + toCents(r, 'amountCents', 'amount'), 0);
   const hasUnresolvedReceipts = matchingReceipts.length > 0 && (postedCreditCents === 0 || receiptTotalCents > postedCreditCents);
 
-  const fullyReimbursed = postedCreditCents > 0 && (entitlementAmountCents === 0 || postedCreditCents >= entitlementAmountCents);
+  const fullyReimbursed =
+   !multiUseCapAmbiguous &&
+   postedCreditCents > 0 &&
+   (entitlementAmountCents === 0 || postedCreditCents >= entitlementAmountCents);
   const hasPendingOrUnresolved =
    pendingCreditCount > 0 ||
    pendingChargeCount > 0 ||
@@ -1180,6 +1261,7 @@ export function reconcileEntitlements({
    hasUnresolvedReceipts ||
    ambiguousCredits.length > 0 ||
    unidentifiedCredits.length > 0 ||
+   unknownStatusCredits.length > 0 ||
    futureDatedEntries.length > 0;
 
   if (fullyReimbursed) {
@@ -1194,8 +1276,12 @@ export function reconcileEntitlements({
   } else if (postedCreditCents > 0) {
    partiallyRedeemed = true;
    redeemedAmountCents = postedCreditCents;
-   remainingAmountCents = conservativeZeroBalance ? 0 : Math.max(0, entitlementAmountCents - postedCreditCents);
-   if (hasPendingOrUnresolved) {
+   remainingAmountCents = (conservativeZeroBalance || multiUseCapAmbiguous) ? 0 : Math.max(0, entitlementAmountCents - postedCreditCents);
+   if (multiUseCapAmbiguous) {
+    status = RECONCILIATION_STATUS.UNVERIFIED;
+    confidence = CONFIDENCE_LEVEL.LOW;
+    drift = 'multi_use_cap_unverified';
+   } else if (hasPendingOrUnresolved) {
     status = RECONCILIATION_STATUS.UNVERIFIED;
     confidence = CONFIDENCE_LEVEL.LOW;
     drift = ambiguousCredits.length > 0 ? 'ambiguous_financial_match' : 'pending_reimbursement_confirmation';
@@ -1354,19 +1440,15 @@ export function createCardPointersMcpAdapter({
  }
 
  async function rpc(method, params = {}, signal, { deadlineSec = null } = {}) {
-  const token = await getAccessToken();
-  if (typeof token !== 'string' || !token.trim()) {
-   return { ok: false, reason: 'missing_credentials', entitlementRequired: false };
-  }
-  if (deadlineSec !== null) {
-   const currentSec = toTimestampSeconds(now());
-   if (currentSec === null || deadlineSec <= currentSec) {
-    return { ok: false, reason: 'consent_expired', entitlementRequired: false };
-   }
-  }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(Error('timeout')), timeoutMs);
-  const onAbort = () => controller.abort(signal.reason || Error('aborted'));
+  let rejectAbort;
+  const abortPromise = new Promise((_, reject) => { rejectAbort = reject; });
+  const triggerAbort = reason => {
+   controller.abort(reason);
+   rejectAbort(reason);
+  };
+  const timer = setTimeout(() => triggerAbort(Error('timeout')), timeoutMs);
+  const onAbort = () => triggerAbort(signal.reason || Error('aborted'));
   if (signal) {
    if (signal.aborted) {
     clearTimeout(timer);
@@ -1376,6 +1458,23 @@ export function createCardPointersMcpAdapter({
   }
 
   try {
+   let token;
+   try {
+    token = await Promise.race([Promise.resolve().then(() => getAccessToken()), abortPromise]);
+   } catch {
+    if (signal?.aborted) return { ok: false, reason: 'aborted', entitlementRequired: false };
+    if (controller.signal.aborted) return { ok: false, reason: 'timeout', entitlementRequired: false };
+    return { ok: false, reason: 'missing_credentials', entitlementRequired: false };
+   }
+   if (typeof token !== 'string' || !token.trim()) {
+    return { ok: false, reason: 'missing_credentials', entitlementRequired: false };
+   }
+   if (deadlineSec !== null) {
+    const currentSec = toTimestampSeconds(now());
+    if (currentSec === null || deadlineSec <= currentSec) {
+     return { ok: false, reason: 'consent_expired', entitlementRequired: false };
+    }
+   }
    const response = await fetchImpl(canonicalEndpoint, {
     method: 'POST',
     headers: {

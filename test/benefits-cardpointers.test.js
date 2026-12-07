@@ -1591,7 +1591,9 @@ test('review regressions: PAN screening across metadata, canonical/discriminator
   ]
  });
  assert.equal(p2CreditRec.entitlements.find(e => e.profileId === 'p2').status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
- assert.equal(p2CreditRec.entitlements.find(e => e.profileId === 'p1').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(p2CreditRec.entitlements.find(e => e.profileId === 'p1').status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(p2CreditRec.entitlements.find(e => e.profileId === 'p1').redeemedAmountCents, 0);
+ assert.equal(p2CreditRec.entitlements.find(e => e.profileId === 'p1').drift, 'ambiguous_financial_match');
 
  // Narrow validity bounds inside periodKey, reversed row invalidating posted copy, ID-less credit, partial+pending, and redeemed+charge conservative 0 balance
  const edgeEnts = deduplicateOffers([
@@ -1739,7 +1741,8 @@ test('review regressions round 3: numeric PANs, future freshness/tx, partial car
  const rA = rec3.entitlements.find(e => e.entitlementId === entA.entitlementId);
  const rC = rec3.entitlements.find(e => e.entitlementId === entC.entitlementId);
  const rLong = rec3.entitlements.find(e => e.entitlementId === entLong.entitlementId);
- assert.equal(rA.status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(rA.status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(rA.drift, 'ambiguous_financial_match');
  assert.equal(rA.redeemedAmountCents, 0);
  assert.equal(JSON.stringify(rA).includes('4111'), false);
  assert.ok(rA.evidence.some(ev => ev.kind === 'transaction_reversed'));
@@ -1757,4 +1760,86 @@ test('review regressions round 3: numeric PANs, future freshness/tx, partial car
   entitlement: { title: 'Card 4111-1111-1111-1111 Offer', cardName: 'Card 4111 1111 1111 1111' }
  });
  assert.equal(JSON.stringify(panFallback).includes('4111'), false);
+
+ // 5. Round-4 regressions: unmatched explicit accountId never falls back to weaker last4; missing credit status stays unverified; late Jan credit with Dec periodKey matches Dec; multi-use caps; getAccessToken timeout/abort bound.
+ const unmatchedExplicit = deduplicateOffers([
+  { id: 'o-b', accountId: 'acct-b-missing', last4: '1111', bank: 'SyntheticBank', card: 'Card C', profile: 'p1', merchant: 'SyntheticShop', title: 'Offer B', valueCents: 500 }
+ ], walletCards);
+ assert.equal(unmatchedExplicit.entitlements.length, 1);
+ assert.equal(unmatchedExplicit.entitlements[0].stableAccountId, 'acct:acct-b-missing');
+
+ const missingStatusEnt = deduplicateOffers([
+  { id: 'o-ms', cardId: 'wc', merchant: 'SyntheticMissingStatus', title: 'Offer', periodKey: '2026-12', valueCents: 1000, status: 'active' }
+ ], walletCards).entitlements[0];
+ const missingStatusRec = reconcileEntitlements({
+  entitlements: [missingStatusEnt],
+  cards: walletCards,
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finFresh,
+  now: fixedNow,
+  financialEvidence: [
+   { id: 'tx-no-status', accountId: 'acct-c', merchant: 'SyntheticMissingStatus', type: 'statement_credit', amountCents: 1000, postedAt: '2026-12-04T10:00:00Z' }
+  ]
+ });
+ assert.equal(missingStatusRec.entitlements[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(missingStatusRec.entitlements[0].redeemedAmountCents, 0);
+
+ // Late Jan 2 credit carrying periodKey: '2026-12' for Dec membership expiring 2026-12-31 is attributed to Dec!
+ const janNow = () => Date.parse('2027-01-05T12:00:00Z') / 1000;
+ const decMemEnt = deduplicateOffers([
+  { id: 'o-dec-mem', cardId: 'wc', merchant: 'SyntheticMem', title: 'Dec Membership', cadence: 'monthly', periodKey: '2026-12', expiration: '2026-12-31', valueCents: 1000, status: 'active' }
+ ], walletCards).entitlements[0];
+ const lateCreditRec = reconcileEntitlements({
+  entitlements: [decMemEnt],
+  cards: walletCards,
+  cardPointersFreshness: evaluateSourceFreshness({ fetchedAt: '2027-01-05T11:00:00Z', now: janNow, mode: 'live' }),
+  financialFreshness: evaluateSourceFreshness({ fetchedAt: '2027-01-05T11:00:00Z', now: janNow, mode: 'live', authoritative: true }),
+  now: janNow,
+  financialEvidence: [
+   { id: 'tx-jan2', accountId: 'acct-c', merchant: 'SyntheticMem', type: 'statement_credit', status: 'posted', periodKey: '2026-12', amountCents: 1000, postedAt: '2027-01-02T10:00:00Z' }
+  ]
+ });
+ assert.equal(lateCreditRec.entitlements[0].status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+ assert.equal(lateCreditRec.entitlements[0].redeemedAmountCents, 1000);
+
+ // Multi-use offer: explicit per_use cap (2 x $10 = $20) leaves $10 remaining after one $10 credit; unspecified multi-use cap stays UNVERIFIED (not VERIFIED_REDEEMED).
+ const multiUseEnts = deduplicateOffers([
+  { id: 'o-mu-per', cardId: 'wc', merchant: 'SyntheticPerUse', title: 'Per Use', periodKey: '2026-12', valueCents: 1000, totalAvailable: 2, capMode: 'per_use', status: 'active' },
+  { id: 'o-mu-unk', cardId: 'wc', merchant: 'SyntheticUnkUse', title: 'Unk Use', periodKey: '2026-12', valueCents: 1000, totalAvailable: 2, status: 'active' }
+ ], walletCards).entitlements;
+ const muRec = reconcileEntitlements({
+  entitlements: multiUseEnts,
+  cards: walletCards,
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finFresh,
+  now: fixedNow,
+  financialEvidence: [
+   { id: 'tx-mu-1', accountId: 'acct-c', merchant: 'SyntheticPerUse', type: 'statement_credit', status: 'posted', amountCents: 1000, postedAt: '2026-12-03T10:00:00Z' },
+   { id: 'tx-mu-2', accountId: 'acct-c', merchant: 'SyntheticUnkUse', type: 'statement_credit', status: 'posted', amountCents: 1000, postedAt: '2026-12-03T10:00:00Z' }
+  ]
+ });
+ const rPerUse = muRec.entitlements.find(e => e.merchant === 'SyntheticPerUse');
+ const rUnkUse = muRec.entitlements.find(e => e.merchant === 'SyntheticUnkUse');
+ assert.equal(rPerUse.status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(rPerUse.entitlementAmountCents, 2000);
+ assert.equal(rPerUse.redeemedAmountCents, 1000);
+ assert.equal(rPerUse.remainingAmountCents, 1000);
+ assert.equal(rUnkUse.status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(rUnkUse.recommendedAction, 'none');
+
+ // Stalled or rejecting getAccessToken respects timeoutMs / AbortSignal cleanly without hanging.
+ const stalledTokAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => new Promise(() => {}),
+  fetchImpl: async () => { throw Error('should not fetch'); },
+  timeoutMs: 25
+ });
+ const stalledRes = await stalledTokAdapter.discoverCapabilities();
+ assert.equal(stalledRes.available, false);
+ assert.equal(stalledRes.reason, 'timeout');
+
+ const rejectTokAdapter = createCardPointersMcpAdapter({
+  getAccessToken: async () => { throw Error('vault down'); },
+  fetchImpl: async () => { throw Error('should not fetch'); }
+ });
+ assert.equal((await rejectTokAdapter.discoverCapabilities()).reason, 'missing_credentials');
 });
