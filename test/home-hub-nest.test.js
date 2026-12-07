@@ -319,6 +319,23 @@ test('normalizeNestDevice strips secrets, stream URLs, tokens, and unknown trait
   assert.equal(sparse.model, 'unknown');
   assert.equal(sparse.traits.connectivity.status, 'UNKNOWN');
 
+  // Unsafe strings in customName, fan.timerTimeout, model, and category are stripped or fall back to unknown
+  const unsafeLabels = normalizeNestDevice({
+    id: 'dev-unsafe-labels',
+    room: 'family',
+    model: 'rtsps://private.example/model?token=secret',
+    category: 'token=secret-cat',
+    traits: {
+      'sdm.devices.traits.Info': { customName: 'rtsps://private.example/stream?token=secret' },
+      'sdm.devices.traits.Fan': { timerMode: 'ON', timerTimeout: 'rtsps://private.example/fan?token=secret' }
+    }
+  });
+  assert.equal(unsafeLabels.model, 'unknown');
+  assert.equal(unsafeLabels.category, 'unknown');
+  assert.deepEqual(unsafeLabels.traits.info, {});
+  assert.deepEqual(unsafeLabels.traits.fan, { timerMode: 'ON' });
+  assert.doesNotMatch(JSON.stringify(unsafeLabels), /rtsps:\/\/|token=secret/);
+
   // Prototype property names and non-string traits are never accepted as mapped traits
   const protoTraits = Object.create(null);
   protoTraits.constructor = { evil: true };
@@ -448,6 +465,73 @@ test('unsupported traits, unsupported commands, invalid params, and Alexa bridge
   assert.equal(noFanCtrl.ok, false);
   assert.equal(noFanCtrl.code, 'unsupported_trait');
   assert.equal(h.calls.execute, 0);
+
+  // Model-specific unsupported thermostat mode (Nest Thermostat 2020 only advertises HEAT and OFF)
+  const unsupportedMode = await h.adapter.executeControl('sess-owner', {
+    deviceId: 'nest-thermostat-2020',
+    command: 'thermostat.set_mode',
+    params: { mode: 'COOL' },
+    requestId: 'req-no-cool',
+    approval: { approved: true, deviceId: 'nest-thermostat-2020', command: 'thermostat.set_mode', requestId: 'req-no-cool' }
+  });
+  assert.equal(unsupportedMode.ok, false);
+  assert.equal(unsupportedMode.code, 'unsupported_trait');
+  assert.equal(h.calls.execute, 0);
+
+  // Supported thermostat mode on the same 2020 device succeeds
+  const supportedMode2020 = await h.adapter.executeControl('sess-owner', {
+    deviceId: 'nest-thermostat-2020',
+    command: 'thermostat.set_mode',
+    params: { mode: 'HEAT' },
+    requestId: 'req-2020-heat',
+    approval: { approved: true, deviceId: 'nest-thermostat-2020', command: 'thermostat.set_mode', requestId: 'req-2020-heat' }
+  });
+  assert.equal(supportedMode2020.ok, true);
+  assert.equal(h.calls.execute, 1);
+
+  // Provider returning a different device ID than requested is rejected across status, control, and media
+  let authzCalled = 0;
+  let approvalCalled = 0;
+  const hMismatch = createHarness({
+    provider: {
+      async getDevice() {
+        return thermostatFixture({ id: 'nest-thermostat-living' });
+      }
+    },
+    options: {
+      authorizeDevice: async () => {
+        authzCalled++;
+        return true;
+      },
+      verifyApproval: async () => {
+        approvalCalled++;
+        return true;
+      }
+    }
+  });
+  assert.equal((await hMismatch.adapter.getDeviceStatus('sess-owner', { deviceId: 'nest-other-id' })).code, 'provider_unavailable');
+  assert.equal(
+    (await hMismatch.adapter.executeControl('sess-owner', {
+      deviceId: 'nest-other-id',
+      command: 'thermostat.set_mode',
+      params: { mode: 'HEAT' },
+      requestId: 'req-id-mismatch',
+      approval: { approved: true }
+    })).code,
+    'provider_unavailable'
+  );
+  assert.equal(
+    (await hMismatch.adapter.requestCameraMedia('sess-owner', {
+      deviceId: 'nest-other-id',
+      mediaKind: 'snapshot',
+      requestId: 'req-media-mismatch'
+    })).code,
+    'provider_unavailable'
+  );
+  assert.equal(authzCalled, 0);
+  assert.equal(approvalCalled, 0);
+  assert.equal(hMismatch.calls.execute, 0);
+  assert.equal(hMismatch.calls.media, 0);
 
   // Unsupported command
   assert.equal(
@@ -1560,6 +1644,104 @@ test('camera media blocks unconsented AI access, enforces single-use consent, an
     })).code,
     'unsupported_trait'
   );
+
+  // Alexa bridge device with camera trait is blocked by bridge_disabled when alexaBridgeEnabled is false
+  let alexaAuthzCalls = 0;
+  let alexaConsentCalls = 0;
+  const hAlexaCam = createHarness({
+    options: {
+      authorizeDevice: async () => {
+        alexaAuthzCalls++;
+        return true;
+      },
+      verifyMediaConsent: async () => {
+        alexaConsentCalls++;
+        return true;
+      }
+    }
+  });
+  hAlexaCam.devices.set(
+    'ha-alexa-cam',
+    cameraFixture({ id: 'ha-alexa-cam', provider: PROVIDERS.HOME_ASSISTANT_ALEXA })
+  );
+  const alexaCamBlocked = await hAlexaCam.adapter.requestCameraMedia('sess-ai', {
+    deviceId: 'ha-alexa-cam',
+    mediaKind: 'snapshot',
+    purpose: 'ai_analysis',
+    requestId: 'm-alexa-cam',
+    consent: {
+      consentId: 'cons-alexa-cam',
+      deviceId: 'ha-alexa-cam',
+      mediaKind: 'snapshot',
+      purpose: 'ai_analysis',
+      expiresAt: BASE_TIME + 60_000,
+      ownerApproved: true
+    }
+  });
+  assert.equal(alexaCamBlocked.ok, false);
+  assert.equal(alexaCamBlocked.code, 'bridge_disabled');
+  assert.equal(alexaAuthzCalls, 0);
+  assert.equal(alexaConsentCalls, 0);
+  assert.equal(hAlexaCam.calls.media, 0);
+
+  // Mutating consent object while verifyMediaConsent is pending cannot bypass single-use consumption
+  const mutableConsent = {
+    consentId: 'cons-original-1',
+    deviceId: 'nest-cam-porch',
+    mediaKind: 'snapshot',
+    purpose: 'ai_analysis',
+    expiresAt: BASE_TIME + 60_000,
+    ownerApproved: true
+  };
+  let releaseVerify;
+  const verifyPending = new Promise(resolve => {
+    releaseVerify = resolve;
+  });
+  let verifyStarted;
+  const verifyEntered = new Promise(resolve => {
+    verifyStarted = resolve;
+  });
+  const hMutate = createHarness({
+    options: {
+      verifyMediaConsent: async ({ consent }) => {
+        verifyStarted();
+        await verifyPending;
+        return consent.ownerApproved === true && consent.consentId === 'cons-original-1';
+      }
+    }
+  });
+  const firstMutatePromise = hMutate.adapter.requestCameraMedia('sess-ai', {
+    deviceId: 'nest-cam-porch',
+    mediaKind: 'snapshot',
+    purpose: 'ai_analysis',
+    requestId: 'm-mutate-1',
+    consent: mutableConsent
+  });
+  await verifyEntered;
+  // Caller mutates consentId and expiresAt mid-verification
+  mutableConsent.consentId = 'cons-decoy-999';
+  mutableConsent.expiresAt = BASE_TIME + 999_999;
+  releaseVerify();
+  const firstMutateRes = await firstMutatePromise;
+  assert.equal(firstMutateRes.ok, true);
+  // Replaying the original consentId must be rejected because the frozen snapshot consumed 'cons-original-1'
+  const replayOriginal = await hMutate.adapter.requestCameraMedia('sess-ai', {
+    deviceId: 'nest-cam-porch',
+    mediaKind: 'snapshot',
+    purpose: 'ai_analysis',
+    requestId: 'm-mutate-2',
+    consent: {
+      consentId: 'cons-original-1',
+      deviceId: 'nest-cam-porch',
+      mediaKind: 'snapshot',
+      purpose: 'ai_analysis',
+      expiresAt: BASE_TIME + 60_000,
+      ownerApproved: true
+    }
+  });
+  assert.equal(replayOriginal.ok, false);
+  assert.equal(replayOriginal.code, 'media_consent_required');
+  assert.equal(hMutate.calls.media, 1);
 });
 
 test('camera media consent rechecks expiry across async hooks and retains unexpired IDs at capacity', async () => {

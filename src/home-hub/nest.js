@@ -192,8 +192,7 @@ export const SUPPORTED_COMMANDS = Object.freeze({
 function sanitizeTrait(trait, rawValue) {
   if (!isObject(rawValue)) return Object.freeze({});
   if (trait === 'info') {
-    const name = typeof rawValue.customName === 'string' ? rawValue.customName.trim().slice(0, 80) : '';
-    return Object.freeze(name ? { customName: name } : {});
+    return Object.freeze(isSafeEventLabel(rawValue.customName) ? { customName: rawValue.customName.trim() } : {});
   }
   if (trait === 'connectivity') {
     const status = rawValue.status === 'ONLINE' || rawValue.status === 'OFFLINE' ? rawValue.status : 'UNKNOWN';
@@ -240,7 +239,7 @@ function sanitizeTrait(trait, rawValue) {
   if (trait === 'fan') {
     const out = {};
     if (FAN_MODES.has(rawValue.timerMode)) out.timerMode = rawValue.timerMode;
-    if (typeof rawValue.timerTimeout === 'string' && rawValue.timerTimeout.length <= 64) {
+    if (typeof rawValue.timerTimeout === 'string' && ISO_TIMESTAMP.test(rawValue.timerTimeout)) {
       out.timerTimeout = rawValue.timerTimeout;
     }
     return Object.freeze(out);
@@ -277,8 +276,10 @@ export function normalizeNestDevice(raw) {
     }
   }
   const online = raw.online === false || traits.connectivity?.status === 'OFFLINE' ? false : true;
-  const model = typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim().slice(0, 80) : 'unknown';
-  const category = typeof raw.category === 'string' && raw.category.trim() ? raw.category.trim().slice(0, 40) : 'unknown';
+  const model = isSafeEventLabel(raw.model) ? raw.model.trim() : 'unknown';
+  const category = isSafeEventLabel(raw.category) && raw.category.trim().length <= 40
+    ? raw.category.trim()
+    : 'unknown';
   const lastSeenAt = Number.isSafeInteger(raw.lastSeenAt) ? raw.lastSeenAt : null;
   return Object.freeze({
     id: raw.id,
@@ -739,6 +740,7 @@ export function createHomeHubNestAdapter({
           return Object.freeze({ ok: false, code: 'not_found', error: 'Device unavailable' });
         }
         device = normalizeNestDevice(raw);
+        if (device.id !== deviceId) throw Error('Device ID mismatch');
       } catch (err) {
         const mapped = mapProviderError(err);
         await emitAudit({ operation: 'get_status', outcome: 'error', code: mapped.code, member, deviceId });
@@ -818,6 +820,7 @@ export function createHomeHubNestAdapter({
           return Object.freeze({ ok: false, code: 'not_found', error: 'Device unavailable' });
         }
         device = normalizeNestDevice(raw);
+        if (device.id !== deviceId) throw Error('Device ID mismatch');
       } catch (err) {
         const mapped = mapProviderError(err);
         await emitAudit({ operation: 'execute_control', outcome: 'error', code: mapped.code, member, deviceId, command, requestId, provider: spec.provider });
@@ -830,6 +833,13 @@ export function createHomeHubNestAdapter({
       if (device.provider !== spec.provider || !device.supportedTraits.includes(spec.requiredTrait)) {
         await emitAudit({ operation: 'execute_control', outcome: 'denied', code: 'unsupported_trait', member, deviceId, room: device.room, command, requestId, provider: spec.provider });
         return Object.freeze({ ok: false, code: 'unsupported_trait', error: 'Device does not support this control trait' });
+      }
+      if (command === 'thermostat.set_mode') {
+        const availableModes = device.traits.thermostat_mode?.availableModes;
+        if (!Array.isArray(availableModes) || !availableModes.includes(normalizedParams.mode)) {
+          await emitAudit({ operation: 'execute_control', outcome: 'denied', code: 'unsupported_trait', member, deviceId, room: device.room, command, requestId, provider: spec.provider });
+          return Object.freeze({ ok: false, code: 'unsupported_trait', error: 'Device does not support the requested thermostat mode' });
+        }
       }
       let approved = false;
       if (approval !== undefined && approval !== null) {
@@ -1015,6 +1025,7 @@ export function createHomeHubNestAdapter({
     },
 
     async requestCameraMedia(session, { deviceId, mediaKind, purpose = 'member_view', requestId, consent, signal } = {}) {
+      const consentSnapshot = isObject(consent) ? Object.freeze({ ...consent }) : null;
       const requiredTrait = Object.hasOwn(MEDIA_KINDS, mediaKind) ? MEDIA_KINDS[mediaKind] : null;
       if (!isSafeId(deviceId) || !isSafeId(requestId) || !requiredTrait || (purpose !== 'member_view' && purpose !== 'ai_analysis')) {
         return Object.freeze({ ok: false, code: 'invalid_request', error: 'Invalid camera media request' });
@@ -1032,10 +1043,15 @@ export function createHomeHubNestAdapter({
           return Object.freeze({ ok: false, code: 'not_found', error: 'Device unavailable' });
         }
         device = normalizeNestDevice(raw);
+        if (device.id !== deviceId) throw Error('Device ID mismatch');
       } catch (err) {
         const mapped = mapProviderError(err);
         await emitAudit({ operation: 'camera_media', outcome: 'error', code: mapped.code, member, deviceId, requestId });
         return Object.freeze(mapped);
+      }
+      if (device.provider === PROVIDERS.HOME_ASSISTANT_ALEXA && !alexaBridgeEnabled) {
+        await emitAudit({ operation: 'camera_media', outcome: 'denied', code: 'bridge_disabled', member, deviceId, room: device.room, requestId, provider: device.provider });
+        return Object.freeze({ ok: false, code: 'bridge_disabled', error: 'Alexa bridge is disabled' });
       }
       if (!(await isAllowed(member, device, 'media_read', { trait: requiredTrait, mediaKind, purpose }))) {
         await emitAudit({ operation: 'camera_media', outcome: 'denied', code: 'forbidden', member, deviceId, room: device.room, requestId, provider: device.provider });
@@ -1051,13 +1067,13 @@ export function createHomeHubNestAdapter({
       if (aiAccess) {
         const currentTime = now();
         const validShape =
-          isObject(consent) &&
-          isSafeId(consent.consentId) &&
-          consent.deviceId === deviceId &&
-          consent.mediaKind === mediaKind &&
-          consent.purpose === 'ai_analysis' &&
-          Number.isSafeInteger(consent.expiresAt) &&
-          consent.expiresAt > currentTime;
+          consentSnapshot !== null &&
+          isSafeId(consentSnapshot.consentId) &&
+          consentSnapshot.deviceId === deviceId &&
+          consentSnapshot.mediaKind === mediaKind &&
+          consentSnapshot.purpose === 'ai_analysis' &&
+          Number.isSafeInteger(consentSnapshot.expiresAt) &&
+          consentSnapshot.expiresAt > currentTime;
         let verified = false;
         if (validShape && typeof verifyMediaConsent === 'function') {
           try {
@@ -1067,13 +1083,13 @@ export function createHomeHubNestAdapter({
               mediaKind,
               purpose: 'ai_analysis',
               requestId,
-              consent
+              consent: consentSnapshot
             })) === true;
           } catch {
             verified = false;
           }
         }
-        if (!verified || consent.expiresAt <= now()) {
+        if (!verified || consentSnapshot.expiresAt <= now()) {
           await emitAudit({ operation: 'camera_media', outcome: 'denied', code: 'media_consent_required', member, deviceId, room: device.room, requestId, provider: device.provider });
           return Object.freeze({ ok: false, code: 'media_consent_required', error: 'Explicit per-use consent is required for AI access to camera media' });
         }
@@ -1096,7 +1112,7 @@ export function createHomeHubNestAdapter({
       if (aiAccess) {
         let consumed;
         try {
-          consumed = (await backingStore.consumeConsent(consent.consentId, consent.expiresAt, now())) === true;
+          consumed = (await backingStore.consumeConsent(consentSnapshot.consentId, consentSnapshot.expiresAt, now())) === true;
         } catch {
           await emitAudit({ operation: 'camera_media', outcome: 'error', code: 'storage_unavailable', member, deviceId, room: device.room, requestId, provider: device.provider });
           return Object.freeze({ ok: false, code: 'storage_unavailable', error: 'Consent store unavailable' });
@@ -1105,7 +1121,7 @@ export function createHomeHubNestAdapter({
           await emitAudit({ operation: 'camera_media', outcome: 'denied', code: 'media_consent_required', member, deviceId, room: device.room, requestId, provider: device.provider });
           return Object.freeze({ ok: false, code: 'media_consent_required', error: 'Per-use camera media consent has already been used' });
         }
-        if (consent.expiresAt <= now()) {
+        if (consentSnapshot.expiresAt <= now()) {
           await emitAudit({ operation: 'camera_media', outcome: 'denied', code: 'media_consent_required', member, deviceId, room: device.room, requestId, provider: device.provider });
           return Object.freeze({ ok: false, code: 'media_consent_required', error: 'Per-use camera media consent has expired' });
         }
