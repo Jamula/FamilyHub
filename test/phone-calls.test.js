@@ -25,7 +25,9 @@ function makeConfirmation(details) {
  return JSON.stringify(details);
 }
 
-function createFixture({ enabled = true, dispatch, commit, maxRequests = 128 } = {}) {
+const DEFAULT_PCC_SCOPE = 'Ask for pickup pizza customization, exact price and pickup window.';
+
+function createFixture({ enabled = true, dispatch, commit, verifyApproval, maxRequests = 128 } = {}) {
  let currentTime = BASE_TIME;
  let dispatchCount = 0;
  let commitCount = 0;
@@ -47,8 +49,8 @@ function createFixture({ enabled = true, dispatch, commit, maxRequests = 128 } =
    if (dispatch) return dispatch(payload, dispatchCount);
    return {
     callId: `syn-call-${dispatchCount}`,
-    status: 'handoff_ready',
-    summary: 'Synthetic handoff ready for owner confirmation.',
+    status: 'completed',
+    summary: 'Synthetic completed inquiry ready for owner review.',
     facts: { quotedPrice: '$28.50', pickupTime: '18:30' }
    };
   },
@@ -70,10 +72,12 @@ function createFixture({ enabled = true, dispatch, commit, maxRequests = 128 } =
    if (session === 'throw-owner') throw Error('auth backend down');
    return ownerMap.get(session) || null;
   },
-  verifyApproval: async (_session, _ownerId, details, confirmation) => {
-   if (confirmation === 'throw-verify') throw Error('approval verifier unavailable');
-   return confirmation === makeConfirmation(details);
-  },
+  verifyApproval:
+   verifyApproval ||
+   (async (_session, _ownerId, details, confirmation) => {
+    if (confirmation === 'throw-verify') throw Error('approval verifier unavailable');
+    return confirmation === makeConfirmation(details);
+   }),
   provider,
   now: () => currentTime,
   maxRequests
@@ -86,26 +90,49 @@ function createFixture({ enabled = true, dispatch, commit, maxRequests = 128 } =
    destinationNumber: '+12065550101',
    useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
    mode: CALL_MODES.DIAL_HANDOFF,
-   scopeSummary: 'Ask for pickup pizza customization, exact price and pickup window.',
+   scopeSummary: DEFAULT_PCC_SCOPE,
    discloseAiIdentity: true,
    allowedSensitiveFields: [],
    recording: { enabled: false },
    expiresAt: currentTime + 3600_000,
    ...overrides
   };
+  const recEnabled = base.recording?.enabled === true;
+  const expectedRecording = recEnabled
+   ? {
+      enabled: true,
+      allPartyConsentConfirmed: true,
+      announcementRequired: true,
+      jurisdictionNote:
+       typeof base.recording?.jurisdictionNote === 'string'
+        ? redactSensitiveText(base.recording.jurisdictionNote.trim())
+        : null
+     }
+   : {
+      enabled: false,
+      allPartyConsentConfirmed: false,
+      announcementRequired: false,
+      jurisdictionNote: null
+     };
   const expectedDetails = {
    kind: 'call_scope',
    approvalId: base.approvalId,
-   destinationName: typeof base.destinationName === 'string' ? base.destinationName.trim() : base.destinationName,
+   destinationName:
+    typeof base.destinationName === 'string'
+     ? redactSensitiveText(base.destinationName.trim())
+     : base.destinationName,
    destinationNumber: base.destinationNumber,
    useCase: base.useCase,
    mode: base.mode,
-   scopeSummary: typeof base.scopeSummary === 'string' ? redactSensitiveText(base.scopeSummary.trim()) : base.scopeSummary,
+   scopeSummary:
+    typeof base.scopeSummary === 'string'
+     ? redactSensitiveText(base.scopeSummary.trim())
+     : base.scopeSummary,
    discloseAiIdentity: true,
    allowedSensitiveFields: Array.isArray(base.allowedSensitiveFields)
     ? [...new Set(base.allowedSensitiveFields)].sort()
     : [],
-   recordingEnabled: base.recording?.enabled === true,
+   recording: expectedRecording,
    expiresAt: base.expiresAt
   };
   const confirmation = Object.hasOwn(overrides, 'confirmation')
@@ -114,7 +141,7 @@ function createFixture({ enabled = true, dispatch, commit, maxRequests = 128 } =
   return workflow.approveCallScope(session, { ...base, confirmation });
  }
 
- async function approveCommit(overrides = {}, session = 'owner-session') {
+ async function approveCommit(overrides = {}, session = 'owner-session', extraSecrets = []) {
   const base = {
    commitmentApprovalId: 'commit-appr-1',
    sourceCallRequestId: 'req-1',
@@ -130,9 +157,15 @@ function createFixture({ enabled = true, dispatch, commit, maxRequests = 128 } =
    commitmentApprovalId: base.commitmentApprovalId,
    sourceCallRequestId: base.sourceCallRequestId,
    commitmentType: base.commitmentType,
-   summary: typeof base.summary === 'string' ? redactSensitiveText(base.summary.trim()) : base.summary,
+   summary:
+    typeof base.summary === 'string'
+     ? redactSensitiveText(base.summary.trim(), extraSecrets)
+     : base.summary,
    amountCents: base.amountCents,
-   terms: typeof base.terms === 'string' ? redactSensitiveText(base.terms.trim()) : base.terms,
+   terms:
+    typeof base.terms === 'string'
+     ? redactSensitiveText(base.terms.trim(), extraSecrets)
+     : base.terms,
    expiresAt: base.expiresAt
   };
   const confirmation = Object.hasOwn(overrides, 'confirmation')
@@ -175,12 +208,18 @@ test('helper redaction, sanitization, business hours and dial handoff enforce sa
    note: 'Serial V11-99999 card 4242 4242 4242 4242',
    membership_id: 'MEM-123456',
    payment_details: '4242-4242-4242-4242',
+   verification: 9912345,
+   rawCard: 4111111111111111n,
+   safeCount: 42,
    nested: ['check s/n DY12345', 42, true]
   },
-  ['MEM-123456']
+  ['MEM-123456', '9912345']
  );
  assert.equal(clean.membership_id, '[REDACTED]');
  assert.equal(clean.payment_details, '[REDACTED]');
+ assert.equal(clean.verification, '[REDACTED]');
+ assert.equal(clean.rawCard, '[REDACTED_PAYMENT]');
+ assert.equal(clean.safeCount, 42);
  assert.equal(clean.note, 'Serial: [REDACTED] card [REDACTED_PAYMENT]');
  assert.deepEqual(clean.nested, ['check s/n: [REDACTED]', 42, true]);
 
@@ -222,7 +261,7 @@ test('helper redaction, sanitization, business hours and dial handoff enforce sa
  assert.ok(!telHandoff.redactedBrief.includes('4111'));
 
  const shortcutHandoff = buildDialHandoff({
-  destinationName: 'Synthetic Dyson Support',
+  destinationName: 'Synthetic Dyson Support SYN-SERIAL-9988',
   destinationNumber: '+18005550199',
   useCase: USE_CASES.WARRANTY_SUPPORT,
   mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
@@ -231,6 +270,30 @@ test('helper redaction, sanitization, business hours and dial handoff enforce sa
  });
  assert.ok(shortcutHandoff.shortcutUrl.startsWith('shortcuts://run-shortcut?name=FamilyHub%20Call%20Handoff&input=text&text='));
  assert.ok(!shortcutHandoff.shortcutUrl.includes('SYN-SERIAL-9988'));
+ assert.ok(!shortcutHandoff.destinationName.includes('SYN-SERIAL-9988'));
+
+ // Reject secret-bearing shortcutName and non-standard disclosureStatement.
+ assert.throws(() =>
+  buildDialHandoff({
+   destinationName: 'Synthetic Dyson Support',
+   destinationNumber: '+18005550199',
+   useCase: USE_CASES.WARRANTY_SUPPORT,
+   mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
+   brief: 'Check V11 warranty',
+   shortcutName: 'Call SYN-SERIAL-9988',
+   extraSecrets: ['SYN-SERIAL-9988']
+  })
+ );
+ assert.throws(() =>
+  buildDialHandoff({
+   destinationName: 'Synthetic PCC Deli',
+   destinationNumber: '+12065550101',
+   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+   mode: CALL_MODES.DIAL_HANDOFF,
+   brief: 'Check quote',
+   disclosureStatement: 'Hello'
+  })
+ );
 
  assert.throws(() =>
   buildDialHandoff({
@@ -298,11 +361,12 @@ test('authorized synthetic flows cover PCC pizza, Dyson warranty and Costco memb
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Confirm veggie pizza customization, exact total and pickup time.',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true,
   businessHours: PST_BUSINESS_HOURS
  });
  assert.equal(pccCall.ok, true);
+ assert.equal(pcc.dispatched[0].approvedScope, DEFAULT_PCC_SCOPE);
  assert.equal(pccCall.outcome.disclosureApplied, true);
  assert.equal(pccCall.outcome.recordingApplied, false);
  assert.equal(pccCall.outcome.commitmentBlocked, false);
@@ -361,7 +425,7 @@ test('authorized synthetic flows cover PCC pizza, Dyson warranty and Costco memb
     destinationNumber: '+18005550199',
     useCase: USE_CASES.WARRANTY_SUPPORT,
     mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
-    scopeSummary: 'Verify V11 warranty eligibility and troubleshooting steps.',
+    scopeSummary: 'Troubleshoot V11 battery with serial [REDACTED].',
     allowedSensitiveFields: ['serial_number']
    })
   ).ok,
@@ -385,17 +449,22 @@ test('authorized synthetic flows cover PCC pizza, Dyson warranty and Costco memb
  assert.equal(dysonCall.outcome.followUpActions[0].requiresOwnerApproval, true);
  const dysonAudit = await dyson.workflow.getAuditLog('owner-session');
  assert.ok(!JSON.stringify(dysonAudit.entries).includes('SYN-DYV11-44556'));
+ assert.equal(typeof dysonAudit.entries[0].recordedAt, 'number');
 
  assert.equal(
   (
-   await dyson.approveCommit({
-    commitmentApprovalId: 'commit-dyson-1',
-    sourceCallRequestId: 'req-dyson',
-    commitmentType: COMMITMENT_TYPES.REPAIR_AUTHORIZATION,
-    summary: 'Authorize covered $0 warranty battery repair.',
-    amountCents: 0,
-    terms: 'Covered warranty repair shipment, $0 cost'
-   })
+   await dyson.approveCommit(
+    {
+     commitmentApprovalId: 'commit-dyson-1',
+     sourceCallRequestId: 'req-dyson',
+     commitmentType: COMMITMENT_TYPES.REPAIR_AUTHORIZATION,
+     summary: 'Authorize covered $0 warranty battery repair for SYN-DYV11-44556.',
+     amountCents: 0,
+     terms: 'Covered warranty repair shipment for SYN-DYV11-44556, $0 cost'
+    },
+    'owner-session',
+    ['SYN-DYV11-44556']
+   )
   ).ok,
   true
  );
@@ -405,10 +474,11 @@ test('authorized synthetic flows cover PCC pizza, Dyson warranty and Costco memb
   sourceCallRequestId: 'req-dyson',
   commitmentType: COMMITMENT_TYPES.REPAIR_AUTHORIZATION,
   amountCents: 0,
-  terms: 'Covered warranty repair shipment, $0 cost'
+  terms: 'Covered warranty repair shipment for SYN-DYV11-44556, $0 cost'
  });
  assert.equal(dysonCommit.ok, true);
  assert.equal(dysonCommit.commitment.amountCents, 0);
+ assert.ok(!JSON.stringify(dysonCommit.commitment).includes('SYN-DYV11-44556'));
 
  // 3. Costco membership desk inquiry with explicit membership_id scope + full redaction.
  const costco = createFixture({
@@ -430,7 +500,7 @@ test('authorized synthetic flows cover PCC pizza, Dyson warranty and Costco memb
     destinationNumber: '+18005550144',
     useCase: USE_CASES.MEMBERSHIP_RECEIPT_INQUIRY,
     mode: CALL_MODES.DIAL_HANDOFF,
-    scopeSummary: 'Retrieve original vacuum purchase date and ask about return eligibility.',
+    scopeSummary: 'Ask membership desk for vacuum purchase date using [REDACTED].',
     allowedSensitiveFields: ['membership_id']
    })
   ).ok,
@@ -508,12 +578,13 @@ test('enforces missing, mismatched, expired and revoked destination/scope approv
  });
  assert.equal(otherOwner.code, 'approval_missing');
 
- // Destination number, use case or mode mismatch rejected.
+ // Destination number, destination name, use case, mode or brief/scope mismatch rejected.
  for (const mismatch of [
   { destinationNumber: '+12065550199' },
   { destinationName: 'Other Store' },
   { useCase: USE_CASES.WARRANTY_SUPPORT },
-  { mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT }
+  { mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT },
+  { brief: 'Unapproved unrelated pizza order instruction' }
  ]) {
   const res = await f.workflow.executeCall('owner-session', {
    requestId: 'req-mismatch',
@@ -522,7 +593,7 @@ test('enforces missing, mismatched, expired and revoked destination/scope approv
    destinationNumber: '+12065550101',
    useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
    mode: CALL_MODES.DIAL_HANDOFF,
-   brief: 'Ask about pizza',
+   brief: DEFAULT_PCC_SCOPE,
    discloseAiIdentity: true,
    ...mismatch
   });
@@ -593,7 +664,7 @@ test('enforces disclosure, recording consent, sensitive-field blocks and unappro
  // Valid scope without recording.
  assert.equal((await f.approveScope()).ok, true);
 
- // Executing without disclosure fails.
+ // Executing without disclosure or with arbitrary disclosureStatement fails.
  const noDisclosure = await f.workflow.executeCall('owner-session', {
   requestId: 'req-nodisc',
   approvalId: 'appr-1',
@@ -601,10 +672,23 @@ test('enforces disclosure, recording consent, sensitive-field blocks and unappro
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Ask about pizza',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: false
  });
  assert.equal(noDisclosure.code, 'disclosure_required');
+
+ const fakeDisclosure = await f.workflow.executeCall('owner-session', {
+  requestId: 'req-fakedisc',
+  approvalId: 'appr-1',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: DEFAULT_PCC_SCOPE,
+  discloseAiIdentity: true,
+  disclosureStatement: 'Hello'
+ });
+ assert.equal(fakeDisclosure.code, 'disclosure_required');
 
  // Executing with recording enabled when scope did not approve recording fails.
  const unapprovedRec = await f.workflow.executeCall('owner-session', {
@@ -614,13 +698,13 @@ test('enforces disclosure, recording consent, sensitive-field blocks and unappro
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Ask about pizza',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true,
   recording: { enabled: true, allPartyConsentConfirmed: true, announcementRequired: true }
  });
  assert.equal(unapprovedRec.code, 'recording_consent_required');
 
- // Payment details hard-blocked; unapproved serial_number blocked; empty approved value rejected.
+ // Payment details hard-blocked; unapproved serial_number blocked; short (<4) value rejected.
  const payBlocked = await f.workflow.executeCall('owner-session', {
   requestId: 'req-pay',
   approvalId: 'appr-1',
@@ -628,11 +712,24 @@ test('enforces disclosure, recording consent, sensitive-field blocks and unappro
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Ask about pizza',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true,
   sensitiveValues: { payment_details: '4111-1111-1111-1111' }
  });
  assert.equal(payBlocked.code, 'payment_disclosure_blocked');
+
+ const shortSecret = await f.workflow.executeCall('owner-session', {
+  requestId: 'req-short-secret',
+  approvalId: 'appr-1',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: DEFAULT_PCC_SCOPE,
+  discloseAiIdentity: true,
+  sensitiveValues: { serial_number: 'ABC' }
+ });
+ assert.equal(shortSecret.code, 'invalid_input');
 
  const fieldBlocked = await f.workflow.executeCall('owner-session', {
   requestId: 'req-serial',
@@ -641,7 +738,7 @@ test('enforces disclosure, recording consent, sensitive-field blocks and unappro
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Ask about pizza',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true,
   sensitiveValues: { serial_number: 'SYN-12345' }
  });
@@ -655,28 +752,50 @@ test('enforces disclosure, recording consent, sensitive-field blocks and unappro
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Order pizza immediately',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true,
   requestedCommitments: [{ type: COMMITMENT_TYPES.PURCHASE_ORDER, amountCents: 2850 }]
  });
  assert.equal(commitInCall.code, 'commitment_requires_separate_approval');
  assert.equal(f.getDispatchCount(), 0);
 
- // Valid recording scope with full consent works, and provider reporting purchaseExecuted flags commitmentBlocked.
- assert.equal(
-  (
-   await f.approveScope({
-    approvalId: 'appr-rec-ok',
-    recording: {
-     enabled: true,
-     allPartyConsentConfirmed: true,
-     announcementRequired: true,
-     jurisdictionNote: 'WA all-party consent confirmed; iOS built-in audible notice enabled.'
-    }
-   })
-  ).ok,
-  true
- );
+ // Valid recording scope with full consent works, mismatched jurisdictionNote fails, and purchaseExecuted flags commitmentBlocked.
+ const waNote = 'WA all-party consent confirmed; iOS built-in audible notice enabled.';
+ const recScope = await f.approveScope({
+  approvalId: 'appr-rec-ok',
+  recording: {
+   enabled: true,
+   allPartyConsentConfirmed: true,
+   announcementRequired: true,
+   jurisdictionNote: waNote
+  }
+ });
+ assert.equal(recScope.ok, true);
+ assert.deepEqual(recScope.approval.recording, {
+  enabled: true,
+  allPartyConsentConfirmed: true,
+  announcementRequired: true,
+  jurisdictionNote: waNote
+ });
+
+ const wrongJurisdiction = await f.workflow.executeCall('owner-session', {
+  requestId: 'req-rec-bad-juris',
+  approvalId: 'appr-rec-ok',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: DEFAULT_PCC_SCOPE,
+  discloseAiIdentity: true,
+  recording: {
+   enabled: true,
+   allPartyConsentConfirmed: true,
+   announcementRequired: true,
+   jurisdictionNote: 'Different unapproved jurisdiction note'
+  }
+ });
+ assert.equal(wrongJurisdiction.code, 'recording_consent_required');
+
  const recCall = await f.workflow.executeCall('owner-session', {
   requestId: 'req-rec-ok',
   approvalId: 'appr-rec-ok',
@@ -684,14 +803,20 @@ test('enforces disclosure, recording consent, sensitive-field blocks and unappro
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Confirm pizza price and pickup window.',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true,
-  recording: { enabled: true, allPartyConsentConfirmed: true, announcementRequired: true }
+  recording: {
+   enabled: true,
+   allPartyConsentConfirmed: true,
+   announcementRequired: true,
+   jurisdictionNote: waNote
+  }
  });
  assert.equal(recCall.ok, true);
  assert.equal(recCall.outcome.recordingApplied, true);
  assert.equal(recCall.outcome.commitmentBlocked, true);
  assert.equal(recCall.outcome.followUpActions[0].requiresOwnerApproval, true);
+ assert.equal(f.dispatched[0].recording.jurisdictionNote, waNote);
 });
 
 test('handles closed hours, provider failures, timeouts and never auto-retries', async () => {
@@ -719,7 +844,7 @@ test('handles closed hours, provider failures, timeouts and never auto-retries',
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Ask about pizza',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true,
   businessHours: PST_BUSINESS_HOURS
  });
@@ -738,7 +863,7 @@ test('handles closed hours, provider failures, timeouts and never auto-retries',
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Ask about pizza',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true,
   businessHours: { days: [1], openMinute: 700, closeMinute: 600 }
  });
@@ -754,7 +879,7 @@ test('handles closed hours, provider failures, timeouts and never auto-retries',
    destinationNumber: '+12065550101',
    useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
    mode: CALL_MODES.DIAL_HANDOFF,
-   brief: 'Ask about pizza',
+   brief: DEFAULT_PCC_SCOPE,
    discloseAiIdentity: true
   });
   assert.equal(res.ok, false);
@@ -773,7 +898,7 @@ test('handles closed hours, provider failures, timeouts and never auto-retries',
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Ask about pizza',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true
  });
  assert.equal(thrown.code, 'call_failed');
@@ -787,7 +912,7 @@ test('handles closed hours, provider failures, timeouts and never auto-retries',
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Ask about pizza',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true
  });
  assert.equal(timedOut.code, 'call_failed');
@@ -801,7 +926,7 @@ test('handles closed hours, provider failures, timeouts and never auto-retries',
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Ask about pizza',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true
  });
  assert.equal(badShape.code, 'call_failed');
@@ -831,7 +956,7 @@ test('prevents duplicate dialing via idempotency, conflict detection and concurr
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Confirm veggie pizza price',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true
  };
 
@@ -901,7 +1026,7 @@ test('enforces commitment approval mismatch, single-use, concurrency, failure an
   destinationNumber: '+12065550101',
   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
   mode: CALL_MODES.DIAL_HANDOFF,
-  brief: 'Confirm veggie pizza price',
+  brief: DEFAULT_PCC_SCOPE,
   discloseAiIdentity: true
  });
  assert.equal(call.ok, true);
@@ -1024,7 +1149,7 @@ test('handles capacity limits, missing providers and invalid request shapes fail
     destinationNumber: '+12065550101',
     useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
     mode: CALL_MODES.DIAL_HANDOFF,
-    brief: 'Check quote',
+    brief: 'Test',
     discloseAiIdentity: true
    })
   ).code,
@@ -1075,7 +1200,7 @@ test('handles capacity limits, missing providers and invalid request shapes fail
     destinationNumber: '+12065550101',
     useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
     mode: CALL_MODES.DIAL_HANDOFF,
-    brief: 'Check quote',
+    brief: 'Test',
     discloseAiIdentity: true,
     sensitiveValues: { serial_number: '   ' }
    })
@@ -1091,7 +1216,7 @@ test('handles capacity limits, missing providers and invalid request shapes fail
     destinationNumber: '+12065550101',
     useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
     mode: CALL_MODES.DIAL_HANDOFF,
-    brief: 'Check quote',
+    brief: 'Test',
     shortcutName: 'bad/shortcut!',
     discloseAiIdentity: true
    })
@@ -1107,7 +1232,7 @@ test('handles capacity limits, missing providers and invalid request shapes fail
     destinationNumber: '+12065550101',
     useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
     mode: CALL_MODES.DIAL_HANDOFF,
-    brief: 'Check quote',
+    brief: 'Test',
     discloseAiIdentity: true
    })
   ).ok,
@@ -1123,7 +1248,7 @@ test('handles capacity limits, missing providers and invalid request shapes fail
     destinationNumber: '+12065550101',
     useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
     mode: CALL_MODES.DIAL_HANDOFF,
-    brief: 'Check quote',
+    brief: 'Test',
     discloseAiIdentity: true
    })
   ).code,
@@ -1172,4 +1297,333 @@ test('handles capacity limits, missing providers and invalid request shapes fail
   ).code,
   'provider_unavailable'
  );
+});
+
+test('isolates cached call and commitment receipts across verified owners and hashes canonical inputs', async () => {
+ const f = createFixture({
+  dispatch: async (payload, n) => ({
+   callId: `call-${n}-${payload.protectedVerificationFields.membership_id || 'none'}`,
+   status: 'completed',
+   summary: `Private inquiry ${n}`,
+   facts: {
+    verification: 9912345,
+    privateNote: `owner-1-secret-${n}`
+   }
+  }),
+  commit: async () => ({
+   status: 'committed',
+   confirmationRef: 'CONF-9912345',
+   summary: 'Committed with 9912345'
+  })
+ });
+
+ assert.equal(
+  (
+   await f.approveScope({
+    approvalId: 'appr-iso',
+    scopeSummary: 'Verify membership receipt.',
+    allowedSensitiveFields: ['membership_id']
+   })
+  ).ok,
+  true
+ );
+
+ const callPayload = {
+  requestId: 'shared-req-1',
+  approvalId: 'appr-iso',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: 'Verify membership receipt.',
+  discloseAiIdentity: true,
+  sensitiveValues: { membership_id: '9912345' }
+ };
+ const first = await f.workflow.executeCall('owner-session', callPayload);
+ assert.equal(first.ok, true);
+ // callId and numeric verification fact must be redacted.
+ assert.equal(first.outcome.callId, 'call-1-[REDACTED]');
+ assert.equal(first.outcome.facts.verification, '[REDACTED]');
+
+ // Second verified owner submitting identical call request must NOT receive owner-1 cached outcome.
+ const owner2Call = await f.workflow.executeCall('owner-2-session', callPayload);
+ assert.equal(owner2Call.ok, false);
+ assert.equal(owner2Call.code, 'approval_missing');
+
+ // Owner-1 reusing same requestId with different sensitive value, shortcutName or businessHours conflicts.
+ const diffSecret = await f.workflow.executeCall('owner-session', {
+  ...callPayload,
+  sensitiveValues: { membership_id: '8800112' }
+ });
+ assert.equal(diffSecret.code, 'idempotency_conflict');
+
+ const diffShortcut = await f.workflow.executeCall('owner-session', {
+  ...callPayload,
+  shortcutName: 'Other Shortcut'
+ });
+ assert.equal(diffShortcut.code, 'idempotency_conflict');
+
+ const diffHours = await f.workflow.executeCall('owner-session', {
+  ...callPayload,
+  businessHours: PST_BUSINESS_HOURS
+ });
+ assert.equal(diffHours.code, 'idempotency_conflict');
+
+ // Owner-2 cannot approve commitment against Owner-1's completed source call.
+ assert.equal(
+  (
+   await f.approveCommit(
+    {
+     commitmentApprovalId: 'commit-owner2',
+     sourceCallRequestId: 'shared-req-1'
+    },
+    'owner-2-session'
+   )
+  ).code,
+  'source_call_not_found'
+ );
+
+ // Owner-1 commitment redacts inherited source-call secrets from approval, confirmationRef, summary and audit log.
+ const approved = await f.approveCommit(
+  {
+   commitmentApprovalId: 'commit-iso',
+   sourceCallRequestId: 'shared-req-1',
+   summary: 'Confirm order for 9912345',
+   terms: 'Pickup order for 9912345'
+  },
+  'owner-session',
+  ['9912345']
+ );
+ assert.equal(approved.ok, true);
+ assert.ok(!approved.approval.summary.includes('9912345'));
+ assert.ok(!approved.approval.terms.includes('9912345'));
+
+ const commitReq = {
+  requestId: 'shared-commit-1',
+  commitmentApprovalId: 'commit-iso',
+  sourceCallRequestId: 'shared-req-1',
+  commitmentType: COMMITMENT_TYPES.PURCHASE_ORDER,
+  amountCents: 2850,
+  terms: 'Pickup order for 9912345'
+ };
+ const commitRes = await f.workflow.executeCommitment('owner-session', commitReq);
+ assert.equal(commitRes.ok, true);
+ assert.equal(commitRes.commitment.confirmationRef, 'CONF-[REDACTED]');
+ assert.ok(!JSON.stringify(commitRes.commitment).includes('9912345'));
+
+ // Owner-2 submitting identical commitment request must NOT receive Owner-1 cached commitment.
+ const owner2Commit = await f.workflow.executeCommitment('owner-2-session', commitReq);
+ assert.equal(owner2Commit.ok, false);
+ assert.equal(owner2Commit.code, 'commitment_approval_missing');
+
+ // Failed call callId is also redacted.
+ const failFixture = createFixture({
+  dispatch: async () => ({
+   callId: 'fail-SYN-998877',
+   status: 'no_answer',
+   summary: 'No answer for SYN-998877'
+  })
+ });
+ assert.equal(
+  (
+   await failFixture.approveScope({
+    approvalId: 'appr-fail-redact',
+    scopeSummary: 'Check order.',
+    allowedSensitiveFields: ['serial_number']
+   })
+  ).ok,
+  true
+ );
+ const failCall = await failFixture.workflow.executeCall('owner-session', {
+  requestId: 'req-fail-redact',
+  approvalId: 'appr-fail-redact',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: 'Check order.',
+  discloseAiIdentity: true,
+  sensitiveValues: { serial_number: 'SYN-998877' }
+ });
+ assert.equal(failCall.ok, false);
+ assert.equal(failCall.outcome.callId, 'fail-[REDACTED]');
+ assert.ok(!JSON.stringify(failCall.outcome).includes('SYN-998877'));
+
+ // Secret-bearing shortcutName is rejected end-to-end in executeCall without calling provider.
+ const secretShortcut = await failFixture.workflow.executeCall('owner-session', {
+  requestId: 'req-secret-shortcut',
+  approvalId: 'appr-fail-redact',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
+  brief: 'Check order.',
+  shortcutName: 'Dial SYN-998877',
+  discloseAiIdentity: true,
+  sensitiveValues: { serial_number: 'SYN-998877' }
+ });
+ assert.equal(secretShortcut.ok, false);
+ assert.equal(secretShortcut.code, 'approval_mismatch');
+
+ assert.equal(
+  (
+   await failFixture.approveScope({
+    approvalId: 'appr-shortcut-secret',
+    mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
+    scopeSummary: 'Check order.',
+    allowedSensitiveFields: ['serial_number']
+   })
+  ).ok,
+  true
+ );
+ const secretShortcutExec = await failFixture.workflow.executeCall('owner-session', {
+  requestId: 'req-secret-shortcut-2',
+  approvalId: 'appr-shortcut-secret',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
+  brief: 'Check order.',
+  shortcutName: 'Dial SYN-998877',
+  discloseAiIdentity: true,
+  sensitiveValues: { serial_number: 'SYN-998877' }
+ });
+ assert.equal(secretShortcutExec.ok, false);
+ assert.equal(secretShortcutExec.code, 'invalid_input');
+ assert.equal(failFixture.getDispatchCount(), 1);
+});
+
+test('enforces completed source call, concurrent approval reservation and in-flight call capacity', async () => {
+ // 1. handoff_ready source call cannot unlock commitment approval.
+ const handoffOnly = createFixture({
+  dispatch: async () => ({
+   callId: 'syn-handoff-1',
+   status: 'handoff_ready',
+   summary: 'Dial link prepared; call not yet placed.'
+  })
+ });
+ assert.equal((await handoffOnly.approveScope()).ok, true);
+ const prepared = await handoffOnly.workflow.executeCall('owner-session', {
+  requestId: 'req-1',
+  approvalId: 'appr-1',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: DEFAULT_PCC_SCOPE,
+  discloseAiIdentity: true
+ });
+ assert.equal(prepared.ok, true);
+ assert.equal(prepared.outcome.status, 'handoff_ready');
+ assert.equal((await handoffOnly.approveCommit({ sourceCallRequestId: 'req-1' })).code, 'source_call_not_found');
+
+ // 2. Concurrent approveCommitment and approveCallScope cannot overwrite or collide across maps.
+ const verifyResolvers = [];
+ const raced = createFixture({
+  verifyApproval: async (_session, _ownerId, details, confirmation) => {
+   if (confirmation === 'defer') {
+    return new Promise(resolve => {
+     verifyResolvers.push(() => resolve(true));
+    });
+   }
+   return confirmation === makeConfirmation(details);
+  }
+ });
+ // Start first approveCallScope and pause during verifyApproval.
+ const scopeP1 = raced.approveScope({ approvalId: 'race-scope', confirmation: 'defer' });
+ await new Promise(resolve => setTimeout(resolve, 0));
+ const scopeP2 = await raced.approveScope({ approvalId: 'race-scope', confirmation: 'defer' });
+ assert.equal(scopeP2.code, 'approval_replay');
+ verifyResolvers.shift()();
+ assert.equal((await scopeP1).ok, true);
+
+ // Execute completed call so commitment approval can be tested under concurrency.
+ const doneCall = await raced.workflow.executeCall('owner-session', {
+  requestId: 'req-race',
+  approvalId: 'race-scope',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: DEFAULT_PCC_SCOPE,
+  discloseAiIdentity: true
+ });
+ assert.equal(doneCall.ok, true);
+
+ // Concurrent approveCommitment with identical ID: second is rejected immediately so it can never reset usedByRequestId.
+ const commitP1 = raced.approveCommit({
+  commitmentApprovalId: 'race-commit',
+  sourceCallRequestId: 'req-race',
+  confirmation: 'defer'
+ });
+ await new Promise(resolve => setTimeout(resolve, 0));
+ const commitP2 = await raced.approveCommit({
+  commitmentApprovalId: 'race-commit',
+  sourceCallRequestId: 'req-race',
+  confirmation: 'defer'
+ });
+ assert.equal(commitP2.code, 'approval_replay');
+ verifyResolvers.shift()();
+ assert.equal((await commitP1).ok, true);
+
+ // Call-scope approval cannot reuse an existing commitment approval ID.
+ assert.equal((await raced.approveScope({ approvalId: 'race-commit' })).code, 'approval_replay');
+
+ // Execute commitment once; second attempt with different requestId must fail with approval_already_used.
+ const c1 = await raced.workflow.executeCommitment('owner-session', {
+  requestId: 'exec-c1',
+  commitmentApprovalId: 'race-commit',
+  sourceCallRequestId: 'req-race',
+  commitmentType: COMMITMENT_TYPES.PURCHASE_ORDER,
+  amountCents: 2850,
+  terms: 'Large thin-crust veggie pizza, pickup at 18:30, total $28.50'
+ });
+ assert.equal(c1.ok, true);
+ const c2 = await raced.workflow.executeCommitment('owner-session', {
+  requestId: 'exec-c2',
+  commitmentApprovalId: 'race-commit',
+  sourceCallRequestId: 'req-race',
+  commitmentType: COMMITMENT_TYPES.PURCHASE_ORDER,
+  amountCents: 2850,
+  terms: 'Large thin-crust veggie pizza, pickup at 18:30, total $28.50'
+ });
+ assert.equal(c2.code, 'approval_already_used');
+ assert.equal(raced.getCommitCount(), 1);
+
+ // 3. In-flight calls count toward maxRequests capacity under concurrency.
+ let releaseInFlight;
+ const capped = createFixture({
+  maxRequests: 1,
+  dispatch: () =>
+   new Promise(resolve => {
+    releaseInFlight = () => resolve({ status: 'completed', callId: 'cap-1', summary: 'Done' });
+   })
+ });
+ assert.equal((await capped.approveScope()).ok, true);
+ const firstInFlight = capped.workflow.executeCall('owner-session', {
+  requestId: 'cap-req-1',
+  approvalId: 'appr-1',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: DEFAULT_PCC_SCOPE,
+  discloseAiIdentity: true
+ });
+ await new Promise(resolve => setTimeout(resolve, 0));
+ const overflow = await capped.workflow.executeCall('owner-session', {
+  requestId: 'cap-req-2',
+  approvalId: 'appr-1',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: DEFAULT_PCC_SCOPE,
+  discloseAiIdentity: true
+ });
+ assert.equal(overflow.ok, false);
+ assert.equal(overflow.code, 'capacity_exceeded');
+ releaseInFlight();
+ assert.equal((await firstInFlight).ok, true);
+ assert.equal(capped.getDispatchCount(), 1);
 });

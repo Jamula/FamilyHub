@@ -68,6 +68,7 @@ export const IOS_CAPABILITIES = Object.freeze({
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const E164_PATTERN = /^\+[1-9]\d{6,14}$/;
 const SHORTCUT_NAME_PATTERN = /^[A-Za-z0-9 _-]{1,64}$/;
+const MIN_SENSITIVE_VALUE_LENGTH = 4;
 const MAX_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 const ALLOWED_MODES = new Set(Object.values(CALL_MODES));
 const ALLOWED_USE_CASES = new Set(Object.values(USE_CASES));
@@ -105,10 +106,16 @@ export function redactSensitiveText(text, extraSecrets = []) {
  if (typeof text !== 'string') return '';
  let out = text;
  if (Array.isArray(extraSecrets)) {
-  const secrets = [...new Set(extraSecrets.filter(s => typeof s === 'string' && s.trim().length >= 4))]
-   .sort((a, b) => b.length - a.length);
+  const secrets = [
+   ...new Set(
+    extraSecrets
+     .filter(s => typeof s === 'string')
+     .map(s => s.trim())
+     .filter(s => s.length >= MIN_SENSITIVE_VALUE_LENGTH)
+   )
+  ].sort((a, b) => b.length - a.length);
   for (const secret of secrets) {
-   out = out.replace(new RegExp(escapeRegex(secret.trim()), 'gi'), '[REDACTED]');
+   out = out.replace(new RegExp(escapeRegex(secret), 'gi'), '[REDACTED]');
   }
  }
  // Payment card-like numbers (13-19 digits with optional spaces or hyphens).
@@ -127,6 +134,11 @@ export function redactSensitiveText(text, extraSecrets = []) {
 
 export function sanitizePayload(value, extraSecrets = []) {
  if (typeof value === 'string') return redactSensitiveText(value, extraSecrets);
+ if ((typeof value === 'number' && Number.isFinite(value)) || typeof value === 'bigint') {
+  const asText = String(value);
+  const redacted = redactSensitiveText(asText, extraSecrets);
+  return redacted === asText ? value : redacted;
+ }
  if (Array.isArray(value)) return value.map(item => sanitizePayload(item, extraSecrets));
  if (isPlainObject(value)) {
   const clean = {};
@@ -142,8 +154,8 @@ export function sanitizePayload(value, extraSecrets = []) {
  return value;
 }
 
-export function isWithinBusinessHours(hours, timestampMs) {
- if (!isPlainObject(hours) || !Number.isFinite(timestampMs)) {
+function normalizeBusinessHours(hours) {
+ if (!isPlainObject(hours)) {
   throw Error('Invalid business hours specification');
  }
  const { timezoneOffsetMinutes = 0, days, openMinute, closeMinute } = hours;
@@ -162,6 +174,19 @@ export function isWithinBusinessHours(hours, timestampMs) {
  ) {
   throw Error('Invalid business hours specification');
  }
+ return Object.freeze({
+  timezoneOffsetMinutes,
+  days: Object.freeze([...new Set(days)].sort((a, b) => a - b)),
+  openMinute,
+  closeMinute
+ });
+}
+
+export function isWithinBusinessHours(hours, timestampMs) {
+ if (!Number.isFinite(timestampMs)) {
+  throw Error('Invalid business hours specification');
+ }
+ const { timezoneOffsetMinutes, days, openMinute, closeMinute } = normalizeBusinessHours(hours);
  const daySet = new Set(days);
  const offsetMs = timezoneOffsetMinutes * 60 * 1000;
  const local = new Date(timestampMs + offsetMs);
@@ -209,27 +234,33 @@ export function buildDialHandoff({
   !brief.trim() ||
   brief.length > 2000 ||
   typeof shortcutName !== 'string' ||
+  !shortcutName.trim() ||
   !SHORTCUT_NAME_PATTERN.test(shortcutName) ||
   typeof disclosureStatement !== 'string' ||
-  !disclosureStatement.trim()
+  disclosureStatement.trim() !== DEFAULT_DISCLOSURE_STATEMENT
  ) {
   throw Error('Invalid dial handoff parameters');
  }
+ if (redactSensitiveText(shortcutName, extraSecrets) !== shortcutName) {
+  throw Error('Shortcut name must not contain sensitive information');
+ }
+ const redactedDestinationName = redactSensitiveText(destinationName.trim(), extraSecrets);
+ const redactedDisclosure = redactSensitiveText(disclosureStatement.trim(), extraSecrets);
  const redactedBrief = redactSensitiveText(brief.trim(), extraSecrets);
  const telUrl = `tel:${destinationNumber}`;
- const shortcutText = `${destinationName.trim()} (${destinationNumber}) | ${disclosureStatement.trim()} | ${redactedBrief}`;
+ const shortcutText = `${redactedDestinationName} (${destinationNumber}) | ${redactedDisclosure} | ${redactedBrief}`;
  const shortcutUrl =
   mode === CALL_MODES.HUMAN_ASSISTED_SHORTCUT
    ? `shortcuts://run-shortcut?name=${encodeURIComponent(shortcutName)}&input=text&text=${encodeURIComponent(shortcutText)}`
    : null;
  return Object.freeze({
   mode,
-  destinationName: destinationName.trim(),
+  destinationName: redactedDestinationName,
   destinationNumber,
   useCase,
   telUrl,
   shortcutUrl,
-  disclosureStatement: disclosureStatement.trim(),
+  disclosureStatement: redactedDisclosure,
   redactedBrief,
   manualConfirmationRequired: true,
   twoWayAiAudioAvailable: false,
@@ -239,7 +270,10 @@ export function buildDialHandoff({
 
 function collectSecrets(sensitiveValues) {
  if (!isPlainObject(sensitiveValues)) return [];
- return Object.values(sensitiveValues).filter(v => typeof v === 'string' && v.trim().length >= 4);
+ return Object.values(sensitiveValues)
+  .filter(v => typeof v === 'string')
+  .map(v => v.trim())
+  .filter(v => v.length >= MIN_SENSITIVE_VALUE_LENGTH);
 }
 
 function defaultFollowUpsForUseCase(useCase, hasPendingCommitment) {
@@ -309,7 +343,10 @@ export function createOutboundCallWorkflow({
 
  const approvals = new Map();
  const commitmentApprovals = new Map();
+ const pendingApprovalIds = new Set();
+ const pendingCommitmentApprovalIds = new Set();
  const callReceipts = new Map();
+ const callSecrets = new Map();
  const inFlightCalls = new Set();
  const commitmentReceipts = new Map();
  const inFlightCommitments = new Set();
@@ -329,7 +366,7 @@ export function createOutboundCallWorkflow({
 
  function recordAudit(entry, secrets = []) {
   if (auditLog.length >= maxRequests * 4) auditLog.shift();
-  auditLog.push(Object.freeze(sanitizePayload({ ...entry, recordedAt: now() }, secrets)));
+  auditLog.push(Object.freeze({ ...sanitizePayload(entry, secrets), recordedAt: now() }));
  }
 
  return Object.freeze({
@@ -426,12 +463,14 @@ export function createOutboundCallWorkflow({
    }
 
    const recordingEnabled = recording.enabled === true;
+   let recordingPolicy;
    if (recordingEnabled) {
     if (
      recording.allPartyConsentConfirmed !== true ||
      recording.announcementRequired !== true ||
      typeof recording.jurisdictionNote !== 'string' ||
-     !recording.jurisdictionNote.trim()
+     !recording.jurisdictionNote.trim() ||
+     recording.jurisdictionNote.length > 500
     ) {
      return {
       ok: false,
@@ -439,12 +478,30 @@ export function createOutboundCallWorkflow({
       error: 'Call recording is off by default and requires explicit all-party consent, announcement and jurisdiction confirmation.'
      };
     }
+    recordingPolicy = Object.freeze({
+     enabled: true,
+     allPartyConsentConfirmed: true,
+     announcementRequired: true,
+     jurisdictionNote: redactSensitiveText(recording.jurisdictionNote.trim())
+    });
+   } else {
+    recordingPolicy = Object.freeze({
+     enabled: false,
+     allPartyConsentConfirmed: false,
+     announcementRequired: false,
+     jurisdictionNote: null
+    });
    }
 
-   if (approvals.has(approvalId)) {
+   if (
+    approvals.has(approvalId) ||
+    commitmentApprovals.has(approvalId) ||
+    pendingApprovalIds.has(approvalId) ||
+    pendingCommitmentApprovalIds.has(approvalId)
+   ) {
     return { ok: false, code: 'approval_replay', error: 'Approval ID has already been used.' };
    }
-   if (approvals.size >= maxRequests) {
+   if (approvals.size + pendingApprovalIds.size >= maxRequests) {
     return { ok: false, code: 'capacity_exceeded', error: 'Approval capacity limit reached.' };
    }
 
@@ -452,36 +509,55 @@ export function createOutboundCallWorkflow({
    const exactDetails = Object.freeze({
     kind: 'call_scope',
     approvalId,
-    destinationName: destinationName.trim(),
+    destinationName: redactSensitiveText(destinationName.trim()),
     destinationNumber,
     useCase,
     mode,
     scopeSummary: redactSensitiveText(scopeSummary.trim()),
     discloseAiIdentity: true,
     allowedSensitiveFields: Object.freeze(normalizedFields),
-    recordingEnabled,
+    recording: recordingPolicy,
     expiresAt
    });
 
+   pendingApprovalIds.add(approvalId);
    let confirmed = false;
    try {
-    confirmed = (await verifyApproval(session, actor.id, exactDetails, confirmation)) === true;
-   } catch {
-    confirmed = false;
-   }
-   if (!confirmed) {
-    return { ok: false, code: 'approval_confirmation_failed', error: 'Exact owner confirmation failed.' };
-   }
+    try {
+     confirmed = (await verifyApproval(session, actor.id, exactDetails, confirmation)) === true;
+    } catch {
+     confirmed = false;
+    }
+    if (!confirmed) {
+     return { ok: false, code: 'approval_confirmation_failed', error: 'Exact owner confirmation failed.' };
+    }
+    if (approvals.has(approvalId) || commitmentApprovals.has(approvalId)) {
+     return { ok: false, code: 'approval_replay', error: 'Approval ID has already been used.' };
+    }
+    if (approvals.size >= maxRequests) {
+     return { ok: false, code: 'capacity_exceeded', error: 'Approval capacity limit reached.' };
+    }
 
-   const record = {
-    ...exactDetails,
-    ownerId: actor.id,
-    revoked: false,
-    createdAt: timestamp
-   };
-   approvals.set(approvalId, record);
-   recordAudit({ event: 'call_scope_approved', approvalId, ownerId: actor.id, destinationName: record.destinationName, useCase, mode, recordingEnabled });
-   return { ok: true, approval: exactDetails };
+    const record = {
+     ...exactDetails,
+     ownerId: actor.id,
+     revoked: false,
+     createdAt: timestamp
+    };
+    approvals.set(approvalId, record);
+    recordAudit({
+     event: 'call_scope_approved',
+     approvalId,
+     ownerId: actor.id,
+     destinationName: record.destinationName,
+     useCase,
+     mode,
+     recordingEnabled: recordingPolicy.enabled
+    });
+    return { ok: true, approval: exactDetails };
+   } finally {
+    pendingApprovalIds.delete(approvalId);
+   }
   },
 
   async executeCall(session, request = {}) {
@@ -513,8 +589,6 @@ export function createOutboundCallWorkflow({
     businessHours = null
    } = request;
 
-   const secrets = collectSecrets(sensitiveValues);
-
    if (
     typeof requestId !== 'string' ||
     !ID_PATTERN.test(requestId) ||
@@ -522,12 +596,18 @@ export function createOutboundCallWorkflow({
     !ID_PATTERN.test(approvalId) ||
     typeof destinationName !== 'string' ||
     !destinationName.trim() ||
+    destinationName.length > 120 ||
     typeof destinationNumber !== 'string' ||
     !E164_PATTERN.test(destinationNumber) ||
     !ALLOWED_USE_CASES.has(useCase) ||
     !ALLOWED_MODES.has(mode) ||
     typeof brief !== 'string' ||
     !brief.trim() ||
+    brief.length > 2000 ||
+    typeof shortcutName !== 'string' ||
+    !shortcutName.trim() ||
+    !SHORTCUT_NAME_PATTERN.test(shortcutName) ||
+    typeof disclosureStatement !== 'string' ||
     !isPlainObject(recording) ||
     !isPlainObject(sensitiveValues) ||
     !Array.isArray(requestedCommitments)
@@ -544,6 +624,8 @@ export function createOutboundCallWorkflow({
     };
    }
 
+   const secrets = collectSecrets(sensitiveValues);
+
    if (requestedCommitments.length > 0) {
     recordAudit({ event: 'commitment_blocked_in_call', requestId, useCase, count: requestedCommitments.length }, secrets);
     return {
@@ -553,27 +635,76 @@ export function createOutboundCallWorkflow({
     };
    }
 
+   const normalizedSensitiveEntries = [];
+   for (const [field, value] of Object.entries(sensitiveValues).sort(([a], [b]) => a.localeCompare(b))) {
+    if (BLOCKED_SENSITIVE_FIELDS.has(field)) {
+     return {
+      ok: false,
+      code: 'payment_disclosure_blocked',
+      error: 'Payment and financial credentials cannot be disclosed in an outbound call.'
+     };
+    }
+    if (typeof value !== 'string' || value.trim().length < MIN_SENSITIVE_VALUE_LENGTH) {
+     return {
+      ok: false,
+      code: 'invalid_input',
+      error: `Sensitive verification values must be strings of at least ${MIN_SENSITIVE_VALUE_LENGTH} characters.`
+     };
+    }
+    normalizedSensitiveEntries.push([field, value.trim()]);
+   }
+
+   let normalizedHours = null;
+   if (businessHours !== null) {
+    try {
+     normalizedHours = normalizeBusinessHours(businessHours);
+    } catch {
+     return { ok: false, code: 'invalid_input', error: 'Invalid business hours configuration.' };
+    }
+   }
+
+   const wantsRecording = recording.enabled === true;
+   const requestJurisdictionNote =
+    recording.jurisdictionNote === undefined
+     ? undefined
+     : typeof recording.jurisdictionNote === 'string'
+       ? recording.jurisdictionNote.trim()
+       : null;
+
+   const receiptKey = `${actor.id}:${requestId}`;
    const fingerprint = await sha256Hex({
+    ownerId: actor.id,
     approvalId,
     destinationName: destinationName.trim(),
     destinationNumber,
     useCase,
     mode,
-    brief: redactSensitiveText(brief.trim(), secrets),
+    brief: brief.trim(),
+    shortcutName,
     discloseAiIdentity: discloseAiIdentity === true,
-    recordingEnabled: recording.enabled === true,
-    sensitiveFieldNames: Object.keys(sensitiveValues).sort()
+    disclosureStatement: disclosureStatement.trim(),
+    recording: {
+     enabled: wantsRecording,
+     allPartyConsentConfirmed: recording.allPartyConsentConfirmed === true,
+     announcementRequired: recording.announcementRequired === true,
+     jurisdictionNote: requestJurisdictionNote ?? null
+    },
+    sensitiveValues: normalizedSensitiveEntries,
+    businessHours: normalizedHours
    });
 
-   if (inFlightCalls.has(requestId)) {
+   if (inFlightCalls.has(receiptKey)) {
     return {
      ok: false,
      code: 'duplicate_in_flight',
      error: 'Call request is already in progress; do not double-dial.'
     };
    }
-   const existing = callReceipts.get(requestId);
+   const existing = callReceipts.get(receiptKey);
    if (existing) {
+    if (existing.ownerId !== actor.id) {
+     return { ok: false, code: 'unauthorized', error: 'Verified owner authorization is required.' };
+    }
     if (existing.fingerprint !== fingerprint) {
      return {
       ok: false,
@@ -583,7 +714,7 @@ export function createOutboundCallWorkflow({
     }
     return { ...existing.response, idempotentReplay: true };
    }
-   if (callReceipts.size >= maxRequests) {
+   if (callReceipts.size + inFlightCalls.size >= maxRequests) {
     return { ok: false, code: 'capacity_exceeded', error: 'Call request capacity limit reached.' };
    }
 
@@ -597,9 +728,10 @@ export function createOutboundCallWorkflow({
    }
    if (
     approval.destinationNumber !== destinationNumber ||
-    approval.destinationName !== destinationName.trim() ||
+    approval.destinationName !== redactSensitiveText(destinationName.trim(), secrets) ||
     approval.useCase !== useCase ||
-    approval.mode !== mode
+    approval.mode !== mode ||
+    redactSensitiveText(brief.trim(), secrets) !== approval.scopeSummary
    ) {
     return {
      ok: false,
@@ -608,39 +740,37 @@ export function createOutboundCallWorkflow({
     };
    }
 
-   if (discloseAiIdentity !== true) {
+   if (discloseAiIdentity !== true || disclosureStatement.trim() !== DEFAULT_DISCLOSURE_STATEMENT) {
     return {
      ok: false,
      code: 'disclosure_required',
-     error: 'AI identity disclosure is required before initiating call handoff.'
+     error: 'Standard AI identity disclosure is required before initiating call handoff.'
     };
    }
 
-   const wantsRecording = recording.enabled === true;
    if (wantsRecording) {
+    const jurisdictionMismatch =
+     requestJurisdictionNote !== undefined &&
+     (requestJurisdictionNote === null ||
+      !requestJurisdictionNote ||
+      redactSensitiveText(requestJurisdictionNote, secrets) !== approval.recording.jurisdictionNote);
     if (
-     approval.recordingEnabled !== true ||
+     approval.recording.enabled !== true ||
      recording.allPartyConsentConfirmed !== true ||
-     recording.announcementRequired !== true
+     recording.announcementRequired !== true ||
+     jurisdictionMismatch
     ) {
      return {
       ok: false,
       code: 'recording_consent_required',
-      error: 'Call recording cannot be enabled without approved all-party consent and announcement.'
+      error: 'Call recording cannot be enabled without approved all-party consent, announcement and matching jurisdiction policy.'
      };
     }
    }
 
    const approvedFieldSet = new Set(approval.allowedSensitiveFields);
    const protectedVerificationFields = {};
-   for (const [field, value] of Object.entries(sensitiveValues)) {
-    if (BLOCKED_SENSITIVE_FIELDS.has(field)) {
-     return {
-      ok: false,
-      code: 'payment_disclosure_blocked',
-      error: 'Payment and financial credentials cannot be disclosed in an outbound call.'
-     };
-    }
+   for (const [field, value] of normalizedSensitiveEntries) {
     if (!approvedFieldSet.has(field)) {
      return {
       ok: false,
@@ -648,20 +778,17 @@ export function createOutboundCallWorkflow({
       error: `Sensitive field "${field}" is not approved for this call scope.`
      };
     }
-    if (typeof value !== 'string' || !value.trim()) {
-     return { ok: false, code: 'invalid_input', error: 'Sensitive verification values must be non-empty strings.' };
-    }
-    protectedVerificationFields[field] = value.trim();
+    protectedVerificationFields[field] = value;
    }
 
-   if (businessHours !== null) {
-    let hoursCheck;
-    try {
-     hoursCheck = isWithinBusinessHours(businessHours, timestamp);
-    } catch {
-     return { ok: false, code: 'invalid_input', error: 'Invalid business hours configuration.' };
-    }
+   const safeDestinationName = redactSensitiveText(approval.destinationName, secrets);
+
+   if (normalizedHours !== null) {
+    const hoursCheck = isWithinBusinessHours(normalizedHours, timestamp);
     if (!hoursCheck.open) {
+     if (callReceipts.size + inFlightCalls.size >= maxRequests) {
+      return { ok: false, code: 'capacity_exceeded', error: 'Call request capacity limit reached.' };
+     }
      const closedResponse = {
       ok: false,
       code: 'closed_hours',
@@ -669,14 +796,14 @@ export function createOutboundCallWorkflow({
       outcome: Object.freeze({
        requestId,
        status: 'closed_hours',
-       destinationName: approval.destinationName,
+       destinationName: safeDestinationName,
        useCase,
        mode,
        nextOpenAt: hoursCheck.nextOpenAt,
        retryAutomatically: false,
        disclosureApplied: false,
        recordingApplied: false,
-       summary: `${approval.destinationName} is currently closed.${hoursCheck.nextOpenAt ? ` Next open window: ${hoursCheck.nextOpenAt}.` : ''}`,
+       summary: `${safeDestinationName} is currently closed.${hoursCheck.nextOpenAt ? ` Next open window: ${hoursCheck.nextOpenAt}.` : ''}`,
        followUpActions: Object.freeze([
         {
          action: 'schedule_retry_at_open',
@@ -693,7 +820,7 @@ export function createOutboundCallWorkflow({
        ])
       })
      };
-     callReceipts.set(requestId, { fingerprint, response: closedResponse });
+     callReceipts.set(receiptKey, { ownerId: actor.id, fingerprint, response: closedResponse });
      recordAudit({ event: 'call_blocked_closed_hours', requestId, approvalId, useCase, nextOpenAt: hoursCheck.nextOpenAt }, secrets);
      return closedResponse;
     }
@@ -710,11 +837,11 @@ export function createOutboundCallWorkflow({
    let handoff;
    try {
     handoff = buildDialHandoff({
-     destinationName: approval.destinationName,
+     destinationName: safeDestinationName,
      destinationNumber,
      useCase,
      mode,
-     brief,
+     brief: approval.scopeSummary,
      shortcutName,
      disclosureStatement,
      extraSecrets: secrets
@@ -723,17 +850,33 @@ export function createOutboundCallWorkflow({
     return { ok: false, code: 'invalid_input', error: 'Invalid handoff brief or shortcut parameters.' };
    }
 
-   inFlightCalls.add(requestId);
+   if (inFlightCalls.has(receiptKey)) {
+    return {
+     ok: false,
+     code: 'duplicate_in_flight',
+     error: 'Call request is already in progress; do not double-dial.'
+    };
+   }
+   if (callReceipts.size + inFlightCalls.size >= maxRequests) {
+    return { ok: false, code: 'capacity_exceeded', error: 'Call request capacity limit reached.' };
+   }
+
+   inFlightCalls.add(receiptKey);
    try {
     const providerResult = await provider.dispatch(
      Object.freeze({
       requestId,
       approvalId,
+      approvedScope: approval.scopeSummary,
       handoff,
-      recording: Object.freeze({
-       enabled: wantsRecording,
-       announcementRequired: wantsRecording
-      }),
+      recording: wantsRecording
+       ? approval.recording
+       : Object.freeze({
+          enabled: false,
+          allPartyConsentConfirmed: false,
+          announcementRequired: false,
+          jurisdictionNote: null
+         }),
       // Protected verification values are passed only when explicitly approved
       // and never written to handoff URLs, outcomes or audit logs.
       protectedVerificationFields: Object.freeze({ ...protectedVerificationFields, doNotLog: true })
@@ -751,9 +894,12 @@ export function createOutboundCallWorkflow({
       error: `Synthetic call did not complete (${providerResult.status}). Do not auto-retry.`,
       outcome: Object.freeze({
        requestId,
-       callId: typeof providerResult.callId === 'string' ? providerResult.callId : null,
+       callId:
+        typeof providerResult.callId === 'string'
+         ? redactSensitiveText(providerResult.callId, secrets)
+         : null,
        status: providerResult.status,
-       destinationName: approval.destinationName,
+       destinationName: safeDestinationName,
        useCase,
        mode,
        retryAutomatically: false,
@@ -779,7 +925,7 @@ export function createOutboundCallWorkflow({
        ])
       })
      };
-     callReceipts.set(requestId, { fingerprint, response: failedResponse });
+     callReceipts.set(receiptKey, { ownerId: actor.id, fingerprint, response: failedResponse });
      recordAudit({ event: 'call_failed', requestId, approvalId, status: providerResult.status, useCase }, secrets);
      return failedResponse;
     }
@@ -797,11 +943,16 @@ export function createOutboundCallWorkflow({
      ? sanitizePayload(providerResult.followUpActions, secrets)
      : defaultFollowUpsForUseCase(useCase, Boolean(pendingApproval) || commitmentBlocked);
 
+    const safeCallId =
+     typeof providerResult.callId === 'string'
+      ? redactSensitiveText(providerResult.callId, secrets)
+      : `syn-${requestId}`;
+
     const outcome = Object.freeze({
      requestId,
-     callId: typeof providerResult.callId === 'string' ? providerResult.callId : `syn-${requestId}`,
+     callId: safeCallId,
      status: providerResult.status,
-     destinationName: approval.destinationName,
+     destinationName: safeDestinationName,
      useCase,
      mode,
      completedAt: new Date(now()).toISOString(),
@@ -821,7 +972,10 @@ export function createOutboundCallWorkflow({
     });
 
     const response = { ok: true, outcome };
-    callReceipts.set(requestId, { fingerprint, response });
+    callReceipts.set(receiptKey, { ownerId: actor.id, fingerprint, response });
+    if (outcome.status === 'completed' && secrets.length > 0) {
+     callSecrets.set(receiptKey, Object.freeze([...secrets]));
+    }
     recordAudit(
      {
       event: 'call_completed',
@@ -849,7 +1003,7 @@ export function createOutboundCallWorkflow({
       requestId,
       callId: null,
       status,
-      destinationName: approval.destinationName,
+      destinationName: safeDestinationName,
       useCase,
       mode,
       retryAutomatically: false,
@@ -867,11 +1021,11 @@ export function createOutboundCallWorkflow({
       ])
      })
     };
-    callReceipts.set(requestId, { fingerprint, response: errorResponse });
+    callReceipts.set(receiptKey, { ownerId: actor.id, fingerprint, response: errorResponse });
     recordAudit({ event: 'call_provider_error', requestId, approvalId, status, useCase }, secrets);
     return errorResponse;
    } finally {
-    inFlightCalls.delete(requestId);
+    inFlightCalls.delete(receiptKey);
    }
   },
 
@@ -913,8 +1067,14 @@ export function createOutboundCallWorkflow({
     return { ok: false, code: 'invalid_input', error: 'Invalid commitment approval parameters.' };
    }
 
-   const sourceCall = callReceipts.get(sourceCallRequestId);
-   if (!sourceCall || sourceCall.response.ok !== true) {
+   const sourceKey = `${actor.id}:${sourceCallRequestId}`;
+   const sourceCall = callReceipts.get(sourceKey);
+   if (
+    !sourceCall ||
+    sourceCall.ownerId !== actor.id ||
+    sourceCall.response.ok !== true ||
+    sourceCall.response.outcome?.status !== 'completed'
+   ) {
     return {
      ok: false,
      code: 'source_call_not_found',
@@ -922,48 +1082,68 @@ export function createOutboundCallWorkflow({
     };
    }
 
-   if (approvals.has(commitmentApprovalId) || commitmentApprovals.has(commitmentApprovalId)) {
+   if (
+    approvals.has(commitmentApprovalId) ||
+    commitmentApprovals.has(commitmentApprovalId) ||
+    pendingApprovalIds.has(commitmentApprovalId) ||
+    pendingCommitmentApprovalIds.has(commitmentApprovalId)
+   ) {
     return { ok: false, code: 'approval_replay', error: 'Commitment approval ID has already been used.' };
    }
-   if (commitmentApprovals.size >= maxRequests) {
+   if (commitmentApprovals.size + pendingCommitmentApprovalIds.size >= maxRequests) {
     return { ok: false, code: 'capacity_exceeded', error: 'Commitment approval capacity reached.' };
    }
 
+   const sourceSecrets = callSecrets.get(sourceKey) || [];
    const exactDetails = Object.freeze({
     kind: 'commitment',
     commitmentApprovalId,
     sourceCallRequestId,
     commitmentType,
-    summary: redactSensitiveText(summary.trim()),
+    summary: redactSensitiveText(summary.trim(), sourceSecrets),
     amountCents,
-    terms: redactSensitiveText(terms.trim()),
+    terms: redactSensitiveText(terms.trim(), sourceSecrets),
     expiresAt
    });
 
+   pendingCommitmentApprovalIds.add(commitmentApprovalId);
    let confirmed = false;
    try {
-    confirmed = (await verifyApproval(session, actor.id, exactDetails, confirmation)) === true;
-   } catch {
-    confirmed = false;
-   }
-   if (!confirmed) {
-    return { ok: false, code: 'approval_confirmation_failed', error: 'Exact owner commitment confirmation failed.' };
-   }
+    try {
+     confirmed = (await verifyApproval(session, actor.id, exactDetails, confirmation)) === true;
+    } catch {
+     confirmed = false;
+    }
+    if (!confirmed) {
+     return { ok: false, code: 'approval_confirmation_failed', error: 'Exact owner commitment confirmation failed.' };
+    }
+    if (approvals.has(commitmentApprovalId) || commitmentApprovals.has(commitmentApprovalId)) {
+     return { ok: false, code: 'approval_replay', error: 'Commitment approval ID has already been used.' };
+    }
+    if (commitmentApprovals.size >= maxRequests) {
+     return { ok: false, code: 'capacity_exceeded', error: 'Commitment approval capacity reached.' };
+    }
 
-   commitmentApprovals.set(commitmentApprovalId, {
-    ...exactDetails,
-    ownerId: actor.id,
-    revoked: false,
-    usedByRequestId: null
-   });
-   recordAudit({
-    event: 'commitment_approved',
-    commitmentApprovalId,
-    sourceCallRequestId,
-    commitmentType,
-    amountCents
-   });
-   return { ok: true, approval: exactDetails };
+    commitmentApprovals.set(commitmentApprovalId, {
+     ...exactDetails,
+     ownerId: actor.id,
+     revoked: false,
+     usedByRequestId: null
+    });
+    recordAudit(
+     {
+      event: 'commitment_approved',
+      commitmentApprovalId,
+      sourceCallRequestId,
+      commitmentType,
+      amountCents
+     },
+     sourceSecrets
+    );
+    return { ok: true, approval: exactDetails };
+   } finally {
+    pendingCommitmentApprovalIds.delete(commitmentApprovalId);
+   }
   },
 
   async executeCommitment(session, request = {}) {
@@ -995,23 +1175,33 @@ export function createOutboundCallWorkflow({
     return { ok: false, code: 'invalid_input', error: 'Invalid commitment execution parameters.' };
    }
 
+   const sourceKey = `${actor.id}:${sourceCallRequestId}`;
+   const sourceSecrets = callSecrets.get(sourceKey) || [];
+   const commitKey = `${actor.id}:${requestId}`;
    const fingerprint = await sha256Hex({
+    ownerId: actor.id,
     commitmentApprovalId,
     sourceCallRequestId,
     commitmentType,
     amountCents,
-    terms: redactSensitiveText(terms.trim())
+    terms: terms.trim()
    });
 
-   if (inFlightCommitments.has(requestId)) {
+   if (inFlightCommitments.has(commitKey)) {
     return { ok: false, code: 'duplicate_in_flight', error: 'Commitment request is already in progress.' };
    }
-   const existing = commitmentReceipts.get(requestId);
+   const existing = commitmentReceipts.get(commitKey);
    if (existing) {
+    if (existing.ownerId !== actor.id) {
+     return { ok: false, code: 'unauthorized', error: 'Verified owner authorization is required.' };
+    }
     if (existing.fingerprint !== fingerprint) {
      return { ok: false, code: 'idempotency_conflict', error: 'Request ID already used for another commitment.' };
     }
     return { ...existing.response, idempotentReplay: true };
+   }
+   if (commitmentReceipts.size + inFlightCommitments.size >= maxRequests) {
+    return { ok: false, code: 'capacity_exceeded', error: 'Commitment request capacity limit reached.' };
    }
 
    const approval = commitmentApprovals.get(commitmentApprovalId);
@@ -1033,7 +1223,7 @@ export function createOutboundCallWorkflow({
     approval.sourceCallRequestId !== sourceCallRequestId ||
     approval.commitmentType !== commitmentType ||
     approval.amountCents !== amountCents ||
-    approval.terms !== redactSensitiveText(terms.trim())
+    approval.terms !== redactSensitiveText(terms.trim(), sourceSecrets)
    ) {
     return {
      ok: false,
@@ -1046,7 +1236,7 @@ export function createOutboundCallWorkflow({
    }
 
    approval.usedByRequestId = requestId;
-   inFlightCommitments.add(requestId);
+   inFlightCommitments.add(commitKey);
    try {
     const providerResult = await provider.commit(
      Object.freeze({
@@ -1069,12 +1259,18 @@ export function createOutboundCallWorkflow({
       commitmentType,
       amountCents,
       status: 'committed',
-      confirmationRef: redactSensitiveText(String(providerResult.confirmationRef || `syn-commit-${requestId}`)),
-      summary: redactSensitiveText(String(providerResult.summary || approval.summary))
+      confirmationRef: redactSensitiveText(
+       String(providerResult.confirmationRef || `syn-commit-${requestId}`),
+       sourceSecrets
+      ),
+      summary: redactSensitiveText(String(providerResult.summary || approval.summary), sourceSecrets)
      })
     };
-    commitmentReceipts.set(requestId, { fingerprint, response });
-    recordAudit({ event: 'commitment_executed', requestId, commitmentApprovalId, commitmentType, amountCents });
+    commitmentReceipts.set(commitKey, { ownerId: actor.id, fingerprint, response });
+    recordAudit(
+     { event: 'commitment_executed', requestId, commitmentApprovalId, commitmentType, amountCents },
+     sourceSecrets
+    );
     return response;
    } catch {
     const errorResponse = {
@@ -1082,11 +1278,14 @@ export function createOutboundCallWorkflow({
      code: 'commitment_uncertain',
      error: 'Commitment result uncertain or rejected. Do not retry automatically; verify directly first.'
     };
-    commitmentReceipts.set(requestId, { fingerprint, response: errorResponse });
-    recordAudit({ event: 'commitment_failed', requestId, commitmentApprovalId, commitmentType });
+    commitmentReceipts.set(commitKey, { ownerId: actor.id, fingerprint, response: errorResponse });
+    recordAudit(
+     { event: 'commitment_failed', requestId, commitmentApprovalId, commitmentType },
+     sourceSecrets
+    );
     return errorResponse;
    } finally {
-    inFlightCommitments.delete(requestId);
+    inFlightCommitments.delete(commitKey);
    }
   },
 
