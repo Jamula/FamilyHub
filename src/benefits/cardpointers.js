@@ -45,9 +45,20 @@ export const WRITE_OUTCOME = Object.freeze({
 });
 
 const ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+const CANONICAL_STABLE_ID_PATTERN = /^(?:acct|card|prov):[a-z0-9._:-]{1,200}$/;
 const LAST4_PATTERN = /^\d{4}$/;
 const PAN_PATTERN = /(?:\d[\s-]?){13,19}/;
-const PERIOD_KEY_PATTERN = /^\d{4}-\d{2}(?:-\d{2})?$/;
+const PERIOD_KEY_PATTERN = /^\d{4}(?:-\d{2}(?:-\d{2})?)?$/;
+const AMBIGUOUS = Symbol('ambiguous');
+const CARD_PAN_FIELDS = Object.freeze([
+ 'accountId', 'stableAccountId', 'id', 'cardId', 'issuer', 'bank',
+ 'cardName', 'card', 'product', 'profileId', 'profile', 'last4',
+ 'openedDate', 'approvalDate', 'approval_date'
+]);
+const OFFER_PAN_FIELDS = Object.freeze([
+ ...CARD_PAN_FIELDS, 'offerId', 'merchant', 'program', 'title',
+ 'benefit', 'promotionKey', 'offerType', 'type'
+]);
 const VALID_CARD_STATUSES = new Set(['approved', 'applied', 'denied', 'closed', 'unknown']);
 const VALID_OFFER_STATUSES = new Set(['active', 'redeemed', 'snoozed', 'expired', 'unknown']);
 const VALID_TARGET_STATUSES = new Set(['redeemed', 'active']);
@@ -105,6 +116,14 @@ function hasPanLikeDigits(value) {
  return typeof value === 'string' && PAN_PATTERN.test(value);
 }
 
+function recordHasPan(record, fields) {
+ for (const field of fields) {
+  const val = record[field];
+  if (val !== null && val !== undefined && hasPanLikeDigits(String(val))) return true;
+ }
+ return false;
+}
+
 function toTimestampSeconds(value) {
  if (typeof value === 'number') {
   if (!Number.isFinite(value) || value < 0) return null;
@@ -134,14 +153,33 @@ function normalizeLast4(value) {
  return LAST4_PATTERN.test(text) ? text : '';
 }
 
-function derivePeriodKey(record) {
+function deriveOfferPeriodKey(record) {
  const explicit = firstText(record, ['periodKey'], 16);
  if (PERIOD_KEY_PATTERN.test(explicit)) return explicit;
  const cadence = normalizeToken(firstText(record, ['cadence'], 32));
- const dateSource = firstText(record, ['periodStart', 'expiration', 'postedAt', 'observedAt'], 40);
- const match = /^(\d{4}-\d{2})(?:-\d{2})?/.exec(dateSource);
+ const dateSource = firstText(record, ['periodStart', 'expiration', 'expiresAt'], 40);
+ const match = /^(\d{4})-(\d{2})/.exec(dateSource);
  if (!match) return '';
- return cadence === 'monthly' ? match[1] : match[0];
+ if (cadence === 'monthly') return `${match[1]}-${match[2]}`;
+ if (cadence === 'annual' || cadence === 'yearly') return match[1];
+ return '';
+}
+
+function deriveEvidencePeriod(record) {
+ const explicit = firstText(record, ['periodKey'], 16);
+ if (PERIOD_KEY_PATTERN.test(explicit)) return explicit;
+ const dateSource = firstText(record, ['postedAt', 'observedAt'], 40);
+ const match = /^(\d{4}-\d{2}-\d{2})/.exec(dateSource);
+ return match ? match[1] : '';
+}
+
+function parseBoundarySeconds(value, endOfDay = false) {
+ if (!value) return null;
+ const text = String(value).trim();
+ if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+  return toTimestampSeconds(`${text}T${endOfDay ? '23:59:59Z' : '00:00:00Z'}`);
+ }
+ return toTimestampSeconds(text);
 }
 
 function canonicalHttpsEndpoint(value) {
@@ -221,22 +259,31 @@ export function evaluateSourceFreshness({
 }
 
 export function normalizeAccountIdentity(card) {
- if (!card || typeof card !== 'object') return null;
- const rawAccountId = firstText(card, ['accountId', 'stableAccountId'], 128);
+ if (!card || typeof card !== 'object' || recordHasPan(card, CARD_PAN_FIELDS)) return null;
+ const rawStableId = firstText(card, ['stableAccountId'], 210);
+ const rawAccountId = firstText(card, ['accountId'], 128);
  const rawIssuer = firstText(card, ['issuer', 'bank'], 80);
  const rawCardName = firstText(card, ['cardName', 'card', 'product'], 120);
  const rawProfile = firstText(card, ['profileId', 'profile'], 64) || 'p1';
  const last4 = normalizeLast4(card.last4);
- const openedDate = firstText(card, ['openedDate', 'approvalDate'], 32);
-
- // Never accept or persist full payment card numbers.
- if (last4 === null || hasPanLikeDigits(rawAccountId) || hasPanLikeDigits(rawCardName)) {
-  return null;
- }
+ const openedDate = firstText(card, ['openedDate', 'approvalDate', 'approval_date'], 32);
+ const providerId = firstText(card, ['id', 'cardId'], 128);
 
  const profileId = normalizeToken(rawProfile) || 'p1';
  const issuer = normalizeToken(rawIssuer);
  const cardName = normalizeToken(rawCardName);
+
+ if (rawStableId) {
+  const normalizedStable = rawStableId.toLowerCase();
+  if (!CANONICAL_STABLE_ID_PATTERN.test(normalizedStable)) return null;
+  return deepFreeze({
+   stableAccountId: normalizedStable,
+   profileId,
+   issuer: rawIssuer || 'Unknown',
+   cardName: rawCardName || 'Unknown Card',
+   last4
+  });
+ }
 
  if (rawAccountId) {
   const normalizedId = rawAccountId.toLowerCase();
@@ -251,28 +298,45 @@ export function normalizeAccountIdentity(card) {
  }
 
  if (!issuer && !cardName) return null;
- const discriminator = last4 || normalizeToken(openedDate) || 'primary';
- const slug = [profileId, issuer || 'unknown', cardName || 'unknown', discriminator]
-  .map(part => part.replace(/\s+/g, '-'))
-  .join(':');
+ const explicitDiscriminator = last4 || normalizeToken(openedDate);
+ if (explicitDiscriminator) {
+  const slug = [profileId, issuer || 'unknown', cardName || 'unknown', explicitDiscriminator]
+   .map(part => part.replace(/\s+/g, '-'))
+   .join(':');
+  return deepFreeze({
+   stableAccountId: `card:${slug}`,
+   profileId,
+   issuer: rawIssuer || 'Unknown',
+   cardName: rawCardName || 'Unknown Card',
+   last4
+  });
+ }
 
- return deepFreeze({
-  stableAccountId: `card:${slug}`,
-  profileId,
-  issuer: rawIssuer || 'Unknown',
-  cardName: rawCardName || 'Unknown Card',
-  last4
- });
+ // Avoid collapsing distinct same-product cards with no accountId/last4/date.
+ if (providerId && ID_PATTERN.test(providerId)) {
+  const slug = [profileId, issuer || 'unknown', cardName || 'unknown', providerId.toLowerCase()]
+   .map(part => part.replace(/\s+/g, '-'))
+   .join(':');
+  return deepFreeze({
+   stableAccountId: `prov:${slug}`,
+   profileId,
+   issuer: rawIssuer || 'Unknown',
+   cardName: rawCardName || 'Unknown Card',
+   last4
+  });
+ }
+
+ return null;
 }
 
 export function normalizePromotionKey(offer) {
- if (!offer || typeof offer !== 'object') return null;
+ if (!offer || typeof offer !== 'object' || recordHasPan(offer, OFFER_PAN_FIELDS)) return null;
  const merchant = normalizeToken(firstText(offer, ['merchant', 'program'], 120));
  const title = normalizeToken(firstText(offer, ['title', 'benefit'], 160));
  if (!merchant && !title) return null;
  const offerType = normalizeToken(firstText(offer, ['offerType', 'type'], 40)) || 'standard';
  const cadence = normalizeToken(firstText(offer, ['cadence'], 40)) || 'one_time';
- const periodKey = derivePeriodKey(offer) || 'open';
+ const periodKey = deriveOfferPeriodKey(offer) || firstText(offer, ['expiration', 'expiresAt'], 40) || 'open';
  const valueCents = toCents(offer, 'valueCents', 'value');
  const minSpendCents = toCents(offer, 'minSpendCents', 'minSpend');
  const subject = (merchant || title).replace(/\s+/g, '-');
@@ -343,12 +407,23 @@ export function deduplicateCards(rawCards = []) {
  return deepFreeze({ cards, duplicateCount, droppedInvalidCount });
 }
 
-function resolveOfferCardIdentity(offer, cardsBySourceId, cardsByAccountId, uniqueCardByDescriptor) {
- if (typeof offer.stableAccountId === 'string' && cardsByAccountId.has(offer.stableAccountId)) {
-  return cardsByAccountId.get(offer.stableAccountId);
+function addUniqueIndex(map, key, card) {
+ if (!key) return;
+ if (!map.has(key)) {
+  map.set(key, card);
+  return;
+ }
+ if (map.get(key) !== card) map.set(key, AMBIGUOUS);
+}
+
+function resolveOfferCardIdentity(offer, indexes) {
+ const { cardsBySourceId, cardsByAccountId, byDescriptor, byIssuerLast4, byProfileLast4, byOpened } = indexes;
+ const rawStableId = firstText(offer, ['stableAccountId'], 210).toLowerCase();
+ if (rawStableId && cardsByAccountId.has(rawStableId)) {
+  return cardsByAccountId.get(rawStableId);
  }
  const directAccountId = firstText(offer, ['accountId'], 128);
- if (directAccountId && !hasPanLikeDigits(directAccountId)) {
+ if (directAccountId) {
   const key = `acct:${directAccountId.toLowerCase()}`;
   if (cardsByAccountId.has(key)) return cardsByAccountId.get(key);
  }
@@ -356,15 +431,50 @@ function resolveOfferCardIdentity(offer, cardsBySourceId, cardsByAccountId, uniq
  if (refCardId && cardsBySourceId.has(refCardId)) {
   return cardsBySourceId.get(refCardId);
  }
- const hasExplicitDiscriminator = Boolean(directAccountId || normalizeLast4(offer.last4) || firstText(offer, ['openedDate'], 32));
- if (!hasExplicitDiscriminator) {
-  const profile = normalizeToken(firstText(offer, ['profileId', 'profile'], 64) || 'p1') || 'p1';
-  const issuer = normalizeToken(firstText(offer, ['issuer', 'bank'], 80));
-  const cardName = normalizeToken(firstText(offer, ['cardName', 'card'], 120));
-  const matched = uniqueCardByDescriptor.get(`${profile}:${issuer}:${cardName}`);
+
+ const profile = normalizeToken(firstText(offer, ['profileId', 'profile'], 64) || 'p1') || 'p1';
+ const issuer = normalizeToken(firstText(offer, ['issuer', 'bank'], 80));
+ const cardName = normalizeToken(firstText(offer, ['cardName', 'card', 'product'], 120));
+ const last4 = normalizeLast4(offer.last4);
+ const openedDate = normalizeToken(firstText(offer, ['openedDate', 'approvalDate', 'approval_date'], 32));
+
+ if (last4) {
+  const matched = issuer
+   ? byIssuerLast4.get(`${profile}:${issuer}:${last4}`)
+   : byProfileLast4.get(`${profile}:${last4}`);
+  if (matched === AMBIGUOUS) return null;
   if (matched) return matched;
  }
- return normalizeAccountIdentity(offer);
+ if (openedDate && (issuer || cardName)) {
+  const matched = byOpened.get(`${profile}:${issuer}:${cardName}:${openedDate}`);
+  if (matched === AMBIGUOUS) return null;
+  if (matched) return matched;
+ }
+
+ const hasExplicitDiscriminator = Boolean(rawStableId || directAccountId || refCardId || last4 || openedDate);
+ if (!hasExplicitDiscriminator) {
+  const matched = byDescriptor.get(`${profile}:${issuer}:${cardName}`);
+  if (matched && matched !== AMBIGUOUS) return matched;
+  return null;
+ }
+
+ // Never allow the offer's own id to masquerade as a card id.
+ return normalizeAccountIdentity({
+  stableAccountId: offer.stableAccountId,
+  accountId: offer.accountId,
+  cardId: offer.cardId,
+  issuer: offer.issuer,
+  bank: offer.bank,
+  cardName: offer.cardName,
+  card: offer.card,
+  product: offer.product,
+  profileId: offer.profileId,
+  profile: offer.profile,
+  last4: offer.last4,
+  openedDate: offer.openedDate,
+  approvalDate: offer.approvalDate,
+  approval_date: offer.approval_date
+ });
 }
 
 function normalizeOfferStatus(offer) {
@@ -382,33 +492,41 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
  }
  const cardsByAccountId = new Map();
  const cardsBySourceId = new Map();
- const descriptorCounts = new Map();
- const descriptorFirst = new Map();
+ const byDescriptor = new Map();
+ const byIssuerLast4 = new Map();
+ const byProfileLast4 = new Map();
+ const byOpened = new Map();
+
  for (const card of cards) {
   if (!card?.stableAccountId) continue;
   cardsByAccountId.set(card.stableAccountId, card);
   for (const sid of card.sourceIds || []) {
    cardsBySourceId.set(sid, card);
   }
-  const descriptor = `${card.profileId}:${normalizeToken(card.issuer)}:${normalizeToken(card.cardName)}`;
-  descriptorCounts.set(descriptor, (descriptorCounts.get(descriptor) || 0) + 1);
-  if (!descriptorFirst.has(descriptor)) descriptorFirst.set(descriptor, card);
+  const issuer = normalizeToken(card.issuer);
+  const cardName = normalizeToken(card.cardName);
+  addUniqueIndex(byDescriptor, `${card.profileId}:${issuer}:${cardName}`, card);
+  if (card.last4) {
+   addUniqueIndex(byIssuerLast4, `${card.profileId}:${issuer}:${card.last4}`, card);
+   addUniqueIndex(byProfileLast4, `${card.profileId}:${card.last4}`, card);
+  }
+  const opened = normalizeToken(card.openedDate || '');
+  if (opened) {
+   addUniqueIndex(byOpened, `${card.profileId}:${issuer}:${cardName}:${opened}`, card);
+  }
  }
- const uniqueCardByDescriptor = new Map();
- for (const [descriptor, count] of descriptorCounts) {
-  if (count === 1) uniqueCardByDescriptor.set(descriptor, descriptorFirst.get(descriptor));
- }
+ const indexes = { cardsBySourceId, cardsByAccountId, byDescriptor, byIssuerLast4, byProfileLast4, byOpened };
 
  const byEntitlement = new Map();
  let duplicateCount = 0;
  let droppedInvalidCount = 0;
 
  for (const raw of rawOffers) {
-  if (!raw || typeof raw !== 'object') {
+  if (!raw || typeof raw !== 'object' || recordHasPan(raw, OFFER_PAN_FIELDS)) {
    droppedInvalidCount++;
    continue;
   }
-  const account = resolveOfferCardIdentity(raw, cardsBySourceId, cardsByAccountId, uniqueCardByDescriptor);
+  const account = resolveOfferCardIdentity(raw, indexes);
   const promotionKey = normalizePromotionKey(raw);
   if (!account || !promotionKey) {
    droppedInvalidCount++;
@@ -422,8 +540,9 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
   const cardPointersStatus = normalizeOfferStatus(raw);
   const syncedAt = firstTimestamp(raw, ['syncedAt', 'updatedAt', 'addedDate', 'added_date']);
   const redeemedDate = firstText(raw, ['redeemedDate', 'redeemed_date'], 40) || null;
+  const periodStart = firstText(raw, ['periodStart', 'addedDate', 'added_date'], 40) || null;
   const expiration = firstText(raw, ['expiration', 'expiresAt'], 40) || null;
-  const periodKey = derivePeriodKey(raw) || null;
+  const periodKey = deriveOfferPeriodKey(raw) || null;
   const merchant = firstText(raw, ['merchant', 'program', 'title'], 120);
   const title = firstText(raw, ['title', 'benefit'], 160) || merchant;
   const cadence = normalizeToken(firstText(raw, ['cadence'], 40)) || 'one_time';
@@ -444,6 +563,7 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
     title,
     cadence,
     periodKey,
+    periodStart,
     expiration,
     valueCents,
     minSpendCents,
@@ -468,6 +588,7 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
    existing.totalUsed = Math.max(existing.totalUsed, totalUsed);
    existing.totalAvailable = Math.max(existing.totalAvailable, totalAvailable);
    if (redeemedDate) existing.redeemedDate = redeemedDate;
+   if (periodStart) existing.periodStart = periodStart;
    if (expiration) existing.expiration = expiration;
   }
  }
@@ -505,9 +626,17 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
  return deepFreeze({ entitlements, promotionGroups, duplicateCount, droppedInvalidCount });
 }
 
+function evidenceMatchesExplicitRefs(record, entitlement) {
+ const refEnt = firstText(record, ['entitlementId'], 400);
+ if (refEnt && refEnt !== entitlement.entitlementId) return false;
+ const refPromo = firstText(record, ['promotionKey'], 300);
+ if (refPromo && refPromo !== entitlement.promotionKey) return false;
+ return true;
+}
+
 function evidenceMatchesAccount(record, entitlement) {
- if (record.entitlementId && record.entitlementId === entitlement.entitlementId) return true;
- if (record.stableAccountId) return record.stableAccountId === entitlement.stableAccountId;
+ if (record.entitlementId === entitlement.entitlementId) return true;
+ if (record.stableAccountId) return String(record.stableAccountId).toLowerCase() === entitlement.stableAccountId;
  if (record.accountId) return `acct:${String(record.accountId).trim().toLowerCase()}` === entitlement.stableAccountId;
  const recordLast4 = normalizeLast4(record.last4);
  const recordIssuer = normalizeToken(firstText(record, ['issuer', 'bank'], 80));
@@ -527,11 +656,24 @@ function evidenceMatchesMerchant(record, entitlement) {
 }
 
 function evidenceMatchesPeriod(record, entitlement) {
+ if (record.entitlementId === entitlement.entitlementId) return true;
+ if (record.promotionKey === entitlement.promotionKey && (entitlement.periodKey || entitlement.expiration)) return true;
+
  const entPeriod = entitlement.periodKey;
- const recPeriod = derivePeriodKey(record);
- if (entPeriod && recPeriod) {
-  if (entPeriod.length === 7) return recPeriod.startsWith(entPeriod);
+ const recPeriod = deriveEvidencePeriod(record);
+ if (entPeriod) {
+  if (!recPeriod) return false;
+  if (entPeriod.length === 4 || entPeriod.length === 7) return recPeriod.startsWith(entPeriod);
   return recPeriod === entPeriod;
+ }
+
+ if (entitlement.expiration || entitlement.periodStart) {
+  const recSec = firstTimestamp(record, ['postedAt', 'observedAt']) ?? parseBoundarySeconds(recPeriod, false);
+  if (recSec === null) return false;
+  const startSec = parseBoundarySeconds(entitlement.periodStart, false);
+  const endSec = parseBoundarySeconds(entitlement.expiration, true);
+  if (startSec !== null && recSec < startSec) return false;
+  if (endSec !== null && recSec > endSec) return false;
  }
  return true;
 }
@@ -539,10 +681,7 @@ function evidenceMatchesPeriod(record, entitlement) {
 function isEntitlementExpired(entitlement, nowSeconds) {
  if (entitlement.cardPointersStatus === 'expired') return true;
  if (!entitlement.expiration || nowSeconds === null) return false;
- const expText = entitlement.expiration.trim();
- const expSeconds = /^\d{4}-\d{2}-\d{2}$/.test(expText)
-  ? toTimestampSeconds(`${expText}T23:59:59Z`)
-  : toTimestampSeconds(expText);
+ const expSeconds = parseBoundarySeconds(entitlement.expiration, true);
  return expSeconds !== null && expSeconds < nowSeconds;
 }
 
@@ -570,7 +709,7 @@ export function reconcileEntitlements({
 
   for (const item of financialEvidence) {
    if (!item || typeof item !== 'object') continue;
-   if (!evidenceMatchesAccount(item, ent) || !evidenceMatchesMerchant(item, ent) || !evidenceMatchesPeriod(item, ent)) {
+   if (!evidenceMatchesExplicitRefs(item, ent) || !evidenceMatchesAccount(item, ent) || !evidenceMatchesMerchant(item, ent) || !evidenceMatchesPeriod(item, ent)) {
     continue;
    }
    const itemStatus = normalizeToken(firstText(item, ['status'], 32) || 'posted');
@@ -603,15 +742,17 @@ export function reconcileEntitlements({
   const matchingReceipts = [];
   for (const rec of receiptEvidence) {
    if (!rec || typeof rec !== 'object') continue;
-   if (!evidenceMatchesMerchant(rec, ent) || !evidenceMatchesPeriod(rec, ent)) continue;
+   if (!evidenceMatchesExplicitRefs(rec, ent) || !evidenceMatchesMerchant(rec, ent) || !evidenceMatchesPeriod(rec, ent)) continue;
    // Receipts may omit card account info; if present, it must match this card.
    if ((rec.stableAccountId || rec.accountId || rec.last4) && !evidenceMatchesAccount(rec, ent)) continue;
    matchingReceipts.push(rec);
   }
 
   let postedCreditCents = 0;
+  const seenPendingCreditIds = new Set();
   for (const credit of matchingCredits) {
    if (credit.itemStatus === 'posted') {
+    if (credit.evidenceId && consumedCreditIds.has(credit.evidenceId)) continue;
     postedCreditCents += credit.amountCents;
     if (credit.evidenceId) consumedCreditIds.add(credit.evidenceId);
     evidence.push({
@@ -623,6 +764,8 @@ export function reconcileEntitlements({
      summary: 'Authoritative posted statement credit/reimbursement'
     });
    } else {
+    if (credit.evidenceId && seenPendingCreditIds.has(credit.evidenceId)) continue;
+    if (credit.evidenceId) seenPendingCreditIds.add(credit.evidenceId);
     evidence.push({
      source: 'financial',
      kind: 'pending_statement_credit',
@@ -659,13 +802,14 @@ export function reconcileEntitlements({
   }
 
   const cpSourceValid = cpFreshness.status === SOURCE_STATE.FRESH || cpFreshness.status === SOURCE_STATE.MANUAL;
+  const cpReportsUnused = ent.cardPointersStatus === 'active' || ent.cardPointersStatus === 'snoozed';
   const finAuthoritative = finFreshness.status === SOURCE_STATE.FRESH && finFreshness.authoritative === true;
   const entitlementAmountCents = ent.valueCents;
 
   let status;
   let confidence;
   let redeemedAmountCents = 0;
-  let remainingAmountCents = expired ? 0 : entitlementAmountCents;
+  let remainingAmountCents;
   let partiallyRedeemed = false;
   let drift = 'none';
   let recommendedAction = 'none';
@@ -685,10 +829,10 @@ export function reconcileEntitlements({
    partiallyRedeemed = true;
    redeemedAmountCents = postedCreditCents;
    remainingAmountCents = expired ? 0 : Math.max(0, entitlementAmountCents - postedCreditCents);
-   if (finAuthoritative && cpSourceValid) {
+   if (finAuthoritative && cpSourceValid && cpReportsUnused) {
     status = RECONCILIATION_STATUS.VERIFIED_UNUSED;
     confidence = CONFIDENCE_LEVEL.HIGH;
-   } else if (cpSourceValid) {
+   } else if (cpSourceValid && cpReportsUnused) {
     status = RECONCILIATION_STATUS.LIKELY_UNUSED;
     confidence = CONFIDENCE_LEVEL.MEDIUM;
    } else {
@@ -706,6 +850,11 @@ export function reconcileEntitlements({
    confidence = CONFIDENCE_LEVEL.LOW;
    remainingAmountCents = 0;
    drift = 'marked_redeemed_without_financial_evidence';
+  } else if (ent.cardPointersStatus === 'unknown') {
+   status = RECONCILIATION_STATUS.UNVERIFIED;
+   confidence = CONFIDENCE_LEVEL.LOW;
+   remainingAmountCents = 0;
+   drift = 'unknown_cardpointers_status';
   } else if (!cpSourceValid) {
    status = RECONCILIATION_STATUS.UNVERIFIED;
    confidence = cpFreshness.status === SOURCE_STATE.STALE ? CONFIDENCE_LEVEL.LOW : CONFIDENCE_LEVEL.NONE;
@@ -829,10 +978,16 @@ export function createCardPointersMcpAdapter({
   throw Error('Invalid CardPointers MCP adapter configuration: invalid timeoutMs');
  }
 
- async function rpc(method, params = {}, signal) {
+ async function rpc(method, params = {}, signal, { deadlineSec = null } = {}) {
   const token = await getAccessToken();
   if (typeof token !== 'string' || !token.trim()) {
    return { ok: false, reason: 'missing_credentials', entitlementRequired: false };
+  }
+  if (deadlineSec !== null) {
+   const currentSec = toTimestampSeconds(now());
+   if (currentSec === null || deadlineSec <= currentSec) {
+    return { ok: false, reason: 'consent_expired', entitlementRequired: false };
+   }
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(Error('timeout')), timeoutMs);
@@ -867,14 +1022,20 @@ export function createCardPointersMcpAdapter({
    } catch {
     return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false };
    }
-   if (payload?.error) {
+   if (!payload || typeof payload !== 'object') {
+    return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false };
+   }
+   if (payload.error) {
     const code = Number(payload.error.code);
     if (code === -32001) {
      return { ok: false, reason: 'subscription_required', errorCode: code, entitlementRequired: true };
     }
     return { ok: false, reason: 'provider_rpc_error', errorCode: Number.isFinite(code) ? code : null, entitlementRequired: false };
    }
-   return { ok: true, result: payload?.result };
+   if (!payload.result || typeof payload.result !== 'object') {
+    return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false };
+   }
+   return { ok: true, result: payload.result };
   } catch {
    if (signal?.aborted) {
     return { ok: false, reason: 'aborted', entitlementRequired: false };
@@ -884,19 +1045,33 @@ export function createCardPointersMcpAdapter({
    clearTimeout(timer);
    if (signal) signal.removeEventListener('abort', onAbort);
   }
-}
+ }
 
  function parseToolResult(result) {
-  if (result?.structuredContent && typeof result.structuredContent === 'object') {
+  if (result.structuredContent && typeof result.structuredContent === 'object') {
    return result.structuredContent;
   }
-  const text = result?.content?.[0]?.text;
+  const text = result.content?.[0]?.text;
   if (typeof text !== 'string') return null;
   try {
-   return JSON.parse(text);
+   const parsed = JSON.parse(text);
+   return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
    return null;
   }
+ }
+
+ async function callTool(name, args, signal, opts) {
+  const res = await rpc('tools/call', { name, arguments: args }, signal, opts);
+  if (!res.ok) return res;
+  if (res.result.isError === true) {
+   return { ok: false, reason: 'provider_tool_error', entitlementRequired: false };
+  }
+  const data = parseToolResult(res.result);
+  if (!data) {
+   return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false };
+  }
+  return { ok: true, data };
  }
 
  return Object.freeze({
@@ -915,7 +1090,7 @@ export function createCardPointersMcpAdapter({
      reason: res.reason
     });
    }
-   const tools = Array.isArray(res.result?.tools) ? res.result.tools : [];
+   const tools = Array.isArray(res.result.tools) ? res.result.tools : [];
    const names = new Set(tools.map(t => cleanText(t?.name || '', 128)).filter(Boolean));
    const readTools = OFFICIAL_READ_TOOLS.filter(name => names.has(name));
    const writeTools = writeToolName && names.has(writeToolName) ? [writeToolName] : [];
@@ -935,8 +1110,8 @@ export function createCardPointersMcpAdapter({
    const cardArgs = { status: 'all', ...(profile ? { profile } : {}) };
    const offerArgs = { status: offerStatus, ...(profile ? { profile } : {}) };
    const [cardsRes, offersRes] = await Promise.all([
-    rpc('tools/call', { name: 'list_my_cards', arguments: cardArgs }, signal),
-    rpc('tools/call', { name: 'list_my_offers', arguments: offerArgs }, signal)
+    callTool('list_my_cards', cardArgs, signal),
+    callTool('list_my_offers', offerArgs, signal)
    ]);
    if (!cardsRes.ok) {
     return deepFreeze({ ok: false, source: 'cardpointers_mcp', reason: cardsRes.reason, entitlementRequired: Boolean(cardsRes.entitlementRequired), cards: [], offers: [], fetchedAt: null });
@@ -944,9 +1119,7 @@ export function createCardPointersMcpAdapter({
    if (!offersRes.ok) {
     return deepFreeze({ ok: false, source: 'cardpointers_mcp', reason: offersRes.reason, entitlementRequired: Boolean(offersRes.entitlementRequired), cards: [], offers: [], fetchedAt: null });
    }
-   const cardsPayload = parseToolResult(cardsRes.result);
-   const offersPayload = parseToolResult(offersRes.result);
-   if (!Array.isArray(cardsPayload?.cards) || !Array.isArray(offersPayload?.offers)) {
+   if (!Array.isArray(cardsRes.data.cards) || !Array.isArray(offersRes.data.offers)) {
     return deepFreeze({ ok: false, source: 'cardpointers_mcp', reason: 'invalid_provider_response', entitlementRequired: false, cards: [], offers: [], fetchedAt: null });
    }
    const fetchedSec = toTimestampSeconds(now());
@@ -955,12 +1128,12 @@ export function createCardPointersMcpAdapter({
     source: 'cardpointers_mcp',
     reason: null,
     entitlementRequired: false,
-    cards: cardsPayload.cards,
-    offers: offersPayload.offers,
+    cards: cardsRes.data.cards,
+    offers: offersRes.data.offers,
     fetchedAt: fetchedSec !== null ? new Date(fetchedSec * 1000).toISOString() : null
    });
   },
-  async updateRedemption({ entitlementId, offerId, stableAccountId, targetStatus, idempotencyKey, signal } = {}) {
+  async updateRedemption({ entitlementId, offerId, stableAccountId, targetStatus, idempotencyKey, consentExpiresAt = null, signal } = {}) {
    if (!writeToolName) {
     return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.MANUAL_REQUIRED, reason: 'no_official_write_tool' });
    }
@@ -968,19 +1141,27 @@ export function createCardPointersMcpAdapter({
    if (!caps.available || !caps.writeSupported) {
     return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.MANUAL_REQUIRED, reason: caps.reason || 'no_official_write_tool' });
    }
-   const res = await rpc('tools/call', {
-    name: writeToolName,
-    arguments: { entitlementId, offerId: offerId || null, stableAccountId, status: targetStatus, idempotencyKey }
-   }, signal);
+   const deadlineSec = toTimestampSeconds(consentExpiresAt);
+   const res = await callTool(
+    writeToolName,
+    { entitlementId, offerId: offerId || null, stableAccountId, status: targetStatus, idempotencyKey },
+    signal,
+    { deadlineSec }
+   );
    if (!res.ok) {
+    if (res.reason === 'consent_expired') {
+     return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.DENIED, reason: 'consent_expired' });
+    }
     return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.FAILED, reason: res.reason });
    }
-   const parsed = parseToolResult(res.result);
+   if (res.data.ok === false || res.data.error) {
+    return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.FAILED, reason: 'provider_tool_error' });
+   }
    return deepFreeze({
     ok: true,
     outcome: WRITE_OUTCOME.UPDATED,
     reason: null,
-    providerReceipt: parsed?.receiptId ? String(parsed.receiptId) : idempotencyKey
+    providerReceipt: res.data.receiptId ? String(res.data.receiptId) : idempotencyKey
    });
   }
  });
@@ -1304,12 +1485,43 @@ export function createCardPointersService({
     return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.DENIED, reason: 'invalid_idempotency_key' });
    }
 
+   // Capture an immutable snapshot of caller inputs before any async step.
+   const rawOfferId = Array.isArray(entitlement.sourceOfferIds) && entitlement.sourceOfferIds.length > 0
+    ? entitlement.sourceOfferIds[0]
+    : (entitlement.offerId ?? null);
+   if (rawOfferId !== null && (typeof rawOfferId !== 'string' || !ID_PATTERN.test(rawOfferId) || hasPanLikeDigits(rawOfferId))) {
+    return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.DENIED, reason: 'invalid_entitlement' });
+   }
+   const target = deepFreeze({
+    actorId: actor.id,
+    entitlementId: entitlement.entitlementId,
+    stableAccountId: entitlement.stableAccountId,
+    offerId: rawOfferId,
+    targetStatus,
+    idempotencyKey,
+    title: firstText(entitlement, ['title'], 160),
+    merchant: firstText(entitlement, ['merchant'], 120),
+    cardName: firstText(entitlement, ['cardName'], 120)
+   });
+   const consentSnapshot = consent && typeof consent === 'object'
+    ? {
+       consentId: consent.consentId,
+       actorId: consent.actorId,
+       entitlementId: consent.entitlementId,
+       stableAccountId: consent.stableAccountId,
+       offerId: consent.offerId ?? null,
+       targetStatus: consent.targetStatus,
+       expiresAt: consent.expiresAt,
+       confirmation: consent.confirmation
+      }
+    : null;
+
    if (!allowWrites) {
     return deepFreeze({
      ok: false,
      outcome: WRITE_OUTCOME.MANUAL_REQUIRED,
      reason: 'writes_disabled',
-     manualFallback: buildManualFallback('writes_disabled', entitlement)
+     manualFallback: buildManualFallback('writes_disabled', target)
     });
    }
 
@@ -1318,7 +1530,7 @@ export function createCardPointersService({
      ok: false,
      outcome: WRITE_OUTCOME.MANUAL_REQUIRED,
      reason: 'unsupported_write_capability',
-     manualFallback: buildManualFallback('unsupported_write_capability', entitlement)
+     manualFallback: buildManualFallback('unsupported_write_capability', target)
     });
    }
 
@@ -1329,49 +1541,57 @@ export function createCardPointersService({
      ok: false,
      outcome: WRITE_OUTCOME.MANUAL_REQUIRED,
      reason,
-     manualFallback: buildManualFallback(reason, entitlement)
+     manualFallback: buildManualFallback(reason, target)
     });
    }
 
    // Explicit, non-expired, exact-target user consent is required before any write.
-   const currentSec = toTimestampSeconds(now());
-   const consentExpiresSec = toTimestampSeconds(consent?.expiresAt);
-   if (!consent || typeof consent !== 'object' || typeof consent.consentId !== 'string' || !ID_PATTERN.test(consent.consentId)) {
+   const isExpired = expiresSec => {
+    const sec = toTimestampSeconds(now());
+    return sec === null || expiresSec === null || expiresSec <= sec;
+   };
+   const consentExpiresSec = toTimestampSeconds(consentSnapshot?.expiresAt);
+   if (!consentSnapshot || typeof consentSnapshot.consentId !== 'string' || !ID_PATTERN.test(consentSnapshot.consentId)) {
     return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.DENIED, reason: 'consent_required' });
    }
-   if (currentSec === null || consentExpiresSec === null || consentExpiresSec <= currentSec) {
+   if (isExpired(consentExpiresSec)) {
     return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.DENIED, reason: 'consent_expired' });
    }
-   if (consent.actorId !== actor.id ||
-       consent.entitlementId !== entitlement.entitlementId ||
-       consent.stableAccountId !== entitlement.stableAccountId ||
-       consent.targetStatus !== targetStatus) {
+   if (consentSnapshot.actorId !== target.actorId ||
+       consentSnapshot.entitlementId !== target.entitlementId ||
+       consentSnapshot.stableAccountId !== target.stableAccountId ||
+       consentSnapshot.offerId !== target.offerId ||
+       consentSnapshot.targetStatus !== target.targetStatus) {
     return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.DENIED, reason: 'consent_mismatch' });
    }
 
    const consentDetails = deepFreeze({
-    consentId: consent.consentId,
-    actorId: actor.id,
-    entitlementId: entitlement.entitlementId,
-    stableAccountId: entitlement.stableAccountId,
-    targetStatus,
-    idempotencyKey,
+    consentId: consentSnapshot.consentId,
+    actorId: target.actorId,
+    entitlementId: target.entitlementId,
+    stableAccountId: target.stableAccountId,
+    offerId: target.offerId,
+    targetStatus: target.targetStatus,
+    idempotencyKey: target.idempotencyKey,
     expiresAt: consentExpiresSec
    });
 
    let approved = false;
    try {
-    approved = await verifyConsent(actor, consentDetails, consent.confirmation) === true;
+    approved = await verifyConsent(actor, consentDetails, consentSnapshot.confirmation) === true;
    } catch {
     approved = false;
    }
    if (!approved) {
     return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.DENIED, reason: 'consent_denied' });
    }
+   if (isExpired(consentExpiresSec)) {
+    return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.DENIED, reason: 'consent_expired' });
+   }
 
-   const fingerprint = JSON.stringify([actor.id, entitlement.entitlementId, entitlement.stableAccountId, targetStatus]);
+   const fingerprint = JSON.stringify([target.actorId, target.entitlementId, target.stableAccountId, target.offerId, target.targetStatus]);
 
-   const cached = completedReceipts.get(idempotencyKey);
+   const cached = completedReceipts.get(target.idempotencyKey);
    if (cached) {
     if (cached.fingerprint !== fingerprint) {
      return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.CONFLICT, reason: 'idempotency_key_conflict' });
@@ -1379,7 +1599,7 @@ export function createCardPointersService({
     return deepFreeze({ ...cached.receipt, replayed: true });
    }
 
-   const inflight = inflightWrites.get(idempotencyKey);
+   const inflight = inflightWrites.get(target.idempotencyKey);
    if (inflight) {
     if (inflight.fingerprint !== fingerprint) {
      return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.CONFLICT, reason: 'idempotency_key_conflict' });
@@ -1392,27 +1612,40 @@ export function createCardPointersService({
      ok: false,
      outcome: WRITE_OUTCOME.FAILED,
      reason: 'receipt_capacity_exceeded',
-     manualFallback: buildManualFallback('receipt_capacity_exceeded', entitlement)
+     manualFallback: buildManualFallback('receipt_capacity_exceeded', target)
     });
    }
 
    const writePromise = (async () => {
+    // Yield once so inflightWrites.set completes even if adapter throws synchronously.
+    await Promise.resolve();
     try {
+     if (isExpired(consentExpiresSec)) {
+      return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.DENIED, reason: 'consent_expired' });
+     }
      const res = (await adapter.updateRedemption({
-      entitlementId: entitlement.entitlementId,
-      offerId: Array.isArray(entitlement.sourceOfferIds) ? (entitlement.sourceOfferIds[0] || null) : null,
-      stableAccountId: entitlement.stableAccountId,
-      targetStatus,
-      idempotencyKey,
+      entitlementId: target.entitlementId,
+      offerId: target.offerId,
+      stableAccountId: target.stableAccountId,
+      targetStatus: target.targetStatus,
+      idempotencyKey: target.idempotencyKey,
+      consentExpiresAt: consentExpiresSec,
       signal
      })) || {};
+     if (res.outcome === WRITE_OUTCOME.DENIED) {
+      return deepFreeze({
+       ok: false,
+       outcome: WRITE_OUTCOME.DENIED,
+       reason: res.reason || 'consent_denied'
+      });
+     }
      if (res.outcome === WRITE_OUTCOME.MANUAL_REQUIRED) {
       const reason = res.reason || 'unsupported_write_capability';
       return deepFreeze({
        ok: false,
        outcome: WRITE_OUTCOME.MANUAL_REQUIRED,
        reason,
-       manualFallback: buildManualFallback(reason, entitlement)
+       manualFallback: buildManualFallback(reason, target)
       });
      }
      if (!res.ok) {
@@ -1421,35 +1654,37 @@ export function createCardPointersService({
        ok: false,
        outcome: WRITE_OUTCOME.FAILED,
        reason,
-       manualFallback: buildManualFallback(reason, entitlement)
+       manualFallback: buildManualFallback(reason, target)
       });
      }
+     const updatedSec = toTimestampSeconds(now()) ?? consentExpiresSec;
      const receipt = deepFreeze({
       ok: true,
       outcome: WRITE_OUTCOME.UPDATED,
       replayed: false,
-      entitlementId: entitlement.entitlementId,
-      stableAccountId: entitlement.stableAccountId,
-      targetStatus,
-      idempotencyKey,
-      providerReceipt: res.providerReceipt || idempotencyKey,
-      updatedAt: new Date(currentSec * 1000).toISOString()
+      entitlementId: target.entitlementId,
+      stableAccountId: target.stableAccountId,
+      offerId: target.offerId,
+      targetStatus: target.targetStatus,
+      idempotencyKey: target.idempotencyKey,
+      providerReceipt: res.providerReceipt || target.idempotencyKey,
+      updatedAt: new Date(updatedSec * 1000).toISOString()
      });
-     completedReceipts.set(idempotencyKey, { fingerprint, receipt });
+     completedReceipts.set(target.idempotencyKey, { fingerprint, receipt });
      return receipt;
     } catch {
      return deepFreeze({
       ok: false,
       outcome: WRITE_OUTCOME.FAILED,
       reason: 'provider_write_exception',
-      manualFallback: buildManualFallback('provider_write_exception', entitlement)
+      manualFallback: buildManualFallback('provider_write_exception', target)
      });
     } finally {
-     inflightWrites.delete(idempotencyKey);
+     inflightWrites.delete(target.idempotencyKey);
     }
    })();
 
-   inflightWrites.set(idempotencyKey, { fingerprint, promise: writePromise });
+   inflightWrites.set(target.idempotencyKey, { fingerprint, promise: writePromise });
    return writePromise;
   }
  });

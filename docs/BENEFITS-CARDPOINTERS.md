@@ -110,8 +110,9 @@ Otherwise it returns `outcome: 'manual_required'` with manual steps.
 - **Default-off:** `createCardPointersService()` defaults to `{ enabled: false, allowWrites: false }`
   and performs zero adapter or consent calls while disabled.
 - **Least-privilege write consent:** `updateRedemption` requires `actor.id`,
-  non-expired `consent` bound to `(consentId, actorId, entitlementId, stableAccountId, targetStatus, expiresAt)`,
-  and `verifyConsent(actor, details, confirmation) === true`.
+  non-expired `consent` bound to `(consentId, actorId, entitlementId, stableAccountId, offerId, targetStatus, expiresAt)`,
+  and `verifyConsent(actor, details, confirmation) === true`, with expiry
+  rechecked after verification and immediately before provider dispatch.
 - **Idempotency and concurrency:** Concurrent writes sharing an `idempotencyKey`
   and identical payload coalesce into a single adapter call; completed receipts
   replay without re-calling the provider; reusing an `idempotencyKey` with a

@@ -785,11 +785,13 @@ test('authorized redemption writes require explicit consent, coalesce concurrent
   const idempotencyKey = overrides.idempotencyKey || 'idem-1';
   const targetStatus = overrides.targetStatus || 'redeemed';
   const expiresAt = overrides.expiresAt ?? NOW_EPOCH + 300;
+  const offerId = 'offerId' in overrides ? overrides.offerId : (ent.sourceOfferIds[0] || null);
   const details = {
    consentId: overrides.consentId || 'consent-1',
    actorId: overrides.actorId || actor.id,
    entitlementId: overrides.entitlementId || ent.entitlementId,
    stableAccountId: overrides.stableAccountId || ent.stableAccountId,
+   offerId,
    targetStatus,
    idempotencyKey,
    expiresAt
@@ -1097,14 +1099,15 @@ test('freshness edge cases, direct identity matching, expired status, and write 
  });
  assert.equal((await emptyTextAdapter.fetchWalletAndOffers({ profile: '' })).reason, 'invalid_provider_response');
 
- // Minimal card identities (accountId-only, issuer-only with openedDate, cardName-only)
+ // Minimal card identities (accountId-only, issuer-only with openedDate, provider-id fallback, unresolved null)
  const idOnly = normalizeAccountIdentity({ accountId: 'syn-min' });
  assert.equal(idOnly.issuer, 'Unknown');
  assert.equal(idOnly.cardName, 'Unknown Card');
  const issuerOpened = normalizeAccountIdentity({ issuer: 'SyntheticBank', openedDate: '2025-01-15' });
  assert.match(issuerOpened.stableAccountId, /^card:p1:syntheticbank:unknown:2025-01-15$/);
- const cardOnly = normalizeAccountIdentity({ cardName: 'Minimal Card' });
- assert.match(cardOnly.stableAccountId, /^card:p1:unknown:minimal-card:primary$/);
+ const providerOnly = normalizeAccountIdentity({ cardName: 'Minimal Card', id: 'cp-prov-1' });
+ assert.match(providerOnly.stableAccountId, /^prov:p1:unknown:minimal-card:cp-prov-1$/);
+ assert.equal(normalizeAccountIdentity({ cardName: 'Minimal Card' }), null);
 
  // Percentage/variable-value offer (valueCents: 0) reconciled via posted credit, plus expired offer with pending charge or stale CP
  const varOffers = deduplicateOffers([
@@ -1134,4 +1137,397 @@ test('freshness edge cases, direct identity matching, expired status, and write 
  });
  assert.equal(staleExpRec.entitlements[0].remainingAmountCents, 0);
  assert.equal(staleExpRec.entitlements[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+});
+
+test('review regressions: PAN screening across metadata, canonical/discriminator identity, validity windows, duplicate credit IDs, unknown status, and write/MCP safety', async () => {
+ // 1. PAN screening covers id, issuer, profile, merchant, and title on cards & offers
+ const panCards = deduplicateCards([
+  { id: '4111111111111111', accountId: 'syn-ok', bank: 'SyntheticBank', card: 'Plat' },
+  { id: 'c-ok', accountId: 'syn-ok-2', bank: 'Bank 5500-0000-0000-0004', card: 'Plat' },
+  { id: 'c-ok2', accountId: 'syn-ok-3', bank: 'SyntheticBank', card: 'Plat', profile: '4111 1111 1111 1111' }
+ ]);
+ assert.equal(panCards.cards.length, 0);
+ assert.equal(panCards.droppedInvalidCount, 3);
+
+ const cleanCards = deduplicateCards([
+  { id: 'c1', accountId: 'syn-1', bank: 'SyntheticBank', card: 'Synthetic Platinum', last4: '1001', profile: 'p1', approval_date: '2024-01-10' },
+  // Same-product cards distinguished by snake_case approval_date and provider IDs
+  { id: 'c2', bank: 'SyntheticBank', card: 'Synthetic Rewards', profile: 'p1', approval_date: '2024-02-01' },
+  { id: 'c3', bank: 'SyntheticBank', card: 'Synthetic Rewards', profile: 'p1', approval_date: '2025-05-01' },
+  // Two cards with same descriptor and no accountId/last4/date stay separate via provider id
+  { id: 'c4', bank: 'SyntheticBank', card: 'Synthetic Basic', profile: 'p1' },
+  { id: 'c5', bank: 'SyntheticBank', card: 'Synthetic Basic', profile: 'p1' }
+ ]).cards;
+ assert.equal(cleanCards.length, 5);
+
+ // 2. Round-tripping normalized cards preserves canonical stableAccountId (no acct:acct: prefixing)
+ const roundTripped = deduplicateCards(cleanCards);
+ assert.deepEqual(roundTripped.cards.map(c => c.stableAccountId), cleanCards.map(c => c.stableAccountId));
+ assert.equal(normalizeAccountIdentity({ stableAccountId: 'not-canonical' }), null);
+
+ // 3. Offer PAN screening, unique explicit last4/approval_date resolution to acct: identity, and ambiguous descriptor rejection
+ const offerRes = deduplicateOffers([
+  { id: '4111111111111111', cardId: 'c1', merchant: 'SyntheticShop', title: 'Offer', valueCents: 500 },
+  { id: 'o-pan-merchant', cardId: 'c1', merchant: 'Card 4111-1111-1111-1111', title: 'Offer', valueCents: 500 },
+  // Explicit last4 matches c1's acct:syn-1 instead of synthesizing card:...
+  { id: 'o-last4', bank: 'SyntheticBank', card: 'Synthetic Platinum', profile: 'p1', last4: '1001', merchant: 'SyntheticOneTime', title: 'One-Time $10 Offer', valueCents: 1000, periodStart: '2026-12-01', expiration: '2026-12-31', status: 'active' },
+  // Explicit approval_date resolves uniquely to c2
+  { id: 'o-opened', bank: 'SyntheticBank', card: 'Synthetic Rewards', profile: 'p1', approval_date: '2024-02-01', merchant: 'SyntheticAnnual', title: 'Annual Travel Credit', cadence: 'annual', expiration: '2026-12-31', valueCents: 2000, status: 'active' },
+  // Ambiguous descriptor-only offer matching both c4 and c5 must be dropped, not merged
+  { id: 'o-ambig', bank: 'SyntheticBank', card: 'Synthetic Basic', profile: 'p1', merchant: 'SyntheticAmbig', title: 'Ambig Offer', valueCents: 500 },
+  // Ambiguous last4 matching two cards with same last4 (when present) and explicit last4 without issuer
+  { id: 'o-last4-no-issuer', profile: 'p1', last4: '1001', merchant: 'SyntheticNoIssuer', title: 'No Issuer Offer', valueCents: 300, status: 'active' },
+  // Unknown offer status on c1
+  { id: 'o-unk', cardId: 'c1', merchant: 'SyntheticUnknown', title: 'Unknown State Offer', periodKey: '2026-12', valueCents: 1500, status: 'unknown' },
+  // Period-bound monthly offer on c1
+  { id: 'o-monthly', cardId: 'c1', merchant: 'SyntheticMonthly', title: 'Monthly Benefit', cadence: 'monthly', periodKey: '2026-12', valueCents: 1000, status: 'active' }
+ ], cleanCards);
+ assert.equal(offerRes.droppedInvalidCount, 3);
+ const oneTimeEnt = offerRes.entitlements.find(e => e.merchant === 'SyntheticOneTime');
+ const annualEnt = offerRes.entitlements.find(e => e.merchant === 'SyntheticAnnual');
+ const unkEnt = offerRes.entitlements.find(e => e.merchant === 'SyntheticUnknown');
+ const monthlyEnt = offerRes.entitlements.find(e => e.merchant === 'SyntheticMonthly');
+ assert.equal(oneTimeEnt.stableAccountId, 'acct:syn-1');
+ assert.equal(annualEnt.stableAccountId, cleanCards.find(c => c.openedDate === '2024-02-01').stableAccountId);
+ assert.equal(annualEnt.periodKey, '2026');
+
+ // 4. Validity window matching, duplicate credit ID deduplication, mismatched explicit refs, undated credit rejection, and unknown status
+ const cpFresh = evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow, mode: 'live' });
+ const finFresh = evaluateSourceFreshness({ fetchedAt: '2026-12-06T21:00:00Z', now: fixedNow, mode: 'live', authoritative: true });
+ const rec = reconcileEntitlements({
+  entitlements: [oneTimeEnt, annualEnt, unkEnt, monthlyEnt],
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finFresh,
+  now: fixedNow,
+  financialEvidence: [
+   // Valid credit inside one-time offer validity window (2026-12-05 <= 2026-12-31)
+   { id: 'cr-window-ok', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticOneTime', amountCents: 1000, postedAt: '2026-12-05T12:00:00Z' },
+   // Duplicate rows with SAME credit ID (600 cents repeated twice) against $10 monthly entitlement must count only ONCE (600 cents, not 1200)
+   { id: 'cr-dup-id', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticMonthly', amountCents: 600, postedAt: '2026-12-03T12:00:00Z' },
+   { id: 'cr-dup-id', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticMonthly', amountCents: 600, postedAt: '2026-12-03T12:00:00Z' },
+   // Undated credit must NOT match period-bound December monthly entitlement
+   { id: 'cr-undated', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticMonthly', amountCents: 1000 },
+   // Mismatched explicit entitlementId / promotionKey must NOT fall through to merchant matching
+   { id: 'cr-mismatch-ent', entitlementId: 'other-entitlement', type: 'statement_credit', status: 'posted', stableAccountId: annualEnt.stableAccountId, merchant: 'SyntheticAnnual', amountCents: 2000, postedAt: '2026-06-15T12:00:00Z' },
+   { id: 'cr-mismatch-promo', promotionKey: 'promo:other', type: 'statement_credit', status: 'posted', stableAccountId: annualEnt.stableAccountId, merchant: 'SyntheticAnnual', amountCents: 2000, postedAt: '2026-06-15T12:00:00Z' }
+  ]
+ });
+
+ const recOneTime = rec.entitlements.find(e => e.merchant === 'SyntheticOneTime');
+ const recAnnual = rec.entitlements.find(e => e.merchant === 'SyntheticAnnual');
+ const recUnk = rec.entitlements.find(e => e.merchant === 'SyntheticUnknown');
+ const recMonthly = rec.entitlements.find(e => e.merchant === 'SyntheticMonthly');
+
+ assert.equal(recOneTime.status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+ assert.equal(recOneTime.remainingAmountCents, 0);
+
+ assert.equal(recAnnual.status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(recAnnual.remainingAmountCents, 2000);
+
+ assert.equal(recUnk.status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(recUnk.remainingAmountCents, 0);
+ assert.equal(recUnk.drift, 'unknown_cardpointers_status');
+
+ assert.equal(recMonthly.status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(recMonthly.partiallyRedeemed, true);
+ assert.equal(recMonthly.redeemedAmountCents, 600);
+ assert.equal(recMonthly.remainingAmountCents, 400);
+
+ // Evidence outside validity window (before periodStart or after expiration) does not match; duplicate pending credit ID is deduplicated
+ const isoExpEnt = deduplicateOffers([
+  { id: 'o-iso', cardId: 'c1', merchant: 'SyntheticIso', title: 'ISO Expiry Offer', expiration: '2026-12-31T23:59:59Z', valueCents: 1000, status: 'active' }
+ ], cleanCards).entitlements[0];
+ const outOfWindow = reconcileEntitlements({
+  entitlements: [oneTimeEnt, isoExpEnt],
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finFresh,
+  now: fixedNow,
+  financialEvidence: [
+   { id: 'cr-early', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticOneTime', amountCents: 1000, postedAt: '2026-11-25T12:00:00Z' },
+   { id: 'cr-late', type: 'statement_credit', status: 'posted', stableAccountId: 'acct:syn-1', merchant: 'SyntheticOneTime', amountCents: 1000, postedAt: '2027-01-02T12:00:00Z' },
+   { id: 'cr-pend-dup', type: 'statement_credit', status: 'pending', stableAccountId: 'acct:syn-1', merchant: 'SyntheticIso', amountCents: 1000, postedAt: '2026-12-05T12:00:00Z' },
+   { id: 'cr-pend-dup', type: 'statement_credit', status: 'pending', stableAccountId: 'acct:syn-1', merchant: 'SyntheticIso', amountCents: 1000, postedAt: '2026-12-05T12:00:00Z' }
+  ]
+ });
+ assert.equal(outOfWindow.entitlements[0].status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(outOfWindow.entitlements[1].evidence.filter(ev => ev.kind === 'pending_statement_credit').length, 1);
+
+ // 5. MCP tool errors (isError: true), missing result envelope, and non-ok tool data must fail and never cache success
+ const isErrorMock = makeMockMcpFetch({
+  tools: [...OFFICIAL_READ_TOOLS.map(name => ({ name })), { name: 'update_offer_redemption' }],
+  writeHandler: async (_args, payload) => mcpJsonResponse({
+   jsonrpc: '2.0',
+   id: payload.id,
+   result: { isError: true, content: [{ type: 'text', text: '{"message":"rejected"}' }] }
+  })
+ });
+ const isErrorAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'tok-err',
+  fetchImpl: isErrorMock.fetchImpl,
+  writeToolName: 'update_offer_redemption',
+  now: fixedNow
+ });
+ const isErrorRes = await isErrorAdapter.updateRedemption({
+  entitlementId: monthlyEnt.entitlementId,
+  offerId: 'o-monthly',
+  stableAccountId: monthlyEnt.stableAccountId,
+  targetStatus: 'redeemed',
+  idempotencyKey: 'k-is-error'
+ });
+ assert.equal(isErrorRes.ok, false);
+ assert.equal(isErrorRes.outcome, WRITE_OUTCOME.FAILED);
+ assert.equal(isErrorRes.reason, 'provider_tool_error');
+
+ const missingResultAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'tok-missing',
+  fetchImpl: async () => mcpJsonResponse({ jsonrpc: '2.0', id: 1 })
+ });
+ assert.equal((await missingResultAdapter.discoverCapabilities()).reason, 'invalid_provider_response');
+
+ const okFalseMock = makeMockMcpFetch({
+  tools: [...OFFICIAL_READ_TOOLS.map(name => ({ name })), { name: 'update_offer_redemption' }],
+  writeHandler: async (_args, payload) => mcpJsonResponse({
+   jsonrpc: '2.0',
+   id: payload.id,
+   result: { structuredContent: { ok: false } }
+  })
+ });
+ const okFalseAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'tok-false',
+  fetchImpl: okFalseMock.fetchImpl,
+  writeToolName: 'update_offer_redemption',
+  now: fixedNow
+ });
+ assert.equal((await okFalseAdapter.updateRedemption({
+  entitlementId: monthlyEnt.entitlementId,
+  offerId: 'o-monthly',
+  stableAccountId: monthlyEnt.stableAccountId,
+  targetStatus: 'redeemed',
+  idempotencyKey: 'k-ok-false'
+ })).outcome, WRITE_OUTCOME.FAILED);
+
+ // 6. Consent expiry rechecked after verifyConsent AND immediately before provider dispatch; offerId bound & immutable; sync throw does not poison inflightWrites
+ let clock = NOW_EPOCH;
+ const dispatched = [];
+ let throwSyncOnce = true;
+ const guardedService = createCardPointersService({
+  enabled: true,
+  allowWrites: true,
+  now: () => clock,
+  verifyConsent: async (_actor, details, confirmation) => {
+   if (confirmation === 'slow-expire') clock = details.expiresAt + 1;
+   return true;
+  },
+  adapter: {
+   mode: 'live',
+   discoverCapabilities: async () => ({ available: true, mode: 'live', readSupported: true, writeSupported: true, writeTools: ['w'] }),
+   fetchWalletAndOffers: async () => ({ ok: true, cards: [], offers: [], fetchedAt: '2026-12-06T21:00:00Z' }),
+   updateRedemption(args) {
+    if (throwSyncOnce) {
+     throwSyncOnce = false;
+     throw Error('synchronous adapter failure');
+    }
+    dispatched.push(args);
+    return Promise.resolve({ ok: true, outcome: WRITE_OUTCOME.UPDATED, providerReceipt: 'rcpt-sync-recovered' });
+   }
+  }
+ });
+
+ // Consent expiring during verifyConsent is denied before dispatch
+ const slowExpRes = await guardedService.updateRedemption({
+  actor: { id: 'owner-1' },
+  entitlement: monthlyEnt,
+  idempotencyKey: 'k-slow-exp',
+  consent: {
+   consentId: 'c-slow',
+   actorId: 'owner-1',
+   entitlementId: monthlyEnt.entitlementId,
+   stableAccountId: monthlyEnt.stableAccountId,
+   offerId: 'o-monthly',
+   targetStatus: 'redeemed',
+   expiresAt: NOW_EPOCH + 10,
+   confirmation: 'slow-expire'
+  }
+ });
+ assert.equal(slowExpRes.outcome, WRITE_OUTCOME.DENIED);
+ assert.equal(slowExpRes.reason, 'consent_expired');
+ assert.equal(dispatched.length, 0);
+
+ // Reset clock; test mutable entitlement snapshot + offerId substitution defense + sync throw recovery
+ clock = NOW_EPOCH;
+ const mutableEnt = { ...monthlyEnt, sourceOfferIds: ['o-monthly'] };
+ const syncFail = await guardedService.updateRedemption({
+  actor: { id: 'owner-1' },
+  entitlement: mutableEnt,
+  idempotencyKey: 'k-sync-throw',
+  consent: {
+   consentId: 'c-sync',
+   actorId: 'owner-1',
+   entitlementId: monthlyEnt.entitlementId,
+   stableAccountId: monthlyEnt.stableAccountId,
+   offerId: 'o-monthly',
+   targetStatus: 'redeemed',
+   expiresAt: NOW_EPOCH + 60,
+   confirmation: 'ok'
+  }
+ });
+ assert.equal(syncFail.outcome, WRITE_OUTCOME.FAILED);
+ // Same key must NOT be stuck in inflightWrites; retry succeeds cleanly
+ const retryOk = await guardedService.updateRedemption({
+  actor: { id: 'owner-1' },
+  entitlement: mutableEnt,
+  idempotencyKey: 'k-sync-throw',
+  consent: {
+   consentId: 'c-sync',
+   actorId: 'owner-1',
+   entitlementId: monthlyEnt.entitlementId,
+   stableAccountId: monthlyEnt.stableAccountId,
+   offerId: 'o-monthly',
+   targetStatus: 'redeemed',
+   expiresAt: NOW_EPOCH + 60,
+   confirmation: 'ok'
+  }
+ });
+ assert.equal(retryOk.ok, true);
+ assert.equal(retryOk.providerReceipt, 'rcpt-sync-recovered');
+ // Reusing same key for a different offerId must conflict
+ const offerConflict = await guardedService.updateRedemption({
+  actor: { id: 'owner-1' },
+  entitlement: { ...monthlyEnt, sourceOfferIds: ['o-other'] },
+  idempotencyKey: 'k-sync-throw',
+  consent: {
+   consentId: 'c-sync-2',
+   actorId: 'owner-1',
+   entitlementId: monthlyEnt.entitlementId,
+   stableAccountId: monthlyEnt.stableAccountId,
+   offerId: 'o-other',
+   targetStatus: 'redeemed',
+   expiresAt: NOW_EPOCH + 60,
+   confirmation: 'ok'
+  }
+ });
+ assert.equal(offerConflict.outcome, WRITE_OUTCOME.CONFLICT);
+
+ // Consent expiring during adapter token retrieval is denied before fetchImpl runs
+ let adapterClock = NOW_EPOCH;
+ let fetchCalledOnExpired = false;
+ const expMcpAdapter = createCardPointersMcpAdapter({
+  getAccessToken: async () => {
+   adapterClock = NOW_EPOCH + 100;
+   return 'tok-exp';
+  },
+  fetchImpl: async (_url, init) => {
+   const p = JSON.parse(init.body);
+   if (p.method === 'tools/list') {
+    return mcpJsonResponse({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'list_my_cards' }, { name: 'list_my_offers' }, { name: 'mark_redeemed' }] } });
+   }
+   fetchCalledOnExpired = true;
+   return mcpJsonResponse({ jsonrpc: '2.0', id: 1, result: { structuredContent: { receiptId: 'should-not-run' } } });
+  },
+  writeToolName: 'mark_redeemed',
+  now: () => adapterClock
+ });
+ const adapterExpRes = await expMcpAdapter.updateRedemption({
+  entitlementId: monthlyEnt.entitlementId,
+  offerId: 'o-monthly',
+  stableAccountId: monthlyEnt.stableAccountId,
+  targetStatus: 'redeemed',
+  idempotencyKey: 'k-adapter-exp',
+  consentExpiresAt: NOW_EPOCH + 50
+ });
+ assert.equal(adapterExpRes.outcome, WRITE_OUTCOME.DENIED);
+ assert.equal(adapterExpRes.reason, 'consent_expired');
+ assert.equal(fetchCalledOnExpired, false);
+
+ // Service propagates adapter DENIED outcome and rejects invalid/PAN offerId on entitlement
+ const svcExpAdapter = createCardPointersService({
+  enabled: true,
+  allowWrites: true,
+  adapter: expMcpAdapter,
+  verifyConsent: async () => true,
+  now: () => NOW_EPOCH
+ });
+ adapterClock = NOW_EPOCH;
+ const svcAdapterExp = await svcExpAdapter.updateRedemption({
+  actor: { id: 'owner-1' },
+  entitlement: monthlyEnt,
+  idempotencyKey: 'k-svc-adapter-exp',
+  consent: {
+   consentId: 'c-ae',
+   actorId: 'owner-1',
+   entitlementId: monthlyEnt.entitlementId,
+   stableAccountId: monthlyEnt.stableAccountId,
+   offerId: 'o-monthly',
+   targetStatus: 'redeemed',
+   expiresAt: NOW_EPOCH + 50,
+   confirmation: 'ok'
+  }
+ });
+ assert.equal(svcAdapterExp.outcome, WRITE_OUTCOME.DENIED);
+ assert.equal(svcAdapterExp.reason, 'consent_expired');
+
+ const panOfferIdRes = await svcExpAdapter.updateRedemption({
+  actor: { id: 'owner-1' },
+  entitlement: { ...monthlyEnt, sourceOfferIds: ['4111111111111111'] },
+  idempotencyKey: 'k-pan-offer'
+ });
+ assert.equal(panOfferIdRes.outcome, WRITE_OUTCOME.DENIED);
+ assert.equal(panOfferIdRes.reason, 'invalid_entitlement');
+
+ // Non-object JSON response and non-array cards/offers payload from MCP
+ const nullJsonAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'tok-null',
+  fetchImpl: async () => new Response('null', { status: 200 })
+ });
+ assert.equal((await nullJsonAdapter.discoverCapabilities()).reason, 'invalid_provider_response');
+
+ const badShapeAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'tok-shape',
+  fetchImpl: async () => mcpJsonResponse({ jsonrpc: '2.0', id: 1, result: { structuredContent: { cards: 'not-array', offers: 'not-array' } } })
+ });
+ assert.equal((await badShapeAdapter.fetchWalletAndOffers()).reason, 'invalid_provider_response');
+
+ // Duplicate last4 across two distinct accounts in one profile is treated as ambiguous rather than guessing
+ const dupLast4Cards = deduplicateCards([
+  { id: 'd1', accountId: 'dup-a', bank: 'SyntheticBank', card: 'Card A', last4: '8888', profile: 'p1' },
+  { id: 'd2', accountId: 'dup-b', bank: 'SyntheticBank', card: 'Card B', last4: '8888', profile: 'p1' }
+ ]).cards;
+ const ambigLast4 = deduplicateOffers([
+  { id: 'o-dup-l4', bank: 'SyntheticBank', last4: '8888', profile: 'p1', merchant: 'SyntheticShop', title: 'Offer', valueCents: 500 }
+ ], dupLast4Cards);
+ assert.equal(ambigLast4.entitlements.length, 0);
+ assert.equal(ambigLast4.droppedInvalidCount, 1);
+
+ // Expiry passing right after verifyConsent microtask boundary (inside writePromise before adapter) is also denied
+ let microClock = NOW_EPOCH;
+ let nowCalls = 0;
+ const microExpService = createCardPointersService({
+  enabled: true,
+  allowWrites: true,
+  now: () => (++nowCalls >= 3 ? NOW_EPOCH + 100 : microClock),
+  verifyConsent: async () => true,
+  adapter: {
+   mode: 'live',
+   discoverCapabilities: async () => ({ available: true, mode: 'live', readSupported: true, writeSupported: true, writeTools: ['w'] }),
+   fetchWalletAndOffers: async () => ({ ok: true, cards: [], offers: [], fetchedAt: '2026-12-06T21:00:00Z' }),
+   updateRedemption: async () => { throw Error('must not dispatch after expiry'); }
+  }
+ });
+ const microExpRes = await microExpService.updateRedemption({
+  actor: { id: 'owner-1' },
+  entitlement: monthlyEnt,
+  idempotencyKey: 'k-micro-exp',
+  consent: {
+   consentId: 'c-micro',
+   actorId: 'owner-1',
+   entitlementId: monthlyEnt.entitlementId,
+   stableAccountId: monthlyEnt.stableAccountId,
+   offerId: 'o-monthly',
+   targetStatus: 'redeemed',
+   expiresAt: NOW_EPOCH + 50,
+   confirmation: 'ok'
+  }
+ });
+ assert.equal(microExpRes.outcome, WRITE_OUTCOME.DENIED);
+ assert.equal(microExpRes.reason, 'consent_expired');
 });
