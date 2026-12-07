@@ -902,4 +902,87 @@ test('review regressions: tariff cost cap, provider sensitivity & duration check
  });
  assert.equal(unsupportedDur.ok,true);
  assert.equal(unsupportedDur.expense.durationMinutes,null);
+
+ // 7. Round-3 regressions: digit-run confirmationDigest exemption, non-blocking stalled audit sink, future start rejection (provider & manual), manual update lock during in-flight extend, preserved cost on omitted totalCostCents, and Zone preferred over prose Location.
+ // 14-minute start on 50123/tesla-y produces a digest with 15 consecutive digits — must NOT be rejected by sensitive scan.
+ const digitDigestFix=makeFixture();
+ const dPrep=await prepareAndConfirmStart(digitDigestFix.assistant,'owner-1',{durationMinutes:14});
+ const dExec=await digitDigestFix.assistant.executeParkingAction('owner-1',dPrep.confirmPayload('idem-digit-digest-1'));
+ assert.equal(dExec.ok,true);
+
+ // Stalled onAudit promise does NOT block executeParkingAction or hold the extension lock.
+ const stalledAuditFix=makeFixture({
+  onAudit:()=>new Promise(()=>{}),
+  provider:{
+   supportsDirectPayment:true,
+   async startSession(req){return {providerSessionId:'pbp-sa-1',startedAt:stalledAuditFix.now(),expiresAt:stalledAuditFix.now()+req.durationMinutes*60000};},
+   async extendSession(req){return {providerSessionId:'pbp-sa-ext',expiresAt:stalledAuditFix.now()+120*60000};}
+  }
+ });
+ const saPrep=await prepareAndConfirmStart(stalledAuditFix.assistant,'owner-1',{durationMinutes:60});
+ const saStart=await stalledAuditFix.assistant.executeParkingAction('owner-1',saPrep.confirmPayload('idem-stalled-audit-1'));
+ assert.equal(saStart.ok,true);
+
+ // Future-dated provider startedAt (tomorrow) is rejected as payment_uncertain; future manual startedAt is rejected as invalid_session_window.
+ const futureProvFix=makeFixture({
+  provider:{
+   supportsDirectPayment:true,
+   async startSession(){return {providerSessionId:'pbp-fut',startedAt:BASE_TIME+24*3600000,expiresAt:BASE_TIME+25*3600000};},
+   async extendSession(){return {providerSessionId:'pbp-fut',expiresAt:BASE_TIME+25*3600000};}
+  }
+ });
+ const fpPrep=await prepareAndConfirmStart(futureProvFix.assistant,'owner-1',{durationMinutes:60});
+ assert.equal((await futureProvFix.assistant.executeParkingAction('owner-1',fpPrep.confirmPayload('idem-fut-prov-1'))).code,'payment_uncertain');
+ assert.equal((await manFix.assistant.recordManualSession('owner-1',{
+  zoneCode:'50123',vehicleId:'tesla-y',startedAt:BASE_TIME+24*3600000,expiresAt:BASE_TIME+25*3600000
+ })).code,'invalid_session_window');
+
+ // Manual session update preserves recorded totalCostCents when omitted, and is rejected while an extension is in flight.
+ const manCostPreserved=await manFix.assistant.recordManualSession('owner-1',{
+  sessionId:man1.session.sessionId,zoneCode:'50123',vehicleId:'tesla-y',expiresAt:BASE_TIME+150*60000
+ });
+ assert.equal(manCostPreserved.ok,true);
+ assert.equal(manCostPreserved.session.totalCostCents,835);
+
+ let releaseInFlightExt;
+ const lockFix=makeFixture({
+  provider:{
+   supportsDirectPayment:true,
+   async startSession(req){return {providerSessionId:'pbp-lk',startedAt:lockFix.now(),expiresAt:lockFix.now()+req.durationMinutes*60000};},
+   async extendSession(){
+    await new Promise(r=>{releaseInFlightExt=r;});
+    return {providerSessionId:'pbp-lk-ext',expiresAt:BASE_TIME+90*60000};
+   }
+  }
+ });
+ const lkStartPrep=await prepareAndConfirmStart(lockFix.assistant,'owner-1',{durationMinutes:60});
+ const lkStart=await lockFix.assistant.executeParkingAction('owner-1',lkStartPrep.confirmPayload('idem-lk-start-1'));
+ const lkExtPrep=await lockFix.assistant.prepareConfirmation('owner-1',{
+  operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:30,
+  sessionId:lkStart.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ });
+ const lkExtPromise=lockFix.assistant.executeParkingAction('owner-1',{
+  idempotencyKey:'idem-lk-ext-1',confirmationId:lkExtPrep.confirmationId,confirmationDigest:lkExtPrep.confirmationDigest,
+  confirmExactCharge:true,confirmedDetails:{vehicleId:'tesla-y',zoneCode:'50123',durationMinutes:30,totalCostCents:lkExtPrep.summary.totalCostCents,currency:'USD',sessionId:lkStart.session.sessionId}
+ });
+ const duringExt=await lockFix.assistant.recordManualSession('owner-1',{
+  sessionId:lkStart.session.sessionId,zoneCode:'50123',vehicleId:'tesla-y',expiresAt:BASE_TIME+120*60000
+ });
+ assert.equal(duringExt.code,'extension_in_progress');
+ releaseInFlightExt();
+ assert.equal((await lkExtPromise).ok,true);
+
+ // Receipt with prose "Location: Downtown Library Lot" before "Zone: 50123" extracts zoneCode '50123' (not 'Downtown').
+ const proseLoc=await rcptFix.assistant.parseReceiptEmail('owner-1',{
+  from:'receipts@paybyphone.com',emailVerification:vAuth,
+  subject:'Parking Receipt',
+  text:'Location: Downtown Library Lot\nZone: 50123\nTotal paid: $4.35 USD'
+ });
+ assert.equal(proseLoc.ok,true);
+ assert.equal(proseLoc.expense.zoneCode,'50123');
+ assert.equal((await rcptFix.assistant.parseReceiptEmail('owner-1',{
+  from:'receipts@paybyphone.com',emailVerification:vAuth,
+  subject:'Parking Receipt',
+  text:'Location: Downtown Library Lot\nTotal paid: $4.35 USD'
+ })).code,'unparseable_receipt');
 });
