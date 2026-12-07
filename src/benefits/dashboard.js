@@ -141,7 +141,10 @@ function assertNonNegativeCents(value, field) {
 function emitSafe(onEvent, event) {
  if (typeof onEvent !== 'function') return;
  try {
-  onEvent(Object.freeze(event));
+  const result = onEvent(Object.freeze(event));
+  if (result && typeof result.then === 'function') {
+   result.then(undefined, () => {});
+  }
  } catch {
   // Telemetry must never alter or repeat a domain operation.
  }
@@ -183,7 +186,9 @@ function normalizeEvidenceList(items, defaultSource) {
   const source = normalizeToken(item.source ?? defaultSource, 'evidence.source');
   const kind = normalizeToken(item.kind, 'evidence.kind');
   const summary = assertSafeString(item.summary, 'evidence.summary', { maxLength: MAX_NOTE_LENGTH });
-  const recordedAt = item.recordedAt !== undefined ? parseIsoTimestamp(item.recordedAt, 'evidence.recordedAt').iso : null;
+  const recordedAt = item.recordedAt !== undefined && item.recordedAt !== null
+   ? parseIsoTimestamp(item.recordedAt, 'evidence.recordedAt').iso
+   : null;
   const amountCents = item.amountCents !== undefined && item.amountCents !== null
    ? assertNonNegativeCents(item.amountCents, 'evidence.amountCents')
    : null;
@@ -469,6 +474,17 @@ function evaluateRelevance(benefit, profile) {
  }
  const sub = profile.subscriptions.get(benefit.merchant);
  if (sub) {
+  const requiresExtraSpend = benefit.minimumSpendCents > benefit.totalValueCents &&
+   (sub.monthlySpendCents === null || sub.monthlySpendCents < benefit.minimumSpendCents);
+  if (requiresExtraSpend) {
+   return {
+    relevant: false,
+    score: 0,
+    reason: RELEVANCE_REASONS.REQUIRES_EXTRA_SPEND,
+    recommendedAction: 'skip_do_not_spend',
+    requiresExtraSpend: true
+   };
+  }
   return {
    relevant: true,
    score: 100,
@@ -575,99 +591,139 @@ function evaluateBenefitFreshness(sourceIds, sourcesMap, manualConfirmation, now
  };
 }
 
-function aggregateReconciliations(recs, totalValueCents) {
+function shouldReplaceEvent(existing, incoming) {
+ if (existing.pending && !incoming.pending) return true;
+ if (!existing.pending && incoming.pending) return false;
+ const existingMs = existing.postedAt ? Date.parse(existing.postedAt) : 0;
+ const incomingMs = incoming.postedAt ? Date.parse(incoming.postedAt) : 0;
+ return incomingMs > existingMs;
+}
+
+function aggregateReconciliations(recs, totalValueCents, sourcesMap) {
+ const isSourceFresh = sid => sourcesMap.get(sid)?.freshnessState === FRESHNESS_STATES.FRESH;
  const eventMap = new Map();
- const summaryBySource = new Map();
- const distinctRecIds = new Set();
- let pendingValueCents = 0;
- let walletFundedValueCents = 0;
+ const refSummaryMap = new Map();
+ const cumulativeBySource = new Map();
  let missingCardCharge = false;
- let anyVerifiedRedeemed = false;
- let anyVerifiedUnused = false;
- let anyLikelyUnused = false;
- let hasAuthoritativeRec = false;
+ let anyAuthoritativeVerifiedRedeemed = false;
+ let anyAuthoritativeFreshUnused = false;
+ let anyFreshLikelyUnused = false;
+ let latestVerifiedRedeemedAtMs = 0;
+ let latestAuthoritativeRedeemedAtMs = 0;
  const evidence = [];
  const sourceIds = new Set();
 
  for (const rec of recs) {
   sourceIds.add(rec.sourceId);
-  if (rec.authoritative) hasAuthoritativeRec = true;
+  const sourceFresh = isSourceFresh(rec.sourceId);
   if (rec.missingCardCharge) missingCardCharge = true;
-  if (rec.status === BENEFIT_STATUSES.VERIFIED_REDEEMED) anyVerifiedRedeemed = true;
-  if (rec.status === BENEFIT_STATUSES.VERIFIED_UNUSED) anyVerifiedUnused = true;
-  if (rec.status === BENEFIT_STATUSES.LIKELY_UNUSED) anyLikelyUnused = true;
+  if (rec.authoritative && rec.status === BENEFIT_STATUSES.VERIFIED_REDEEMED) {
+   anyAuthoritativeVerifiedRedeemed = true;
+   if (rec.reconciledAtMs > latestVerifiedRedeemedAtMs) latestVerifiedRedeemedAtMs = rec.reconciledAtMs;
+  }
+  if (rec.authoritative && rec.status === BENEFIT_STATUSES.VERIFIED_UNUSED && sourceFresh && !rec.missingCardCharge) {
+   anyAuthoritativeFreshUnused = true;
+  }
+  if (rec.status === BENEFIT_STATUSES.LIKELY_UNUSED && sourceFresh) {
+   anyFreshLikelyUnused = true;
+  }
   for (const ev of rec.evidence) evidence.push(ev);
 
+  let recPostedAmount = 0;
   if (rec.redemptionEvents.length > 0) {
    for (const ev of rec.redemptionEvents) {
-    if (eventMap.has(ev.referenceId)) continue;
-    eventMap.set(ev.referenceId, ev);
+    if (!ev.pending) recPostedAmount += ev.amountCents;
+    const prevEv = eventMap.get(ev.referenceId);
+    if (!prevEv || shouldReplaceEvent(prevEv, ev)) {
+     eventMap.set(ev.referenceId, ev);
+    }
+   }
+  } else if (rec.referenceId) {
+   recPostedAmount = Math.max(rec.redeemedCents, rec.walletFundedCents);
+   const prev = refSummaryMap.get(rec.referenceId);
+   if (!prev || rec.reconciledAtMs >= prev.reconciledAtMs) {
+    refSummaryMap.set(rec.referenceId, {
+     redeemedCents: rec.redeemedCents,
+     pendingCents: rec.pendingCents,
+     walletFundedCents: rec.walletFundedCents,
+     reconciledAtMs: rec.reconciledAtMs
+    });
    }
   } else {
-   const dedupeToken = rec.referenceId ?? rec.id;
-   if (dedupeToken) {
-    if (distinctRecIds.has(dedupeToken)) continue;
-    distinctRecIds.add(dedupeToken);
-    const prev = summaryBySource.get(`ref:${dedupeToken}`);
-    if (!prev) {
-     summaryBySource.set(`ref:${dedupeToken}`, {
-      redeemedCents: rec.redeemedCents,
-      pendingCents: rec.pendingCents,
-      walletFundedCents: rec.walletFundedCents,
-      reconciledAtMs: rec.reconciledAtMs
-     });
-    }
-   } else {
-    const prev = summaryBySource.get(`src:${rec.sourceId}`);
-    if (!prev || rec.reconciledAtMs >= prev.reconciledAtMs) {
-     summaryBySource.set(`src:${rec.sourceId}`, {
-      redeemedCents: rec.redeemedCents,
-      pendingCents: rec.pendingCents,
-      walletFundedCents: rec.walletFundedCents,
-      reconciledAtMs: rec.reconciledAtMs
-     });
-    }
+   recPostedAmount = Math.max(rec.redeemedCents, rec.walletFundedCents);
+   const prev = cumulativeBySource.get(rec.sourceId);
+   if (!prev || rec.reconciledAtMs >= prev.reconciledAtMs) {
+    cumulativeBySource.set(rec.sourceId, {
+     redeemedCents: rec.redeemedCents,
+     pendingCents: rec.pendingCents,
+     walletFundedCents: rec.walletFundedCents,
+     reconciledAtMs: rec.reconciledAtMs
+    });
    }
+  }
+  if (rec.authoritative && recPostedAmount > 0 && rec.reconciledAtMs > latestAuthoritativeRedeemedAtMs) {
+   latestAuthoritativeRedeemedAtMs = rec.reconciledAtMs;
   }
  }
 
- let redeemedValueCents = 0;
- let latestVerifiedRedeemedAtMs = 0;
- for (const rec of recs) {
-  if (rec.status === BENEFIT_STATUSES.VERIFIED_REDEEMED && rec.authoritative && rec.reconciledAtMs > latestVerifiedRedeemedAtMs) {
-   latestVerifiedRedeemedAtMs = rec.reconciledAtMs;
-  }
- }
+ let eventRedeemedCents = 0;
+ let eventPendingCents = 0;
+ let eventWalletCents = 0;
  for (const ev of eventMap.values()) {
-  if (ev.pending) pendingValueCents += ev.amountCents;
+  if (ev.pending) eventPendingCents += ev.amountCents;
   else {
-   redeemedValueCents += ev.amountCents;
-   if (ev.kind.includes('wallet')) walletFundedValueCents += ev.amountCents;
+   eventRedeemedCents += ev.amountCents;
+   if (ev.kind.includes('wallet')) eventWalletCents += ev.amountCents;
   }
  }
- for (const entry of summaryBySource.values()) {
-  redeemedValueCents += Math.max(entry.redeemedCents, entry.walletFundedCents);
-  pendingValueCents += entry.pendingCents;
-  walletFundedValueCents += entry.walletFundedCents;
+
+ let distinctRefRedeemedCents = 0;
+ let distinctRefPendingCents = 0;
+ let distinctRefWalletCents = 0;
+ for (const [refId, entry] of refSummaryMap.entries()) {
+  if (eventMap.has(refId)) continue;
+  distinctRefRedeemedCents += Math.max(entry.redeemedCents, entry.walletFundedCents);
+  distinctRefPendingCents += entry.pendingCents;
+  distinctRefWalletCents += entry.walletFundedCents;
  }
- redeemedValueCents = Math.min(totalValueCents, redeemedValueCents);
+
+ let maxCumulativeRedeemedCents = 0;
+ let maxCumulativePendingCents = 0;
+ let maxCumulativeWalletCents = 0;
+ for (const entry of cumulativeBySource.values()) {
+  maxCumulativeRedeemedCents = Math.max(maxCumulativeRedeemedCents, Math.max(entry.redeemedCents, entry.walletFundedCents));
+  maxCumulativePendingCents = Math.max(maxCumulativePendingCents, entry.pendingCents);
+  maxCumulativeWalletCents = Math.max(maxCumulativeWalletCents, entry.walletFundedCents);
+ }
+
+ const redeemedValueCents = Math.min(
+  totalValueCents,
+  Math.max(eventRedeemedCents + distinctRefRedeemedCents, maxCumulativeRedeemedCents)
+ );
+ const pendingValueCents = Math.max(eventPendingCents + distinctRefPendingCents, maxCumulativePendingCents);
+ const walletFundedValueCents = Math.min(
+  totalValueCents,
+  Math.max(eventWalletCents + distinctRefWalletCents, maxCumulativeWalletCents)
+ );
+
  return {
   redeemedValueCents,
   pendingValueCents,
   walletFundedValueCents,
   missingCardCharge,
-  anyVerifiedRedeemed,
-  anyVerifiedUnused,
-  anyLikelyUnused,
-  hasAuthoritativeRec,
+  anyAuthoritativeVerifiedRedeemed,
+  anyAuthoritativeFreshUnused,
+  anyFreshLikelyUnused,
   latestVerifiedRedeemedAtMs,
+  latestAuthoritativeRedeemedAtMs,
   evidence,
   sourceIds
  };
 }
 
 function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs, defaultMaxAgeMs) {
- const recSummary = aggregateReconciliations(recs, group.totalValueCents);
+ const isSourceFresh = sid => sourcesMap.get(sid)?.freshnessState === FRESHNESS_STATES.FRESH;
+ const recSummary = aggregateReconciliations(recs, group.totalValueCents, sourcesMap);
  const allSourceIds = new Set([...group.sourceIds, ...recSummary.sourceIds]);
  const freshness = evaluateBenefitFreshness(allSourceIds, sourcesMap, manualConfirmation, nowMs, defaultMaxAgeMs);
 
@@ -688,14 +744,34 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
  ], group.provider);
 
  const hasAutomatedFreshSource = freshness.sources.some(s => s.freshnessState === FRESHNESS_STATES.FRESH);
- const hasAuthoritativeUnusedSource = recSummary.anyVerifiedUnused && recSummary.hasAuthoritativeRec && !recSummary.missingCardCharge;
- const trackerReportedUnused = group.reportedStatuses.has(BENEFIT_STATUSES.VERIFIED_UNUSED) ||
-  group.reportedStatuses.has(BENEFIT_STATUSES.LIKELY_UNUSED);
- const trackerReportedRedeemed = group.reportedStatuses.has(BENEFIT_STATUSES.VERIFIED_REDEEMED);
+ const hasFreshTrackerUnused = group.reportedObservations.some(
+  obs => obs.status === BENEFIT_STATUSES.VERIFIED_UNUSED && isSourceFresh(obs.sourceId)
+ );
+ const hasFreshTrackerLikelyUnused = group.reportedObservations.some(
+  obs => obs.status === BENEFIT_STATUSES.LIKELY_UNUSED && isSourceFresh(obs.sourceId)
+ );
+ const hasFreshTrackerRedeemed = group.reportedObservations.some(
+  obs => obs.status === BENEFIT_STATUSES.VERIFIED_REDEEMED && isSourceFresh(obs.sourceId)
+ );
+ const trackerReportedUnused = group.reportedObservations.some(
+  obs => obs.status === BENEFIT_STATUSES.VERIFIED_UNUSED || obs.status === BENEFIT_STATUSES.LIKELY_UNUSED
+ );
+ const trackerReportedRedeemed = group.reportedObservations.some(
+  obs => obs.status === BENEFIT_STATUSES.VERIFIED_REDEEMED
+ );
+
+ let freshTrackerRedeemedCents = null;
+ for (const obs of group.reportedObservations) {
+  if (obs.redeemedCents !== null && isSourceFresh(obs.sourceId)) {
+   freshTrackerRedeemedCents = freshTrackerRedeemedCents === null
+    ? obs.redeemedCents
+    : Math.max(freshTrackerRedeemedCents, obs.redeemedCents);
+  }
+ }
 
  let redeemedValueCents = recSummary.redeemedValueCents;
- if (redeemedValueCents === 0 && group.reportedRedeemedCents !== null && hasAutomatedFreshSource) {
-  redeemedValueCents = Math.min(group.totalValueCents, group.reportedRedeemedCents);
+ if (redeemedValueCents === 0 && freshTrackerRedeemedCents !== null) {
+  redeemedValueCents = Math.min(group.totalValueCents, freshTrackerRedeemedCents);
  }
 
  let status;
@@ -705,9 +781,12 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
  let statusReason;
 
  const manualConfirmedAtMs = manualConfirmation ? Date.parse(manualConfirmation.confirmedAt) : 0;
- const newerAuthoritativeRedemption = recSummary.anyVerifiedRedeemed && recSummary.latestVerifiedRedeemedAtMs > manualConfirmedAtMs;
+ const newerAuthoritativeRedemption = recSummary.anyAuthoritativeVerifiedRedeemed && recSummary.latestVerifiedRedeemedAtMs > manualConfirmedAtMs;
+ const newerPartialAuthoritativeRedemption = recSummary.latestAuthoritativeRedeemedAtMs > manualConfirmedAtMs && recSummary.redeemedValueCents > 0;
+ const fullReconciledRedemption = group.totalValueCents > 0 && redeemedValueCents >= group.totalValueCents &&
+  (recSummary.latestAuthoritativeRedeemedAtMs > manualConfirmedAtMs || !manualConfirmation);
 
- if (manualConfirmation && !newerAuthoritativeRedemption) {
+ if (manualConfirmation && !newerAuthoritativeRedemption && !fullReconciledRedemption) {
   if (manualConfirmation.status === BENEFIT_STATUSES.VERIFIED_REDEEMED) {
    status = BENEFIT_STATUSES.VERIFIED_REDEEMED;
    redeemedValueCents = group.totalValueCents;
@@ -716,10 +795,16 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
    statusReason = 'Confirmed redeemed by owner';
   } else if (freshness.manualFresh) {
    status = BENEFIT_STATUSES.VERIFIED_UNUSED;
-   redeemedValueCents = Math.min(group.totalValueCents, manualConfirmation.redeemedValueCents ?? redeemedValueCents);
+   if (newerPartialAuthoritativeRedemption) {
+    redeemedValueCents = Math.min(group.totalValueCents, Math.max(manualConfirmation.redeemedValueCents ?? 0, redeemedValueCents));
+   } else {
+    redeemedValueCents = Math.min(group.totalValueCents, manualConfirmation.redeemedValueCents ?? redeemedValueCents);
+   }
    confidence = CONFIDENCE_LEVELS.HIGH;
    remainingValueConfidence = 'verified';
-   statusReason = 'Confirmed unused by owner';
+   statusReason = newerPartialAuthoritativeRedemption
+    ? 'Confirmed unused by owner; updated with newer partial posted redemption'
+    : 'Confirmed unused by owner';
   } else {
    status = BENEFIT_STATUSES.UNVERIFIED;
    confidence = CONFIDENCE_LEVELS.LOW;
@@ -728,9 +813,9 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
    statusReason = 'Manual confirmation is stale; re-confirmation required';
   }
  } else if (
-  recSummary.anyVerifiedRedeemed ||
+  recSummary.anyAuthoritativeVerifiedRedeemed ||
   (group.totalValueCents > 0 && redeemedValueCents >= group.totalValueCents) ||
-  (trackerReportedRedeemed && hasAutomatedFreshSource && !recSummary.anyVerifiedUnused)
+  (hasFreshTrackerRedeemed && !recSummary.anyAuthoritativeFreshUnused)
  ) {
   status = BENEFIT_STATUSES.VERIFIED_REDEEMED;
   redeemedValueCents = group.totalValueCents;
@@ -739,7 +824,7 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
   statusReason = recSummary.walletFundedValueCents > 0
    ? 'Verified redeemed via wallet/promotional balance'
    : 'Verified redeemed via posted transaction or authoritative source';
- } else if (recSummary.missingCardCharge && !hasAuthoritativeUnusedSource) {
+ } else if (recSummary.missingCardCharge && !recSummary.anyAuthoritativeFreshUnused) {
   status = BENEFIT_STATUSES.UNVERIFIED;
   confidence = CONFIDENCE_LEVELS.LOW;
   remainingValueConfidence = 'unverified';
@@ -754,14 +839,14 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
    ? 'Connected source is stale; manual check required'
    : 'Source unavailable or manual-only; manual confirmation required';
  } else if (
-  hasAuthoritativeUnusedSource ||
-  (group.reportedStatuses.has(BENEFIT_STATUSES.VERIFIED_UNUSED) && !recSummary.anyLikelyUnused && !recSummary.missingCardCharge && recSummary.pendingValueCents === 0)
+  recSummary.anyAuthoritativeFreshUnused ||
+  (hasFreshTrackerUnused && !recSummary.anyFreshLikelyUnused && !recSummary.missingCardCharge && recSummary.pendingValueCents === 0)
  ) {
   status = BENEFIT_STATUSES.VERIFIED_UNUSED;
   confidence = CONFIDENCE_LEVELS.HIGH;
   remainingValueConfidence = 'verified';
   statusReason = 'Verified unused by fresh authoritative source';
- } else if (recSummary.anyLikelyUnused || group.reportedStatuses.has(BENEFIT_STATUSES.LIKELY_UNUSED) || recSummary.pendingValueCents > 0) {
+ } else if (recSummary.anyFreshLikelyUnused || hasFreshTrackerLikelyUnused || recSummary.pendingValueCents > 0) {
   status = BENEFIT_STATUSES.LIKELY_UNUSED;
   confidence = CONFIDENCE_LEVELS.MEDIUM;
   remainingValueConfidence = 'estimated';
@@ -851,12 +936,12 @@ export function createInMemoryBenefitStores() {
     }
     return out;
    },
-   async getByConfirmationId(ownerId, confirmationId) {
-    return confirmations.get(`${ownerId}:${confirmationId}`) ?? null;
-   },
-   async save(ownerId, record) {
-    confirmations.set(`${ownerId}:${record.confirmationId}`, record);
-    return record;
+   async saveIfAbsent(ownerId, record) {
+    const key = `${ownerId}:${record.confirmationId}`;
+    const existing = confirmations.get(key);
+    if (existing) return { saved: false, existing };
+    confirmations.set(key, record);
+    return { saved: true, record };
    }
   }),
   reminderStore: Object.freeze({
@@ -887,9 +972,23 @@ export function createInMemoryBenefitStores() {
    async get(requestId) {
     return writes.get(requestId) ?? null;
    },
-   async save(requestId, record) {
-    writes.set(requestId, record);
+   async claim(requestId, { fingerprint }) {
+    const existing = writes.get(requestId);
+    if (existing) {
+     return { claimed: false, state: existing.state, existing };
+    }
+    writes.set(requestId, { state: 'pending', fingerprint, record: null });
+    return { claimed: true };
+   },
+   async complete(requestId, { fingerprint, record }) {
+    writes.set(requestId, { state: 'completed', fingerprint, record });
     return record;
+   },
+   async release(requestId, { fingerprint }) {
+    const existing = writes.get(requestId);
+    if (existing && existing.state === 'pending' && existing.fingerprint === fingerprint) {
+     writes.delete(requestId);
+    }
    }
   })
  });
@@ -972,6 +1071,10 @@ export function createBenefitsDashboard(options = {}) {
   }
 
   if (actor.role === 'owner') {
+   if (effectiveOwnerId !== actorId) {
+    emitSafe(onEvent, { type: 'benefits.auth_denied', reason: 'cross_owner_read_denied', role: actor.role });
+    return { ok: false, status: 403, code: 'authorization_denied', error: 'Authorization denied' };
+   }
    return { ok: true, actor: { id: actorId, role: actor.role }, ownerId: effectiveOwnerId };
   }
   if (actor.role === 'child' || effectiveOwnerId !== actorId || typeof authorizeRead !== 'function') {
@@ -1037,7 +1140,16 @@ export function createBenefitsDashboard(options = {}) {
   if (input !== undefined && !isPlainObject(input)) throw Error('Invalid dashboard input');
   let snapshot = input;
   if ((input === undefined || input.benefits === undefined) && typeof loadSnapshot === 'function') {
-   const loaded = await loadSnapshot(Object.freeze({ ...actor }), Object.freeze({ ownerId }));
+   let loaded;
+   try {
+    loaded = await loadSnapshot(Object.freeze({ ...actor }), Object.freeze({ ownerId }));
+   } catch {
+    emitSafe(onEvent, { type: 'benefits.snapshot_load_error' });
+    const loaderError = Error('Benefit sources are temporarily unavailable; use manual confirmation');
+    loaderError.publicStatus = 503;
+    loaderError.publicCode = 'snapshot_unavailable';
+    throw loaderError;
+   }
    snapshot = { ...(isPlainObject(loaded) ? loaded : {}), ...(isPlainObject(input) ? input : {}) };
   }
   if (!isPlainObject(snapshot)) throw Error('Invalid dashboard input');
@@ -1057,9 +1169,12 @@ export function createBenefitsDashboard(options = {}) {
    if (b.ownerId !== ownerId) continue;
    benefitIdToDedupeKey.set(b.id, b.dedupeKey);
    const existing = groups.get(b.dedupeKey);
+   const observation = {
+    sourceId: b.sourceId,
+    status: b.reportedStatus,
+    redeemedCents: b.reportedRedeemedCents
+   };
    if (!existing) {
-    const reportedStatuses = new Set();
-    if (b.reportedStatus) reportedStatuses.add(b.reportedStatus);
     groups.set(b.dedupeKey, {
      dedupeKey: b.dedupeKey,
      ownerId: b.ownerId,
@@ -1081,8 +1196,7 @@ export function createBenefitsDashboard(options = {}) {
      cycleEnd: b.cycleEnd,
      expiresAt: b.expiresAt,
      expiresAtMs: b.expiresAtMs,
-     reportedStatuses,
-     reportedRedeemedCents: b.reportedRedeemedCents,
+     reportedObservations: [observation],
      writeCapability: b.writeCapability,
      valueDiscrepancy: false,
      evidence: [...b.evidence]
@@ -1091,15 +1205,10 @@ export function createBenefitsDashboard(options = {}) {
     duplicateRecordsCollapsed++;
     existing.recordIds.add(b.id);
     existing.sourceIds.add(b.sourceId);
-    if (b.reportedStatus) existing.reportedStatuses.add(b.reportedStatus);
+    existing.reportedObservations.push(observation);
     if (b.totalValueCents !== existing.totalValueCents) {
      existing.valueDiscrepancy = true;
      existing.totalValueCents = Math.max(existing.totalValueCents, b.totalValueCents);
-    }
-    if (b.reportedRedeemedCents !== null) {
-     existing.reportedRedeemedCents = existing.reportedRedeemedCents === null
-      ? b.reportedRedeemedCents
-      : Math.max(existing.reportedRedeemedCents, b.reportedRedeemedCents);
     }
     if (CAPABILITY_RANK[b.writeCapability] > CAPABILITY_RANK[existing.writeCapability]) {
      existing.writeCapability = b.writeCapability;
@@ -1144,6 +1253,7 @@ export function createBenefitsDashboard(options = {}) {
   let verifiedRemainingValueCents = 0;
   let likelyRemainingValueCents = 0;
   let unverifiedValueCents = 0;
+  let expiredUnusedValueCents = 0;
   let redeemedValueCents = 0;
   let excludedIrrelevantValueCents = 0;
   let manualActionRequiredCount = 0;
@@ -1159,21 +1269,28 @@ export function createBenefitsDashboard(options = {}) {
     defaultFreshnessMaxAgeMs
    );
    const relevance = evaluateRelevance(resolved, profile);
+   const expired = resolved.expiresAtMs <= nowMs;
    const { expiresAtMs: _ignored, ...publicBenefit } = resolved;
-   const item = { ...publicBenefit, relevance };
+   const item = { ...publicBenefit, expired, relevance };
 
    if (relevance.relevant) {
     relevantBenefits.push(item);
     byStatus[item.status]++;
     redeemedValueCents += item.redeemedValueCents;
-    if (item.status === BENEFIT_STATUSES.VERIFIED_UNUSED) verifiedRemainingValueCents += item.remainingValueCents;
-    else if (item.status === BENEFIT_STATUSES.LIKELY_UNUSED) likelyRemainingValueCents += item.remainingValueCents;
-    else if (item.status === BENEFIT_STATUSES.UNVERIFIED) unverifiedValueCents += item.remainingValueCents;
+    if (expired && item.status !== BENEFIT_STATUSES.VERIFIED_REDEEMED) {
+     expiredUnusedValueCents += item.remainingValueCents;
+    } else if (item.status === BENEFIT_STATUSES.VERIFIED_UNUSED) {
+     verifiedRemainingValueCents += item.remainingValueCents;
+    } else if (item.status === BENEFIT_STATUSES.LIKELY_UNUSED) {
+     likelyRemainingValueCents += item.remainingValueCents;
+    } else if (item.status === BENEFIT_STATUSES.UNVERIFIED) {
+     unverifiedValueCents += item.remainingValueCents;
+    }
     if (item.manualFallbackRequired) manualActionRequiredCount++;
     if (item.syncDrift) syncDriftCount++;
    } else {
     excludedBenefits.push(item);
-    excludedIrrelevantValueCents += item.remainingValueCents;
+    if (!expired) excludedIrrelevantValueCents += item.remainingValueCents;
    }
   }
 
@@ -1212,6 +1329,7 @@ export function createBenefitsDashboard(options = {}) {
      likelyRemainingValueCents,
      actionableRemainingValueCents: verifiedRemainingValueCents + likelyRemainingValueCents,
      unverifiedValueCents,
+     expiredUnusedValueCents,
      redeemedValueCents,
      excludedIrrelevantValueCents,
      manualActionRequiredCount,
@@ -1305,7 +1423,12 @@ export function createBenefitsDashboard(options = {}) {
     return deepFreeze(view);
    } catch (err) {
     emitSafe(onEvent, { type: 'benefits.dashboard_error' });
-    return deepFreeze({ ok: false, status: 400, code: 'invalid_dashboard_input', error: err.message });
+    return deepFreeze({
+     ok: false,
+     status: err.publicStatus ?? 400,
+     code: err.publicCode ?? 'invalid_dashboard_input',
+     error: err.message
+    });
    }
   },
 
@@ -1319,7 +1442,12 @@ export function createBenefitsDashboard(options = {}) {
     emitSafe(onEvent, { type: 'benefits.reminders_planned', count: plan.reminders.length });
     return deepFreeze(plan);
    } catch (err) {
-    return deepFreeze({ ok: false, status: 400, code: 'invalid_reminder_input', error: err.message });
+    return deepFreeze({
+     ok: false,
+     status: err.publicStatus ?? 400,
+     code: err.publicCode ?? 'invalid_reminder_input',
+     error: err.message
+    });
    }
   },
 
@@ -1333,10 +1461,29 @@ export function createBenefitsDashboard(options = {}) {
     nowMs = built.nowMs;
     plan = buildReminderPlan(built.view, nowMs, input?.reminderConfig);
    } catch (err) {
-    return deepFreeze({ ok: false, status: 400, code: 'invalid_reminder_input', error: err.message });
+    return deepFreeze({
+     ok: false,
+     status: err.publicStatus ?? 400,
+     code: err.publicCode ?? 'invalid_reminder_input',
+     error: err.message
+    });
    }
    if (!plan.enabled) {
     return deepFreeze({ ok: true, enabled: false, delivered: [], deduplicated: [], failed: [], totalPlanned: 0 });
+   }
+   if (typeof reminderSink !== 'function') {
+    emitSafe(onEvent, { type: 'benefits.reminders_sink_unavailable', planned: plan.reminders.length });
+    return deepFreeze({
+     ok: false,
+     status: 503,
+     code: 'reminder_sink_unavailable',
+     error: 'Reminder delivery sink is not configured',
+     enabled: true,
+     totalPlanned: plan.reminders.length,
+     delivered: [],
+     deduplicated: [],
+     failed: []
+    });
    }
 
    const delivered = [];
@@ -1348,7 +1495,9 @@ export function createBenefitsDashboard(options = {}) {
     if (inFlightReminders.has(key)) {
      const outcome = await inFlightReminders.get(key);
      if (outcome === 'failed') failed.push({ reminderKey: key, error: 'Reminder delivery failed' });
-     else deduplicated.push(key);
+     else if (outcome === 'ack_failed') {
+      failed.push({ reminderKey: key, code: 'delivery_acknowledgment_failed', error: 'Reminder sent but delivery state could not be recorded; manual verification required' });
+     } else deduplicated.push(key);
      continue;
     }
     const work = (async () => {
@@ -1358,16 +1507,25 @@ export function createBenefitsDashboard(options = {}) {
       return 'deduplicated';
      }
      try {
-      if (typeof reminderSink === 'function') {
-       await reminderSink(deepFreeze({ ...reminder }));
-      }
-      await reminders.markDelivered(key, { deliveredAt: new Date(nowMs).toISOString() });
-      delivered.push(reminder);
-      return 'delivered';
+      await reminderSink(deepFreeze({ ...reminder }));
      } catch {
       await reminders.markFailed(key, 'Reminder sink delivery failed');
       failed.push({ reminderKey: key, error: 'Reminder delivery failed' });
       return 'failed';
+     }
+     try {
+      await reminders.markDelivered(key, { deliveredAt: new Date(nowMs).toISOString() });
+      delivered.push(reminder);
+      return 'delivered';
+     } catch {
+      // Do not markFailed after reminderSink succeeded: keep reservation non-retryable to avoid duplicate sends.
+      emitSafe(onEvent, { type: 'benefits.reminder_ack_failed' });
+      failed.push({
+       reminderKey: key,
+       code: 'delivery_acknowledgment_failed',
+       error: 'Reminder sent but delivery state could not be recorded; manual verification required'
+      });
+      return 'ack_failed';
      }
     })();
     inFlightReminders.set(key, work);
@@ -1433,21 +1591,14 @@ export function createBenefitsDashboard(options = {}) {
    const confirmationId = consentCheck.requestId;
    const lockKey = `${auth.ownerId}:${confirmationId}`;
    const fingerprint = JSON.stringify({ benefitDedupeKey, status, redeemedValueCents, note });
+   const confFingerprint = rec => JSON.stringify({
+    benefitDedupeKey: rec.benefitDedupeKey,
+    status: rec.status,
+    redeemedValueCents: rec.redeemedValueCents,
+    note: rec.note
+   });
 
    const execute = async () => {
-    const existing = await confirmations.getByConfirmationId(auth.ownerId, confirmationId);
-    if (existing) {
-     const existingFp = JSON.stringify({
-      benefitDedupeKey: existing.benefitDedupeKey,
-      status: existing.status,
-      redeemedValueCents: existing.redeemedValueCents,
-      note: existing.note
-     });
-     if (existingFp === fingerprint) {
-      return { ok: true, status: 200, idempotentReplay: true, confirmation: existing };
-     }
-     return { ok: false, status: 409, code: 'confirmation_conflict', error: 'Confirmation ID already used with different details' };
-    }
     const record = {
      confirmationId,
      ownerId: auth.ownerId,
@@ -1458,7 +1609,13 @@ export function createBenefitsDashboard(options = {}) {
      confirmedAt: new Date(nowMs).toISOString(),
      confirmedBy: auth.actor.id
     };
-    await confirmations.save(auth.ownerId, record);
+    const saveResult = await confirmations.saveIfAbsent(auth.ownerId, record);
+    if (!saveResult.saved) {
+     if (saveResult.existing && confFingerprint(saveResult.existing) === fingerprint) {
+      return { ok: true, status: 200, idempotentReplay: true, confirmation: saveResult.existing };
+     }
+     return { ok: false, status: 409, code: 'confirmation_conflict', error: 'Confirmation ID already used with different details' };
+    }
     emitSafe(onEvent, { type: 'benefits.manual_confirmed', status });
     return { ok: true, status: 201, idempotentReplay: false, confirmation: record };
    };
@@ -1466,13 +1623,7 @@ export function createBenefitsDashboard(options = {}) {
    if (inFlightConfirmations.has(lockKey)) {
     const first = await inFlightConfirmations.get(lockKey);
     if (first.ok && first.confirmation) {
-     const existingFp = JSON.stringify({
-      benefitDedupeKey: first.confirmation.benefitDedupeKey,
-      status: first.confirmation.status,
-      redeemedValueCents: first.confirmation.redeemedValueCents,
-      note: first.confirmation.note
-     });
-     return deepFreeze(existingFp === fingerprint
+     return deepFreeze(confFingerprint(first.confirmation) === fingerprint
       ? { ok: true, status: 200, idempotentReplay: true, confirmation: first.confirmation }
       : { ok: false, status: 409, code: 'confirmation_conflict', error: 'Confirmation ID already used with different details' });
     }
@@ -1559,11 +1710,25 @@ export function createBenefitsDashboard(options = {}) {
     targetStatus
    });
 
+   if (inFlightWrites.has(writeKey)) {
+    const first = await inFlightWrites.get(writeKey);
+    if (first.ok) {
+     const stored = await writes.get(writeKey);
+     if (stored && stored.fingerprint === fingerprint) {
+      return deepFreeze({ ok: true, status: 200, idempotentReplay: true, write: stored.record });
+     }
+     return deepFreeze({ ok: false, status: 409, code: 'write_request_conflict', error: 'Write request ID already used with different parameters' });
+    }
+   }
+
    const runWrite = async () => {
-    const existing = await writes.get(writeKey);
-    if (existing) {
-     if (existing.fingerprint === fingerprint) {
-      return { ok: true, status: 200, idempotentReplay: true, write: existing.record };
+    const claim = await writes.claim(writeKey, { fingerprint });
+    if (!claim.claimed) {
+     if (claim.state === 'completed' && claim.existing?.fingerprint === fingerprint) {
+      return { ok: true, status: 200, idempotentReplay: true, write: claim.existing.record };
+     }
+     if (claim.state === 'pending' && claim.existing?.fingerprint === fingerprint) {
+      return { ok: false, status: 409, code: 'write_in_progress', error: 'Write request is already in progress' };
      }
      return { ok: false, status: 409, code: 'write_request_conflict', error: 'Write request ID already used with different parameters' };
     }
@@ -1578,10 +1743,12 @@ export function createBenefitsDashboard(options = {}) {
       targetStatus
      }));
     } catch {
+     await writes.release(writeKey, { fingerprint });
      emitSafe(onEvent, { type: 'benefits.write_failed', provider: targetProvider });
      return { ok: false, status: 502, code: 'provider_write_failed', error: 'Provider write failed; use manual update fallback' };
     }
     if (!isPlainObject(providerResult) || providerResult.ok !== true) {
+     await writes.release(writeKey, { fingerprint });
      emitSafe(onEvent, { type: 'benefits.write_failed', provider: targetProvider });
      return { ok: false, status: 502, code: 'provider_write_failed', error: 'Provider write failed; use manual update fallback' };
     }
@@ -1595,21 +1762,10 @@ export function createBenefitsDashboard(options = {}) {
      externalReferenceId: typeof providerResult.externalReferenceId === 'string' ? providerResult.externalReferenceId : null,
      completedAt: new Date(nowMs).toISOString()
     };
-    await writes.save(writeKey, { fingerprint, record });
+    await writes.complete(writeKey, { fingerprint, record });
     emitSafe(onEvent, { type: 'benefits.write_succeeded', provider: targetProvider, action: request.action });
     return { ok: true, status: 200, idempotentReplay: false, write: record };
    };
-
-   if (inFlightWrites.has(writeKey)) {
-    const first = await inFlightWrites.get(writeKey);
-    if (first.ok) {
-     const stored = await writes.get(writeKey);
-     if (stored && stored.fingerprint === fingerprint) {
-      return deepFreeze({ ok: true, status: 200, idempotentReplay: true, write: stored.record });
-     }
-     return deepFreeze({ ok: false, status: 409, code: 'write_request_conflict', error: 'Write request ID already used with different parameters' });
-    }
-   }
 
    const promise = runWrite();
    inFlightWrites.set(writeKey, promise);

@@ -146,7 +146,9 @@ test('default-deny authorization enforces owner boundaries, member opt-in read s
  assert.equal((await dashboard.confirmBenefit('session-parent', { benefitDedupeKey: 'k', status: BENEFIT_STATUSES.VERIFIED_REDEEMED })).status, 403);
  assert.equal((await dashboard.requestWriteAction('session-parent', { action: WRITE_ACTIONS.MARK_REDEEMED })).status, 403);
 
- // Owner cannot confirm or dispatch for another ownerId.
+ // Owner cannot read, plan, confirm or dispatch for another ownerId.
+ assert.equal((await dashboard.getDashboard('session-owner', { ...snapshot, ownerId: 'parent-1' })).status, 403);
+ assert.equal((await dashboard.planExpiryReminders('session-owner', { ...snapshot, ownerId: 'parent-1' })).status, 403);
  assert.equal((await dashboard.dispatchExpiryReminders('session-owner', { ...snapshot, ownerId: 'parent-1' })).status, 403);
 
  // Owner sees only own benefits (cross-owner records filtered out).
@@ -1082,4 +1084,375 @@ test('validates inputs, blocks raw card numbers, supports loadSnapshot and keeps
  assert.throws(() => computeBenefitDedupeKey({ ...makeBenefit(), entitlementType: 'bogus' }), /entitlementType/);
  assert.equal(computeBenefitDedupeKey({ dedupeKey: 'Custom-Key-1' }), 'custom-key-1');
  assert.match(computeBenefitDedupeKey({ accountIdentity: 'a', merchant: 'm', title: 't', cycleStart: CYCLE_START, cycleEnd: CYCLE_END }), /^owner\|/);
+});
+
+test('review regressions: reconciliation precedence, source-scoped freshness, expired totals, async telemetry and loader sanitization', async () => {
+ const { dashboard } = makeDashboard();
+
+ // 1. Pending event followed by settled event with same referenceId prefers posted over pending.
+ // 2. Overlapping cumulative summaries across providers and distinct rec.ids do not double-count;
+ //    event + summary sharing referenceId or cumulative overlap do not double-count.
+ // 3. Non-authoritative verified_redeemed reconciliation cannot mark benefit redeemed.
+ // 4. Stale tracker verified_unused is NOT validated by an unrelated fresh unverified reconciliation.
+ // 5. Evidence with omitted recordedAt normalizes idempotently.
+ // 6. Subscription with monthlySpendCents < minimumSpendCents is excluded as requires_extra_spend.
+ // 7. Expired benefit balance is excluded from actionableRemainingValueCents and tracked in expiredUnusedValueCents.
+ const res = await dashboard.getDashboard('session-owner', {
+  benefits: [
+   makeBenefit({
+    id: 'b-pending-to-posted',
+    accountIdentity: 'acct-p2p',
+    merchant: 'uber',
+    totalValueCents: 1500,
+    evidence: [{ source: 'cardpointers', kind: 'offer_catalog', summary: 'No timestamp evidence' }]
+   }),
+   makeBenefit({
+    id: 'b-overlap-providers',
+    accountIdentity: 'acct-ovp',
+    merchant: 'lyft',
+    totalValueCents: 1500
+   }),
+   makeBenefit({
+    id: 'b-same-source-ids',
+    accountIdentity: 'acct-ssid',
+    merchant: 'doordash',
+    totalValueCents: 1000
+   }),
+   makeBenefit({
+    id: 'b-non-auth-redeemed',
+    accountIdentity: 'acct-nar',
+    merchant: 'uber',
+    promotionTermsKey: 'non-auth-check',
+    totalValueCents: 1000
+   }),
+   makeBenefit({
+    id: 'b-stale-tracker',
+    accountIdentity: 'acct-stale',
+    sourceId: 'stale-tracker',
+    provider: 'stale-tracker',
+    merchant: 'uber',
+    promotionTermsKey: 'stale-tracker-check',
+    totalValueCents: 1200,
+    reportedStatus: BENEFIT_STATUSES.VERIFIED_UNUSED
+   }),
+   makeBenefit({
+    id: 'b-sub-extra-spend',
+    accountIdentity: 'acct-sub-extra',
+    merchant: 'streaming_plus',
+    category: 'streaming',
+    promotionTermsKey: 'spend-100-get-10',
+    totalValueCents: 1000,
+    minimumSpendCents: 10000
+   }),
+   makeBenefit({
+    id: 'b-expired-unused',
+    accountIdentity: 'acct-exp',
+    merchant: 'uber',
+    promotionTermsKey: 'expired-promo',
+    totalValueCents: 1000,
+    expiresAt: '2026-03-20T00:00:00.000Z',
+    reportedStatus: BENEFIT_STATUSES.VERIFIED_UNUSED
+   })
+  ],
+  reconciliations: [
+   {
+    id: 'rec-p2p-1',
+    benefitId: 'b-pending-to-posted',
+    sourceId: 'transactions',
+    status: BENEFIT_STATUSES.LIKELY_UNUSED,
+    reconciledAt: '2026-03-28T10:00:00.000Z',
+    redemptionEvents: [
+     { referenceId: 'tx-settle', amountCents: 600, pending: true, kind: 'pending_charge', postedAt: '2026-03-27T10:00:00.000Z' },
+     { referenceId: 'tx-settle', amountCents: 600, pending: false, kind: 'posted_credit', postedAt: '2026-03-28T09:00:00.000Z' }
+    ]
+   },
+   // Summary repeating the exact same referenceId plus a cumulative summary must not double-count.
+   {
+    id: 'rec-p2p-dup-ref',
+    benefitId: 'b-pending-to-posted',
+    sourceId: 'transactions',
+    referenceId: 'tx-settle',
+    status: BENEFIT_STATUSES.LIKELY_UNUSED,
+    redeemedCents: 600,
+    reconciledAt: '2026-03-28T10:30:00.000Z'
+   },
+   {
+    id: 'rec-p2p-cum',
+    benefitId: 'b-pending-to-posted',
+    sourceId: 'uber',
+    status: BENEFIT_STATUSES.LIKELY_UNUSED,
+    redeemedCents: 600,
+    reconciledAt: '2026-03-28T11:00:00.000Z'
+   },
+   // Two providers reporting cumulative 800 cents each (no referenceId) must reconcile to 800, not 1500.
+   {
+    id: 'rec-ovp-1',
+    benefitId: 'b-overlap-providers',
+    sourceId: 'lyft',
+    status: BENEFIT_STATUSES.LIKELY_UNUSED,
+    redeemedCents: 800,
+    reconciledAt: '2026-03-28T10:00:00.000Z'
+   },
+   {
+    id: 'rec-ovp-2',
+    benefitId: 'b-overlap-providers',
+    sourceId: 'transactions',
+    status: BENEFIT_STATUSES.LIKELY_UNUSED,
+    redeemedCents: 800,
+    reconciledAt: '2026-03-28T10:30:00.000Z'
+   },
+   // Two same-source cumulative summaries with different rec.ids (300 then 400) must yield 400, not 700.
+   {
+    id: 'rec-ssid-1',
+    benefitId: 'b-same-source-ids',
+    sourceId: 'doordash',
+    status: BENEFIT_STATUSES.LIKELY_UNUSED,
+    redeemedCents: 300,
+    reconciledAt: '2026-03-28T09:00:00.000Z'
+   },
+   {
+    id: 'rec-ssid-2',
+    benefitId: 'b-same-source-ids',
+    sourceId: 'doordash',
+    status: BENEFIT_STATUSES.LIKELY_UNUSED,
+    redeemedCents: 400,
+    reconciledAt: '2026-03-28T10:00:00.000Z'
+   },
+   // Non-authoritative verified_redeemed with 0 redeemedCents must NOT mark benefit redeemed.
+   {
+    id: 'rec-nar',
+    benefitId: 'b-non-auth-redeemed',
+    sourceId: 'transactions',
+    authoritative: false,
+    status: BENEFIT_STATUSES.VERIFIED_REDEEMED,
+    redeemedCents: 0,
+    reconciledAt: '2026-03-28T10:00:00.000Z'
+   },
+   // Fresh unverified reconciliation must NOT validate stale tracker verified_unused.
+   {
+    id: 'rec-stale-fresh-unv',
+    benefitId: 'b-stale-tracker',
+    sourceId: 'transactions',
+    authoritative: false,
+    status: BENEFIT_STATUSES.UNVERIFIED,
+    reconciledAt: '2026-03-28T11:00:00.000Z'
+   }
+  ],
+  sources: [
+   makeFreshSource('cardpointers'),
+   makeFreshSource('transactions'),
+   makeFreshSource('uber'),
+   makeFreshSource('lyft'),
+   makeFreshSource('doordash'),
+   { sourceId: 'stale-tracker', provider: 'stale-tracker', state: SOURCE_STATES.STALE, lastSyncedAt: '2026-03-20T00:00:00.000Z' }
+  ],
+  profile: {
+   subscriptions: [{ merchant: 'streaming_plus', active: true, monthlySpendCents: 1000 }],
+   habitMerchants: ['uber', 'lyft', 'doordash']
+  }
+ });
+
+ assert.equal(res.ok, true);
+ const byRecordId = id => [...res.relevantBenefits, ...res.excludedBenefits].find(b => b.mergedRecordIds.includes(id));
+
+ const p2p = byRecordId('b-pending-to-posted');
+ assert.equal(p2p.redeemedValueCents, 600);
+ assert.equal(p2p.pendingValueCents, 0);
+ assert.equal(p2p.remainingValueCents, 900);
+
+ const ovp = byRecordId('b-overlap-providers');
+ assert.equal(ovp.redeemedValueCents, 800);
+ assert.equal(ovp.remainingValueCents, 700);
+ assert.equal(ovp.status, BENEFIT_STATUSES.LIKELY_UNUSED);
+
+ const ssid = byRecordId('b-same-source-ids');
+ assert.equal(ssid.redeemedValueCents, 400);
+ assert.equal(ssid.remainingValueCents, 600);
+
+ const nar = byRecordId('b-non-auth-redeemed');
+ assert.notEqual(nar.status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+ assert.equal(nar.remainingValueCents, 1000);
+
+ const staleTracker = byRecordId('b-stale-tracker');
+ assert.equal(staleTracker.status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.equal(staleTracker.manualFallbackRequired, true);
+
+ const subExtra = byRecordId('b-sub-extra-spend');
+ assert.equal(subExtra.relevance.relevant, false);
+ assert.equal(subExtra.relevance.reason, RELEVANCE_REASONS.REQUIRES_EXTRA_SPEND);
+
+ const expired = byRecordId('b-expired-unused');
+ assert.equal(expired.expired, true);
+ assert.equal(res.summary.expiredUnusedValueCents, 1000);
+ // Actionable = p2p (900) + ovp (700) + ssid (600) + nar (1000) = 3200 (expired 1000 & staleTracker 1200 excluded).
+ assert.equal(res.summary.actionableRemainingValueCents, 3200);
+
+ // Async rejecting telemetry callback does not cause unhandled rejection, and loadSnapshot errors are sanitized.
+ let unhandled = 0;
+ const onUnhandled = () => { unhandled++; };
+ process.on('unhandledRejection', onUnhandled);
+ try {
+  const errDash = makeDashboard({
+   loadSnapshot: async () => { throw Error('upstream failure token=super-secret-123'); },
+   onEvent: async () => { throw Error('async telemetry down'); }
+  }).dashboard;
+  const g = await errDash.getDashboard('session-owner');
+  const p = await errDash.planExpiryReminders('session-owner');
+  const d = await errDash.dispatchExpiryReminders('session-owner');
+  for (const r of [g, p, d]) {
+   assert.equal(r.ok, false);
+   assert.equal(r.status, 503);
+   assert.equal(r.code, 'snapshot_unavailable');
+   assert.doesNotMatch(r.error, /super-secret-123/);
+  }
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(unhandled, 0);
+ } finally {
+  process.off('unhandledRejection', onUnhandled);
+ }
+});
+
+test('review regressions: newer partial redemption over manual confirmation, cross-instance atomic stores, missing sink and ack failure', async () => {
+ // 1. Newer partial authoritative redemption updates older fresh manual verified_unused confirmation.
+ const { dashboard, setNow } = makeDashboard();
+ const b = makeBenefit({ id: 'b-partial-manual', accountIdentity: 'acct-pm', merchant: 'lyft', totalValueCents: 1000 });
+ const key = computeBenefitDedupeKey(b);
+ const confRes = await dashboard.confirmBenefit('session-owner', {
+  benefitDedupeKey: key,
+  status: BENEFIT_STATUSES.VERIFIED_UNUSED,
+  redeemedValueCents: 300,
+  note: 'Manual check at noon',
+  consent: makeConsent({ requestId: 'pm-1', benefitDedupeKey: key, targetStatus: BENEFIT_STATUSES.VERIFIED_UNUSED })
+ });
+ assert.equal(confRes.ok, true);
+
+ setNow('2026-03-28T15:00:00.000Z');
+ const updated = await dashboard.getDashboard('session-owner', {
+  benefits: [b],
+  reconciliations: [{
+   id: 'rec-pm-newer',
+   dedupeKey: key,
+   sourceId: 'transactions',
+   status: BENEFIT_STATUSES.LIKELY_UNUSED,
+   redeemedCents: 600,
+   reconciledAt: '2026-03-28T14:00:00.000Z'
+  }],
+  sources: [makeFreshSource('cardpointers', { lastSyncedAt: '2026-03-28T14:00:00.000Z' }), makeFreshSource('transactions', { lastSyncedAt: '2026-03-28T14:00:00.000Z' })],
+  profile: { habitMerchants: ['lyft'] }
+ });
+ assert.equal(updated.relevantBenefits[0].redeemedValueCents, 600);
+ assert.equal(updated.relevantBenefits[0].remainingValueCents, 400);
+
+ // 2. Cross-instance atomic confirmationStore prevents conflicting overwrite across two instances.
+ const sharedStores = createInMemoryBenefitStores();
+ let writeCalls = 0;
+ const mkInstance = (overrides = {}) => createBenefitsDashboard({
+  enabled: true,
+  resolveActor: async s => ACTORS[s] ?? null,
+  confirmationStore: sharedStores.confirmationStore,
+  reminderStore: sharedStores.reminderStore,
+  writeStore: sharedStores.writeStore,
+  writeProvider: async cmd => {
+   writeCalls++;
+   await new Promise(resolve => setTimeout(resolve, 15));
+   return { ok: true, externalReferenceId: `ext-${cmd.requestId}` };
+  },
+  now: () => NOW_MS,
+  ...overrides
+ });
+ const instA = mkInstance();
+ const instB = mkInstance();
+ const [ic1, ic2] = await Promise.all([
+  instA.confirmBenefit('session-owner', {
+   benefitDedupeKey: key,
+   status: BENEFIT_STATUSES.VERIFIED_UNUSED,
+   note: 'Instance A',
+   consent: makeConsent({ requestId: 'cross-conf-1', benefitDedupeKey: key, targetStatus: BENEFIT_STATUSES.VERIFIED_UNUSED })
+  }),
+  instB.confirmBenefit('session-owner', {
+   benefitDedupeKey: key,
+   status: BENEFIT_STATUSES.VERIFIED_UNUSED,
+   note: 'Instance B conflict',
+   consent: makeConsent({ requestId: 'cross-conf-1', benefitDedupeKey: key, targetStatus: BENEFIT_STATUSES.VERIFIED_UNUSED })
+  })
+ ]);
+ assert.equal([ic1.status, ic2.status].sort().join(','), '201,409');
+ const savedConfs = await sharedStores.confirmationStore.list('owner-1');
+ assert.equal(savedConfs.length, 1);
+ assert.equal(savedConfs[0].note, 'Instance A');
+
+ // 3. Cross-instance atomic writeStore prevents double-invoking writeProvider across two instances.
+ const writeReq = {
+  action: WRITE_ACTIONS.SYNC_REDEMPTION_STATUS,
+  benefitDedupeKey: key,
+  targetProvider: 'cardpointers',
+  targetStatus: BENEFIT_STATUSES.VERIFIED_REDEEMED,
+  writeCapability: CAPABILITY_STATES.SUPPORTED,
+  consent: makeConsent({
+   requestId: 'cross-write-1',
+   action: WRITE_ACTIONS.SYNC_REDEMPTION_STATUS,
+   benefitDedupeKey: key,
+   targetProvider: 'cardpointers',
+   targetStatus: BENEFIT_STATUSES.VERIFIED_REDEEMED
+  })
+ };
+ const [iw1, iw2] = await Promise.all([
+  instA.requestWriteAction('session-owner', writeReq),
+  instB.requestWriteAction('session-owner', writeReq)
+ ]);
+ assert.equal(writeCalls, 1);
+ assert.equal(iw1.ok, true);
+ assert.equal(iw2.ok, false);
+ assert.equal(iw2.code, 'write_in_progress');
+ // After completion, instance B replays idempotently without re-invoking writeProvider.
+ const iwReplay = await instB.requestWriteAction('session-owner', writeReq);
+ assert.equal(iwReplay.ok, true);
+ assert.equal(iwReplay.idempotentReplay, true);
+ assert.equal(writeCalls, 1);
+
+ // 4. Missing reminderSink returns 503 without reserving or marking delivered; later sink delivers cleanly.
+ const remSnap = {
+  benefits: [makeBenefit({ id: 'b-nosink', merchant: 'uber', expiresAt: '2026-03-31T23:59:59.000Z' })],
+  sources: [makeFreshSource('cardpointers')],
+  profile: { habitMerchants: ['uber'] }
+ };
+ const noSinkRes = await instA.dispatchExpiryReminders('session-owner', remSnap);
+ assert.equal(noSinkRes.ok, false);
+ assert.equal(noSinkRes.status, 503);
+ assert.equal(noSinkRes.code, 'reminder_sink_unavailable');
+ assert.equal(noSinkRes.delivered.length, 0);
+
+ let deliveredCount = 0;
+ const withSink = mkInstance({ reminderSink: async () => { deliveredCount++; } });
+ const afterSinkRes = await withSink.dispatchExpiryReminders('session-owner', remSnap);
+ assert.equal(afterSinkRes.ok, true);
+ assert.equal(afterSinkRes.delivered.length, 1);
+ assert.equal(deliveredCount, 1);
+
+ // 5. markDelivered failure after reminderSink succeeded keeps reservation non-retryable (no duplicate send).
+ let ackSinkCalls = 0;
+ const ackStoreBase = createInMemoryBenefitStores().reminderStore;
+ const failingAckStore = {
+  ...ackStoreBase,
+  async markDelivered() { throw Error('db write timeout'); }
+ };
+ const ackDash = createBenefitsDashboard({
+  enabled: true,
+  resolveActor: async s => ACTORS[s] ?? null,
+  reminderStore: failingAckStore,
+  reminderSink: async () => { ackSinkCalls++; },
+  now: () => NOW_MS
+ });
+ const ackFirst = await ackDash.dispatchExpiryReminders('session-owner', remSnap);
+ assert.equal(ackFirst.ok, false);
+ assert.equal(ackFirst.status, 207);
+ assert.equal(ackFirst.failed[0].code, 'delivery_acknowledgment_failed');
+ assert.equal(ackSinkCalls, 1);
+
+ // Second tick must NOT re-send the already-sent reminder.
+ const ackSecond = await ackDash.dispatchExpiryReminders('session-owner', remSnap);
+ assert.equal(ackSecond.ok, true);
+ assert.equal(ackSecond.delivered.length, 0);
+ assert.equal(ackSecond.deduplicated.length, 1);
+ assert.equal(ackSinkCalls, 1);
 });
