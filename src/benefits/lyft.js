@@ -90,14 +90,16 @@ function parseOptionalCents(value, field) {
  return parseCents(value, field);
 }
 
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
 function parseTimestampMs(value, field) {
  if (typeof value === 'number') {
-  if (!Number.isSafeInteger(value) || value < 0) throw new TypeError(`Invalid ${field}`);
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_DATE_MS) throw new TypeError(`Invalid ${field}`);
   return value;
  }
  if (typeof value === 'string' && value.trim()) {
   const parsed = Date.parse(value);
-  if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_DATE_MS) return parsed;
  }
  throw new TypeError(`Invalid ${field}`);
 }
@@ -429,6 +431,7 @@ function reconcileInAppPromo(entitlement, context) {
  const expiry = classifyExpiry(effectiveExpiresAtMs, nowMs, expiringSoonMs);
  const expired = expiry.state === LYFT_EXPIRY_STATE.EXPIRED;
 
+ const usableSnapshot = snapshot && snapshot.status !== 'unknown' ? snapshot : null;
  let rideRedeemedCents = 0;
  let postSnapshotRideRedeemedCents = 0;
  let latestRedeemingRide = null;
@@ -437,7 +440,7 @@ function reconcileInAppPromo(entitlement, context) {
   if (!latestRide || ride.occurredAtMs > latestRide.occurredAtMs) latestRide = ride;
   if (typeof ride.inAppCreditCents === 'number' && ride.inAppCreditCents > 0) {
    rideRedeemedCents += ride.inAppCreditCents;
-   if (snapshot && ride.occurredAtMs > snapshot.observedAtMs) {
+   if (usableSnapshot && ride.occurredAtMs > usableSnapshot.observedAtMs) {
     postSnapshotRideRedeemedCents += ride.inAppCreditCents;
    }
    evidenceIds.push(...ride.linkedIds);
@@ -447,34 +450,39 @@ function reconcileInAppPromo(entitlement, context) {
   }
  }
 
- if (snapshot) {
-  evidenceIds.push(snapshot.source === LYFT_SOURCE_KIND.MANUAL_CONFIRMATION ? snapshot.confirmationId : `direct:${entitlement.id}`);
+ if (usableSnapshot) {
+  evidenceIds.push(usableSnapshot.source === LYFT_SOURCE_KIND.MANUAL_CONFIRMATION ? usableSnapshot.confirmationId : `direct:${entitlement.id}`);
  }
 
- const snapshotRedeemedCents = snapshot
-  ? (snapshot.redeemedCents !== null
-   ? snapshot.redeemedCents
-   : (snapshot.remainingCents !== null && snapshot.remainingCents < entitlement.amountCents
-    ? entitlement.amountCents - snapshot.remainingCents
-    : (snapshot.status === 'redeemed' ? entitlement.amountCents : 0)))
+ const preExpiryBalance = usableSnapshot !== null && (entitlement.expiresAtMs === null || usableSnapshot.observedAtMs < entitlement.expiresAtMs);
+ const snapshotRedeemedCents = usableSnapshot
+  ? (usableSnapshot.redeemedCents !== null
+   ? usableSnapshot.redeemedCents
+   : (preExpiryBalance && usableSnapshot.remainingCents !== null && usableSnapshot.remainingCents < entitlement.amountCents
+    ? entitlement.amountCents - usableSnapshot.remainingCents
+    : (usableSnapshot.status === 'redeemed' ? entitlement.amountCents : 0)))
   : 0;
 
  const isRedeemed = rideRedeemedCents > 0 ||
   snapshotRedeemedCents > 0 ||
-  snapshot?.status === 'redeemed';
+  usableSnapshot?.status === 'redeemed';
 
  if (isRedeemed) {
-  const incrementalRedeemed = snapshot ? snapshotRedeemedCents + postSnapshotRideRedeemedCents : 0;
+  const incrementalRedeemed = usableSnapshot ? snapshotRedeemedCents + postSnapshotRideRedeemedCents : 0;
   const redeemedCents = Math.min(entitlement.amountCents, Math.max(rideRedeemedCents, incrementalRedeemed));
   const leftoverCents = Math.max(0, entitlement.amountCents - redeemedCents);
   const remainingCents = expired ? 0 : leftoverCents;
   const expiredCents = expired ? leftoverCents : 0;
-  const authoritativeObservedAt = latestRedeemingRide && (!snapshot || latestRedeemingRide.occurredAtMs >= snapshot.observedAtMs)
+  const authoritativeObservedAt = latestRedeemingRide && (!usableSnapshot || latestRedeemingRide.occurredAtMs >= usableSnapshot.observedAtMs)
    ? latestRedeemingRide.occurredAtMs
-   : snapshot.observedAtMs;
-  const authoritativeSource = latestRedeemingRide && (!snapshot || latestRedeemingRide.occurredAtMs >= snapshot.observedAtMs)
+   : usableSnapshot.observedAtMs;
+  const authoritativeSource = latestRedeemingRide && (!usableSnapshot || latestRedeemingRide.occurredAtMs >= usableSnapshot.observedAtMs)
    ? latestRedeemingRide.source
-   : snapshot.source;
+   : usableSnapshot.source;
+  const freshness = classifyFreshness(authoritativeObservedAt, nowMs, freshnessWindowMs, authoritativeSource);
+  const balanceFreshness = usableSnapshot
+   ? classifyFreshness(usableSnapshot.observedAtMs, nowMs, freshnessWindowMs, usableSnapshot.source)
+   : freshness;
   reasons.push(rideRedeemedCents > 0 ? 'in_app_credit_applied_on_ride' : 'redemption_confirmed_by_snapshot');
   return deepFreeze({
    entitlementId: entitlement.id,
@@ -490,22 +498,28 @@ function reconcileInAppPromo(entitlement, context) {
    expiredCents,
    unverifiedCents: 0,
    expiry,
-   freshness: classifyFreshness(authoritativeObservedAt, nowMs, freshnessWindowMs, authoritativeSource),
-   manualFallbackRequired: false,
+   freshness,
+   balanceFreshness,
+   manualFallbackRequired: remainingCents > 0 && balanceFreshness.state !== 'fresh',
    reasons,
    evidenceIds: [...new Set(evidenceIds)]
   });
  }
 
- const hasUsableUnusedSnapshot = snapshot && snapshot.status !== 'unknown' && (
-  snapshot.remainingCents !== null ||
-  snapshot.redeemedCents === 0 ||
-  snapshot.status === 'unused'
+ const postExpiryZeroAmbiguous = usableSnapshot !== null &&
+  !preExpiryBalance &&
+  usableSnapshot.remainingCents === 0 &&
+  usableSnapshot.redeemedCents === null &&
+  usableSnapshot.status !== 'unused';
+ const hasUsableUnusedSnapshot = usableSnapshot !== null && !postExpiryZeroAmbiguous && (
+  usableSnapshot.remainingCents !== null ||
+  usableSnapshot.redeemedCents === 0 ||
+  usableSnapshot.status === 'unused'
  );
  if (hasUsableUnusedSnapshot) {
-  const observedRemaining = snapshot.remainingCents ?? entitlement.amountCents;
+  const observedRemaining = usableSnapshot.remainingCents ?? entitlement.amountCents;
   const boundedRemaining = Math.min(entitlement.amountCents, observedRemaining);
-  const freshness = classifyFreshness(snapshot.observedAtMs, nowMs, freshnessWindowMs, snapshot.source);
+  const freshness = classifyFreshness(usableSnapshot.observedAtMs, nowMs, freshnessWindowMs, usableSnapshot.source);
   const status = freshness.state === 'fresh'
    ? LYFT_EVIDENCE_STATUS.VERIFIED_UNUSED
    : LYFT_EVIDENCE_STATUS.LIKELY_UNUSED;
@@ -619,6 +633,7 @@ function reconcileLyftCash(entitlement, context) {
   const observedAtMs = latestSpendRide ? latestSpendRide.occurredAtMs : snapshot.observedAtMs;
   const source = latestSpendRide ? latestSpendRide.source : snapshot.source;
   const freshness = classifyFreshness(observedAtMs, nowMs, freshnessWindowMs, source);
+  const balanceFreshness = classifyFreshness(snapshot.observedAtMs, nowMs, freshnessWindowMs, snapshot.source);
 
   const snapshotRedeemedCents = snapshot.redeemedCents !== null
    ? snapshot.redeemedCents
@@ -644,7 +659,8 @@ function reconcileLyftCash(entitlement, context) {
     unverifiedCents: 0,
     expiry,
     freshness,
-    manualFallbackRequired: false,
+    balanceFreshness,
+    manualFallbackRequired: remainingCents > 0 && balanceFreshness.state !== 'fresh',
     reasons,
     evidenceIds: [...new Set(evidenceIds)]
    });
@@ -794,6 +810,16 @@ function reconcileIssuerReimbursement(entitlement, context) {
   const redeemedCents = Math.min(entitlement.amountCents, Math.max(statementCreditCents, incrementalRedeemed));
   const leftoverCents = Math.max(0, entitlement.amountCents - redeemedCents);
   const useStatement = latestCreditEvent && (!latestManual || latestCreditEvent.occurredAtMs >= latestManual.observedAtMs);
+  const freshness = classifyFreshness(
+   useStatement ? latestCreditEvent.occurredAtMs : latestManual.observedAtMs,
+   nowMs,
+   freshnessWindowMs,
+   useStatement ? LYFT_SOURCE_KIND.ISSUER_STATEMENT : LYFT_SOURCE_KIND.MANUAL_CONFIRMATION
+  );
+  const remainingCents = expired ? 0 : leftoverCents;
+  const balanceFreshness = latestManual && latestManual.status !== 'unknown'
+   ? classifyFreshness(latestManual.observedAtMs, nowMs, freshnessWindowMs, LYFT_SOURCE_KIND.MANUAL_CONFIRMATION)
+   : freshness;
   if (latestManual && manualRedeemedCents > 0) evidenceIds.push(latestManual.confirmationId);
   reasons.push(statementCreditCents > 0 ? 'issuer_statement_credit_posted' : 'issuer_reimbursement_manually_confirmed');
   return deepFreeze({
@@ -806,17 +832,13 @@ function reconcileIssuerReimbursement(entitlement, context) {
    redemptionState: redeemedCents >= entitlement.amountCents ? 'full' : 'partial',
    entitlementCents: entitlement.amountCents,
    redeemedCents,
-   remainingCents: expired ? 0 : leftoverCents,
+   remainingCents,
    expiredCents: expired ? leftoverCents : 0,
    unverifiedCents: 0,
    expiry,
-   freshness: classifyFreshness(
-    useStatement ? latestCreditEvent.occurredAtMs : latestManual.observedAtMs,
-    nowMs,
-    freshnessWindowMs,
-    useStatement ? LYFT_SOURCE_KIND.ISSUER_STATEMENT : LYFT_SOURCE_KIND.MANUAL_CONFIRMATION
-   ),
-   manualFallbackRequired: false,
+   freshness,
+   balanceFreshness,
+   manualFallbackRequired: remainingCents > 0 && balanceFreshness.state !== 'fresh',
    reasons,
    evidenceIds: [...new Set(evidenceIds)]
   });
@@ -903,7 +925,14 @@ export function reconcileLyftEntitlement({
    }
    return true;
   });
- const normIssuerEvents = issuerEvents.map(normalizeIssuerEvent);
+ const seenEventIds = new Set();
+ const normIssuerEvents = [];
+ for (const raw of issuerEvents) {
+  const ev = normalizeIssuerEvent(raw);
+  if (seenEventIds.has(ev.eventId)) continue;
+  seenEventIds.add(ev.eventId);
+  normIssuerEvents.push(ev);
+ }
 
  const rides = deduplicateRides(normDirectRides, normReceipts);
  const latestManual = latestByObservedAt(normManuals);
@@ -974,7 +1003,8 @@ function summarizeBucket(items) {
   if (typeof item.expiredCents === 'number') bucket.expiredCents += item.expiredCents;
   if (typeof item.unverifiedCents === 'number') bucket.unverifiedCents += item.unverifiedCents;
   if (typeof item.remainingCents === 'number') {
-   const isFreshVerifiedRemaining = item.freshness?.state === 'fresh' && item.evidenceStatus !== LYFT_EVIDENCE_STATUS.LIKELY_UNUSED;
+   const effectiveBalanceFreshness = item.balanceFreshness ?? item.freshness;
+   const isFreshVerifiedRemaining = effectiveBalanceFreshness?.state === 'fresh' && item.evidenceStatus !== LYFT_EVIDENCE_STATUS.LIKELY_UNUSED;
    if (isFreshVerifiedRemaining) bucket.verifiedRemainingCents += item.remainingCents;
    else bucket.likelyRemainingCents += item.remainingCents;
   }
@@ -1263,6 +1293,12 @@ export function createLyftBenefitsAdapter({
 
      // Publish staged provider updates atomically only after every fetch and record validates.
      for (const [id, balance] of stagedBalances.entries()) {
+      const current = directBalancesByEntitlement.get(id);
+      if (current && balance.observedAtMs < current.observedAtMs) {
+       appliedBalances = Math.max(0, appliedBalances - 1);
+       staleBalances++;
+       continue;
+      }
       directBalancesByEntitlement.set(id, balance);
      }
      for (const [rideId, ride] of stagedRides.entries()) {
@@ -1338,28 +1374,41 @@ export function createLyftBenefitsAdapter({
    const allIssuerEvents = Array.from(issuerEventsById.values());
 
    const ridesByEntitlement = new Map(allEntitlements.map(e => [e.id, []]));
+   const pushUniqueRide = (bucket, rideRecord) => {
+    if (!bucket.some(existing => existing.rideId === rideRecord.rideId)) {
+     bucket.push(rideRecord);
+    }
+   };
    for (const ride of mergedRides) {
-    if (ride.entitlementId !== null) {
-     const bucket = ridesByEntitlement.get(ride.entitlementId);
-     if (bucket) bucket.push(ride);
-    } else {
-     // Only allocate untagged rides when they match a unique entitlement per mechanism.
-     const promoMatches = promoEntitlements.filter(e => matchesEntitlementWindow(e, ride));
+    const taggedEnt = ride.entitlementId !== null ? entitlements.get(ride.entitlementId) : null;
+    const untaggedRide = ride.entitlementId === null ? ride : { ...ride, entitlementId: null };
+    // Allocate in-app promo component independently from Lyft Cash so mixed-payment rides update both.
+    if (taggedEnt && taggedEnt.mechanism === LYFT_CREDIT_MECHANISM.IN_APP_PROMO) {
+     pushUniqueRide(ridesByEntitlement.get(taggedEnt.id), ride);
+    } else if (
+     (typeof ride.inAppCreditCents === 'number' && ride.inAppCreditCents > 0) ||
+     ride.entitlementId === null
+    ) {
+     const promoMatches = promoEntitlements.filter(e => matchesEntitlementWindow(e, untaggedRide));
      if (promoMatches.length === 1) {
-      ridesByEntitlement.get(promoMatches[0].id).push(ride);
+      pushUniqueRide(ridesByEntitlement.get(promoMatches[0].id), untaggedRide);
      }
-     if (typeof ride.lyftCashCents === 'number' && ride.lyftCashCents > 0) {
-      const cashMatches = cashEntitlements.filter(e => matchesEntitlementWindow(e, ride));
-      if (cashMatches.length === 1) {
-       ridesByEntitlement.get(cashMatches[0].id).push(ride);
-      }
+    }
+    if (taggedEnt && taggedEnt.mechanism === LYFT_CREDIT_MECHANISM.LYFT_CASH) {
+     pushUniqueRide(ridesByEntitlement.get(taggedEnt.id), ride);
+    } else if (typeof ride.lyftCashCents === 'number' && ride.lyftCashCents > 0) {
+     const cashMatches = cashEntitlements.filter(e => matchesEntitlementWindow(e, untaggedRide));
+     if (cashMatches.length === 1) {
+      pushUniqueRide(ridesByEntitlement.get(cashMatches[0].id), untaggedRide);
      }
+    }
+    if (taggedEnt && taggedEnt.mechanism === LYFT_CREDIT_MECHANISM.ISSUER_STATEMENT_REIMBURSEMENT) {
+     pushUniqueRide(ridesByEntitlement.get(taggedEnt.id), ride);
     }
     if (typeof ride.inAppCreditCents === 'number' && ride.inAppCreditCents > 0) {
      for (const ent of issuerEntitlements) {
-      if (matchesEntitlementWindow(ent, ride)) {
-       const bucket = ridesByEntitlement.get(ent.id);
-       if (!bucket.includes(ride)) bucket.push(ride);
+      if (matchesEntitlementWindow(ent, untaggedRide)) {
+       pushUniqueRide(ridesByEntitlement.get(ent.id), untaggedRide);
       }
      }
     }
