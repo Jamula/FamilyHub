@@ -128,6 +128,7 @@ function createFixture({ enabled = true, dispatch, commit, verifyApproval, maxRe
     typeof base.scopeSummary === 'string'
      ? redactSensitiveText(base.scopeSummary.trim())
      : base.scopeSummary,
+   shortcutName: base.shortcutName === undefined ? 'FamilyHub Call Handoff' : base.shortcutName,
    discloseAiIdentity: true,
    allowedSensitiveFields: Array.isArray(base.allowedSensitiveFields)
     ? [...new Set(base.allowedSensitiveFields)].sort()
@@ -588,12 +589,13 @@ test('enforces missing, mismatched, expired and revoked destination/scope approv
  });
  assert.equal(otherOwner.code, 'approval_missing');
 
- // Destination number, destination name, use case, mode or brief/scope mismatch rejected.
+ // Destination number, destination name, use case, mode, shortcut or brief/scope mismatch rejected.
  for (const mismatch of [
   { destinationNumber: '+12065550199' },
   { destinationName: 'Other Store' },
   { useCase: USE_CASES.WARRANTY_SUPPORT },
   { mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT },
+  { shortcutName: 'Other Shortcut' },
   { brief: 'Unapproved unrelated pizza order instruction' }
  ]) {
   const res = await f.workflow.executeCall('owner-session', {
@@ -1571,6 +1573,7 @@ test('isolates cached call and commitment receipts across verified owners and ha
    await failFixture.approveScope({
     approvalId: 'appr-shortcut-secret',
     mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
+    shortcutName: 'Dial SYN-998877',
     scopeSummary: 'Check order.',
     allowedSensitiveFields: ['serial_number']
    })
@@ -1844,4 +1847,198 @@ test('redacts grouped numeric secrets and blocks labeled financial credentials i
   assert.equal(blocked.code, 'payment_disclosure_blocked');
  }
  assert.equal(financeFixture.getDispatchCount(), 0);
+});
+
+test('redacts and blocks structured financial credential keys across casings without breaking benign keys', async () => {
+ const sanitized = sanitizePayload({
+  cvc: '123',
+  pin: 4321,
+  ssn: '123-45-6789',
+  csc: '456',
+  iban: 'DE89370400440532013000',
+  cardNumber: '4242',
+  'card-number': '4111',
+  routing: '021000021',
+  routingNumber: '021000021',
+  accountNumber: '987654321',
+  bankAccount: '11223344',
+  paymentDetails: 'visa',
+  CVV: '789',
+  PIN: 9876,
+  serialNumber: 'SN-4455',
+  membershipId: 'MEM-7788',
+  pickupWindow: '18:30',
+  shippingStatus: 'ready',
+  toppings: 'pineapple, spinach',
+  opinion: 'great'
+ });
+ for (const key of [
+  'cvc',
+  'pin',
+  'ssn',
+  'csc',
+  'iban',
+  'cardNumber',
+  'card-number',
+  'routing',
+  'routingNumber',
+  'accountNumber',
+  'bankAccount',
+  'paymentDetails',
+  'CVV',
+  'PIN',
+  'serialNumber',
+  'membershipId'
+ ]) {
+  assert.equal(sanitized[key], '[REDACTED]', `expected ${key} to be redacted`);
+ }
+ assert.equal(sanitized.pickupWindow, '18:30');
+ assert.equal(sanitized.shippingStatus, 'ready');
+ assert.equal(sanitized.toppings, 'pineapple, spinach');
+ assert.equal(sanitized.opinion, 'great');
+
+ // Provider facts containing structured financial credentials are redacted before caching and replay.
+ const f = createFixture({
+  dispatch: async () => ({
+   callId: 'syn-struct-1',
+   status: 'completed',
+   summary: 'Confirmed pickup window.',
+   facts: {
+    cvc: '123',
+    pin: 4321,
+    ssn: '123-45-6789',
+    routingNumber: '021000021',
+    pickupWindow: '18:30'
+   }
+  })
+ });
+
+ for (const blockedField of ['cvc', 'PIN', 'ssn', 'cardNumber', 'routing-number', 'routing', 'iban']) {
+  assert.equal((await f.approveScope({ allowedSensitiveFields: [blockedField] })).code, 'payment_disclosure_blocked');
+ }
+ assert.equal((await f.approveScope({ allowedSensitiveFields: [null] })).code, 'invalid_sensitive_field');
+ assert.equal((await f.approveScope()).ok, true);
+
+ for (const [idx, sensitiveValues] of [
+  { cvc: '123' },
+  { pin: 4321 },
+  { ssn: '123-45-6789' },
+  { cardNumber: '4242' }
+ ].entries()) {
+  const blocked = await f.workflow.executeCall('owner-session', {
+   requestId: `req-struct-block-${idx}`,
+   approvalId: 'appr-1',
+   destinationName: 'Synthetic PCC Deli',
+   destinationNumber: '+12065550101',
+   useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+   mode: CALL_MODES.DIAL_HANDOFF,
+   brief: DEFAULT_PCC_SCOPE,
+   discloseAiIdentity: true,
+   sensitiveValues
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, 'payment_disclosure_blocked');
+ }
+ assert.equal(f.getDispatchCount(), 0);
+
+ const callReq = {
+  requestId: 'req-struct-facts',
+  approvalId: 'appr-1',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: DEFAULT_PCC_SCOPE,
+  discloseAiIdentity: true
+ };
+ const res = await f.workflow.executeCall('owner-session', callReq);
+ const replay = await f.workflow.executeCall('owner-session', callReq);
+ for (const result of [res, replay]) {
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.outcome.facts, {
+   cvc: '[REDACTED]',
+   pin: '[REDACTED]',
+   ssn: '[REDACTED]',
+   routingNumber: '[REDACTED]',
+   pickupWindow: '18:30'
+  });
+ }
+ assert.equal(replay.idempotentReplay, true);
+});
+
+test('binds shortcutName to owner-confirmed call scope approval and rejects unapproved substitutions', async () => {
+ const f = createFixture();
+
+ for (const [idx, badShortcut] of [123, '   ', 'bad/shortcut!', 'Card 4111-1111-1111-1111'].entries()) {
+  const res = await f.approveScope({
+   approvalId: `appr-bad-sc-${idx}`,
+   mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
+   shortcutName: badShortcut
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'invalid_input');
+ }
+
+ const defaultScope = await f.approveScope({
+  approvalId: 'appr-sc-default',
+  mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT
+ });
+ assert.equal(defaultScope.ok, true);
+ assert.equal(defaultScope.approval.shortcutName, 'FamilyHub Call Handoff');
+
+ const substituted = await f.workflow.executeCall('owner-session', {
+  requestId: 'req-sc-fresh-sub',
+  approvalId: 'appr-sc-default',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
+  brief: DEFAULT_PCC_SCOPE,
+  shortcutName: 'Other Shortcut',
+  discloseAiIdentity: true
+ });
+ assert.equal(substituted.ok, false);
+ assert.equal(substituted.code, 'approval_mismatch');
+ assert.equal(f.getDispatchCount(), 0);
+
+ const customScope = await f.approveScope({
+  approvalId: 'appr-sc-custom',
+  mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
+  shortcutName: 'FamilyHub Warranty Handoff'
+ });
+ assert.equal(customScope.ok, true);
+ assert.equal(customScope.approval.shortcutName, 'FamilyHub Warranty Handoff');
+
+ const omittedMismatch = await f.workflow.executeCall('owner-session', {
+  requestId: 'req-sc-omit-mismatch',
+  approvalId: 'appr-sc-custom',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
+  brief: DEFAULT_PCC_SCOPE,
+  discloseAiIdentity: true
+ });
+ assert.equal(omittedMismatch.ok, false);
+ assert.equal(omittedMismatch.code, 'approval_mismatch');
+ assert.equal(f.getDispatchCount(), 0);
+
+ const matched = await f.workflow.executeCall('owner-session', {
+  requestId: 'req-sc-custom-ok',
+  approvalId: 'appr-sc-custom',
+  destinationName: 'Synthetic PCC Deli',
+  destinationNumber: '+12065550101',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.HUMAN_ASSISTED_SHORTCUT,
+  brief: DEFAULT_PCC_SCOPE,
+  shortcutName: 'FamilyHub Warranty Handoff',
+  discloseAiIdentity: true
+ });
+ assert.equal(matched.ok, true);
+ assert.ok(
+  matched.outcome.handoff.shortcutUrl.startsWith(
+   'shortcuts://run-shortcut?name=FamilyHub%20Warranty%20Handoff&input=text&text='
+  )
+ );
+ assert.equal(f.getDispatchCount(), 1);
 });

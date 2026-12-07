@@ -68,13 +68,43 @@ export const IOS_CAPABILITIES = Object.freeze({
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const E164_PATTERN = /^\+[1-9]\d{6,14}$/;
 const SHORTCUT_NAME_PATTERN = /^[A-Za-z0-9 _-]{1,64}$/;
+const DEFAULT_SHORTCUT_NAME = 'FamilyHub Call Handoff';
 const MIN_SENSITIVE_VALUE_LENGTH = 4;
 const MAX_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 const ALLOWED_MODES = new Set(Object.values(CALL_MODES));
 const ALLOWED_USE_CASES = new Set(Object.values(USE_CASES));
 const ALLOWED_COMMITMENTS = new Set(Object.values(COMMITMENT_TYPES));
 const APPROVABLE_SENSITIVE_FIELDS = new Set(['membership_id', 'serial_number']);
-const BLOCKED_SENSITIVE_FIELDS = new Set(['payment_details', 'card_number', 'cvv', 'bank_account']);
+const BLOCKED_SENSITIVE_FIELDS = new Set([
+ 'payment_details',
+ 'card_number',
+ 'card_no',
+ 'credit_card',
+ 'credit_card_number',
+ 'credit_card_no',
+ 'debit_card',
+ 'debit_card_number',
+ 'debit_card_no',
+ 'payment_card',
+ 'payment_card_number',
+ 'payment_card_no',
+ 'cvv',
+ 'cvc',
+ 'csc',
+ 'ssn',
+ 'social_security_number',
+ 'pin',
+ 'pin_code',
+ 'iban',
+ 'bank_account',
+ 'bank_account_number',
+ 'bank_account_no',
+ 'account_number',
+ 'account_no',
+ 'routing',
+ 'routing_number',
+ 'routing_no'
+]);
 const FAILED_PROVIDER_STATUSES = new Set(['no_answer', 'busy', 'voicemail', 'failed']);
 const SUCCESS_PROVIDER_STATUSES = new Set(['handoff_ready', 'completed']);
 
@@ -95,6 +125,17 @@ const USE_CASE_ALTERNATIVES = Object.freeze({
 
 const isPlainObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const normalizeFieldKey = key =>
+ typeof key === 'string'
+  ? key
+     .trim()
+     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+     .replace(/[\s-]+/g, '_')
+     .replace(/_+/g, '_')
+     .replace(/^_|_$/g, '')
+     .toLowerCase()
+  : '';
 
 async function sha256Hex(value) {
  const bytes = new TextEncoder().encode(JSON.stringify(value));
@@ -159,7 +200,8 @@ export function sanitizePayload(value, extraSecrets = []) {
     while (Object.hasOwn(clean, `${redactedKey}_${suffix}`)) suffix++;
     targetKey = `${redactedKey}_${suffix}`;
    }
-   if (BLOCKED_SENSITIVE_FIELDS.has(key) || APPROVABLE_SENSITIVE_FIELDS.has(key)) {
+   const normalizedKey = normalizeFieldKey(key);
+   if (BLOCKED_SENSITIVE_FIELDS.has(normalizedKey) || APPROVABLE_SENSITIVE_FIELDS.has(normalizedKey)) {
     clean[targetKey] = '[REDACTED]';
    } else {
     clean[targetKey] = sanitizePayload(entry, extraSecrets);
@@ -242,7 +284,7 @@ export function buildDialHandoff({
  useCase,
  mode,
  brief,
- shortcutName = 'FamilyHub Call Handoff',
+ shortcutName = DEFAULT_SHORTCUT_NAME,
  disclosureStatement = DEFAULT_DISCLOSURE_STATEMENT,
  extraSecrets = []
 } = {}) {
@@ -436,6 +478,7 @@ export function createOutboundCallWorkflow({
     useCase,
     mode,
     scopeSummary,
+    shortcutName = DEFAULT_SHORTCUT_NAME,
     expiresAt,
     discloseAiIdentity,
     allowedSensitiveFields = [],
@@ -456,6 +499,10 @@ export function createOutboundCallWorkflow({
     typeof scopeSummary !== 'string' ||
     !scopeSummary.trim() ||
     scopeSummary.length > 500 ||
+    typeof shortcutName !== 'string' ||
+    !shortcutName.trim() ||
+    !SHORTCUT_NAME_PATTERN.test(shortcutName) ||
+    redactSensitiveText(shortcutName) !== shortcutName ||
     !Number.isSafeInteger(timestamp) ||
     !Number.isSafeInteger(expiresAt) ||
     expiresAt <= timestamp ||
@@ -475,7 +522,7 @@ export function createOutboundCallWorkflow({
    }
 
    for (const field of allowedSensitiveFields) {
-    if (BLOCKED_SENSITIVE_FIELDS.has(field)) {
+    if (BLOCKED_SENSITIVE_FIELDS.has(normalizeFieldKey(field))) {
      return {
       ok: false,
       code: 'payment_disclosure_blocked',
@@ -543,6 +590,7 @@ export function createOutboundCallWorkflow({
     useCase,
     mode,
     scopeSummary: redactSensitiveText(scopeSummary.trim()),
+    shortcutName,
     discloseAiIdentity: true,
     allowedSensitiveFields: Object.freeze(normalizedFields),
     recording: recordingPolicy,
@@ -608,7 +656,7 @@ export function createOutboundCallWorkflow({
     useCase,
     mode,
     brief,
-    shortcutName = 'FamilyHub Call Handoff',
+    shortcutName = DEFAULT_SHORTCUT_NAME,
     discloseAiIdentity,
     disclosureStatement = DEFAULT_DISCLOSURE_STATEMENT,
     recording = { enabled: false },
@@ -665,7 +713,7 @@ export function createOutboundCallWorkflow({
 
    const normalizedSensitiveEntries = [];
    for (const [field, value] of Object.entries(sensitiveValues).sort(([a], [b]) => a.localeCompare(b))) {
-    if (BLOCKED_SENSITIVE_FIELDS.has(field)) {
+    if (BLOCKED_SENSITIVE_FIELDS.has(normalizeFieldKey(field))) {
      return {
       ok: false,
       code: 'payment_disclosure_blocked',
@@ -767,12 +815,13 @@ export function createOutboundCallWorkflow({
     approval.destinationName !== redactSensitiveText(destinationName.trim(), secrets) ||
     approval.useCase !== useCase ||
     approval.mode !== mode ||
+    approval.shortcutName !== shortcutName ||
     redactSensitiveText(brief.trim(), secrets) !== approval.scopeSummary
    ) {
     return {
      ok: false,
      code: 'approval_mismatch',
-     error: 'Call request does not match the approved destination, scope or call mode.'
+     error: 'Call request does not match the approved destination, scope, shortcut or call mode.'
     };
    }
 
@@ -885,7 +934,7 @@ export function createOutboundCallWorkflow({
      useCase,
      mode,
      brief: approval.scopeSummary,
-     shortcutName,
+     shortcutName: approval.shortcutName,
      disclosureStatement,
      extraSecrets: secrets
     });
