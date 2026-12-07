@@ -192,9 +192,7 @@ test('distinguishes Uber Cash, statement credits, Uber One membership and fully 
       // Refunded order must be excluded
       { id: 'rcpt-refund', type: 'eats_order', occurredAt: '2026-12-06T19:00:00.000Z', totalCents: 2000, uberCashCents: 2000, cardChargedCents: 0, refunded: true },
       // Split-funded ride: $5 Uber Cash + $12 card charge
-      { id: 'rcpt-ride-2', type: 'ride', occurredAt: '2026-12-07T14:00:00.000Z', totalCents: 1700, uberCashCents: 500, cardChargedCents: 1200, cardSlotId: 'card-slot-b' },
-      // Malformed receipt safely skipped
-      { id: 'rcpt-bad', type: 'ride', occurredAt: 'not-a-date', totalCents: 100 }
+      { id: 'rcpt-ride-2', type: 'ride', occurredAt: '2026-12-07T14:00:00.000Z', totalCents: 1700, uberCashCents: 500, cardChargedCents: 1200, cardSlotId: 'card-slot-b' }
      ]
     };
    }
@@ -302,12 +300,30 @@ test('manual balance confirmation supports verified_unused, post-confirmation re
  assert.equal(byId['stmt-unused'].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
  assert.equal(byId['stmt-done'].status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
 
- // Pooled manual balance >= remaining confirms verified_unused; manual zero when not expired confirms redeemed
+ // Explicit confirmed-unused reserves its share from the manual pool before residual allocation
  latestManual = {
   confirmationId: 'manual-2',
   confirmedAt: FRESH_ISO,
   uberCashBalanceCents: 1500,
   expiringCreditCents: 1500,
+  confirmedUnusedEntitlementIds: ['uc-explicit-unused']
+ };
+ const resReserved = await adapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'uc-explicit-unused', amountCents: 1000 }),
+   makeEntitlement({ id: 'uc-from-pool', amountCents: 1500 })
+  ]
+ });
+ const reservedById = Object.fromEntries(resReserved.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(reservedById['uc-explicit-unused'].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
+ assert.equal(reservedById['uc-from-pool'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(reservedById['uc-from-pool'].reasons.includes('manual_balance_ambiguous'));
+
+ latestManual = {
+  confirmationId: 'manual-2b',
+  confirmedAt: FRESH_ISO,
+  uberCashBalanceCents: 2500,
+  expiringCreditCents: 2500,
   confirmedUnusedEntitlementIds: ['uc-explicit-unused']
  };
  const resPooled = await adapter.reconcile(OWNER, {
@@ -678,7 +694,9 @@ test('covers direct wallet partial/pooled fallback, null timestamps, empty entit
   ]
  });
  const poolById = Object.fromEntries(poolRes.entitlements.map(e => [e.entitlementId, e]));
- assert.equal(poolById['uc-pool-balance'].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
+ // Total wallet balance without expiringCredits is informational only and cannot verify unused
+ assert.equal(poolById['uc-pool-balance'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(poolById['uc-pool-balance'].reasons.includes('direct_wallet_expiring_grants_unavailable'));
  assert.equal(poolById['mem-wallet'].settlementKind, 'uber_cash_credit');
  assert.equal(poolById['mem-wallet'].status, BENEFIT_STATUSES.UNVERIFIED);
 
@@ -782,4 +800,751 @@ test('enforces entitlement validation, currency/period/card-slot scoping, and st
  assert.equal(byId['stmt-cad'].status, BENEFIT_STATUSES.UNVERIFIED);
  assert.ok(byId['stmt-cad'].reasons.includes('stale_manual_confirmation'));
  assert.ok(byId['stmt-cad'].reasons.includes('absent_card_charge_not_proof_of_unused'));
+ // Multi-currency summary groups totals per currency instead of summing across currencies
+ assert.equal(res.summary.currency, null);
+ assert.equal(res.summary.totalRemainingCents, null);
+ assert.equal(res.summary.totalRedeemedCents, null);
+ assert.deepEqual(res.summary.totalsByCurrency, {
+  CAD: { remainingCents: 1000, redeemedCents: 0 },
+  USD: { remainingCents: 0, redeemedCents: 1000 }
+ });
+});
+
+test('excludes credit grants, marks unexplained totals as unverified_funding, and blocks likely_unused', async () => {
+ assert.throws(
+  () => classifyOrderFunding({ type: 'credit_grant', totalCents: 1500, uberCashCents: 1500 }),
+  /Credit grants are not spending orders/
+ );
+ const unknownSplit = classifyOrderFunding({ type: 'ride', totalCents: 1500 });
+ assert.equal(unknownSplit.fundingType, FUNDING_TYPES.UNVERIFIED_FUNDING);
+ assert.equal(unknownSplit.cardChargeExpected, null);
+ assert.equal(unknownSplit.reconcilesUberCash, false);
+ assert.equal(unknownSplit.reconcilesStatementCredit, false);
+
+ const fullPromo = classifyOrderFunding({ product: 'uber_eats', totalCents: 1000, promoCents: 1000 });
+ assert.equal(fullPromo.fundingType, FUNDING_TYPES.PROMO_OR_ZERO);
+ assert.equal(fullPromo.cardChargeExpected, false);
+
+ const grantAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  receiptSource: {
+   async listReceipts() {
+    return {
+     syncedAt: FRESH_ISO,
+     complete: true,
+     receipts: [
+      { id: 'grant-1', type: 'credit_grant', occurredAt: '2026-12-01T08:00:00.000Z', totalCents: 1500, uberCashCents: 1500, cardChargedCents: 0 }
+     ]
+    };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const grantRes = await grantAdapter.reconcile(OWNER, { entitlements: [makeEntitlement({ id: 'uc-grant', amountCents: 1500 })] });
+ assert.equal(grantRes.entitlements[0].status, BENEFIT_STATUSES.LIKELY_UNUSED);
+ assert.equal(grantRes.entitlements[0].redeemedCents, 0);
+
+ const unknownAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  receiptSource: {
+   async listReceipts() {
+    return {
+     syncedAt: FRESH_ISO,
+     complete: true,
+     receipts: [
+      { id: 'rcpt-unknown', type: 'ride', occurredAt: '2026-12-05T10:00:00.000Z', totalCents: 1500 }
+     ]
+    };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const unknownRes = await unknownAdapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'uc-unk', amountCents: 1500 }),
+   makeEntitlement({ id: 'stmt-unk', kind: BENEFIT_KINDS.STATEMENT_CREDIT, amountCents: 1000 })
+  ],
+  statementSync: { syncedAt: FRESH_ISO, complete: true, charges: [], statementCredits: [] }
+ });
+ for (const ent of unknownRes.entitlements) {
+  assert.equal(ent.status, BENEFIT_STATUSES.UNVERIFIED);
+  assert.ok(ent.reasons.includes('unverified_order_funding'));
+ }
+});
+
+test('resolves terminal refunds/reversals across sources, preserves distinct IDs, filters pending/non-Uber merchants and future dates', async () => {
+ const adapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  accountClient: {
+   async getOrderHistory() {
+    return {
+     supported: true,
+     fetchedAt: FRESH_ISO,
+     orders: [
+      // Active API order cancelled by cross-source email refund
+      { id: 'api-ref-1', type: 'eats_order', occurredAt: '2026-12-05T12:00:00.000Z', totalCents: 1500, uberCashCents: 1500, cardChargedCents: 0 },
+      // Two distinct orders at same timestamp matched 1-to-1 with email receipts
+      { id: 'api-pair-1', type: 'ride', occurredAt: '2026-12-06T12:00:00.000Z', totalCents: 500, uberCashCents: 500, cardChargedCents: 0 },
+      { id: 'api-pair-2', type: 'ride', occurredAt: '2026-12-06T12:00:00.000Z', totalCents: 500, uberCashCents: 500, cardChargedCents: 0 },
+      // Cross-source conflicting accountId must NOT collapse
+      { id: 'api-acct-1', accountId: 'acct-1', type: 'ride', occurredAt: '2026-12-07T12:00:00.000Z', totalCents: 500, uberCashCents: 500, cardChargedCents: 0 }
+     ]
+    };
+   }
+  },
+  receiptSource: {
+   async listReceipts() {
+    return {
+     syncedAt: FRESH_ISO,
+     complete: true,
+     receipts: [
+      // Cross-source semantic refund for api-ref-1
+      { id: 'email-ref-1', type: 'eats_order', occurredAt: '2026-12-05T12:00:00.000Z', totalCents: 1500, uberCashCents: 1500, cardChargedCents: 0, refunded: true },
+      // Same-source active receipt + ID-only cancellation tombstone
+      { id: 'rcpt-cancel', type: 'eats_order', occurredAt: '2026-12-05T13:00:00.000Z', totalCents: 1500, uberCashCents: 1500, cardChargedCents: 0 },
+      { id: 'rcpt-cancel', status: 'cancelled' },
+      // 1-to-1 cross-source match for api-pair-1 & api-pair-2
+      { id: 'email-pair-1', type: 'ride', occurredAt: '2026-12-06T12:00:00.000Z', totalCents: 500, uberCashCents: 500, cardChargedCents: 0 },
+      { id: 'email-pair-2', type: 'ride', occurredAt: '2026-12-06T12:00:00.000Z', totalCents: 500, uberCashCents: 500, cardChargedCents: 0 },
+      // Different accountId -> must NOT collapse with api-acct-1
+      { id: 'email-acct-2', accountId: 'acct-2', type: 'ride', occurredAt: '2026-12-07T12:00:00.000Z', totalCents: 500, uberCashCents: 500, cardChargedCents: 0 },
+      // Same-source distinct IDs at identical timestamp/amount -> both preserved
+      { id: 'rcpt-same-1', type: 'ride', occurredAt: '2026-12-08T12:00:00.000Z', totalCents: 500, uberCashCents: 500, cardChargedCents: 0 },
+      { id: 'rcpt-same-2', type: 'ride', occurredAt: '2026-12-08T12:00:00.000Z', totalCents: 500, uberCashCents: 500, cardChargedCents: 0 },
+      // Within clock skew (+3m) accepted; future-dated (+5d) rejected
+      { id: 'rcpt-skew-ok', type: 'ride', occurredAt: '2026-12-15T18:03:00.000Z', totalCents: 200, uberCashCents: 200, cardChargedCents: 0 },
+      { id: 'rcpt-future', type: 'eats_order', occurredAt: '2026-12-20T12:00:00.000Z', totalCents: 1500, uberCashCents: 1500, cardChargedCents: 0 }
+     ]
+    };
+   }
+  },
+  now: () => NOW_MS
+ });
+
+ // Active spend: 2*500 (pairs) + 2*500 (acct-1 & acct-2) + 2*500 (same-1 & same-2) + 200 (skew-ok) = 3200
+ const res = await adapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'uc-total', amountCents: 5000 }),
+   makeEntitlement({ id: 'stmt-b', kind: BENEFIT_KINDS.STATEMENT_CREDIT, amountCents: 1000, cardSlotId: 'slot-b' })
+  ],
+  statementSync: {
+   syncedAt: FRESH_ISO,
+   complete: true,
+   charges: [
+    { id: 'chg-future', merchant: 'UBER TRIP', postedAt: '2026-12-20T12:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b' }
+   ],
+   statementCredits: [
+    // Reversed by ID-only tombstone
+    { id: 'crd-rev-id', merchant: 'UBER TRIP CREDIT', postedAt: '2026-12-09T08:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b' },
+    { id: 'crd-rev-id', status: 'reversed' },
+    // Reversed by ID-less semantic match
+    { merchant: 'UBEREATS *ORDER', postedAt: '2026-12-09T09:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b' },
+    { merchant: 'UBEREATS *ORDER', postedAt: '2026-12-09T09:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b', status: 'reversed' },
+    // Pending entries excluded
+    { id: 'crd-pend-1', merchant: 'UBER TRIP CREDIT', status: 'pending', occurredAt: '2026-12-10T08:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b' },
+    { id: 'crd-pend-2', merchant: 'UBER EATS CREDIT', pending: true, postedAt: '2026-12-10T09:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b' },
+    // Non-Uber merchant containing 'eats' excluded
+    { id: 'crd-beats', merchant: 'BEATS ELECTRONICS', postedAt: '2026-12-10T10:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b' },
+    // Future-dated credit rejected
+    { id: 'crd-future', merchant: 'UBER TRIP CREDIT', postedAt: '2026-12-20T12:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b' }
+   ]
+  }
+ });
+
+ const byId = Object.fromEntries(res.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(byId['uc-total'].redeemedCents, 3200);
+ assert.equal(byId['uc-total'].remainingCents, 1800);
+ assert.equal(byId['stmt-b'].redeemedCents, 0);
+ assert.equal(byId['stmt-b'].pendingChargeCents, 0);
+ assert.equal(byId['stmt-b'].status, BENEFIT_STATUSES.UNVERIFIED);
+});
+
+test('scopes cards by settlement kind and matches post-expiry statement credits to qualifying charges', async () => {
+ // Cross-card split ride billed to card B consumes card A's earlier-expiring pooled Uber Cash;
+ // unattributed statement credit cannot redeem card-specific statement credit unless entitlementId matches.
+ const scopeAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  receiptSource: {
+   async listReceipts() {
+    return {
+     syncedAt: FRESH_ISO,
+     complete: true,
+     receipts: [
+      { id: 'split-card-b', type: 'ride', occurredAt: '2026-12-07T10:00:00.000Z', totalCents: 2000, uberCashCents: 1500, cardChargedCents: 500, cardSlotId: 'card-slot-b' }
+     ]
+    };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const scopeRes = await scopeAdapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'uc-a', amountCents: 1500, expiresAt: '2026-12-20T23:59:59.000Z', cardSlotId: 'card-slot-a' }),
+   makeEntitlement({ id: 'uc-b', amountCents: 1500, expiresAt: '2026-12-31T23:59:59.000Z', cardSlotId: 'card-slot-b' }),
+   makeEntitlement({ id: 'stmt-unattr', kind: BENEFIT_KINDS.STATEMENT_CREDIT, amountCents: 1000, cardSlotId: 'card-slot-b' }),
+   makeEntitlement({ id: 'stmt-explicit', kind: BENEFIT_KINDS.STATEMENT_CREDIT, amountCents: 1000, cardSlotId: 'card-slot-c' })
+  ],
+  statementSync: {
+   syncedAt: FRESH_ISO,
+   complete: false,
+   charges: [],
+   statementCredits: [
+    { id: 'crd-no-card', merchant: 'UBER TRIP CREDIT', postedAt: '2026-12-08T10:00:00.000Z', amountCents: 1000 },
+    { id: 'crd-explicit-ent', merchant: 'UBER TRIP CREDIT', postedAt: '2026-12-08T11:00:00.000Z', amountCents: 1000, entitlementId: 'stmt-explicit' }
+   ]
+  }
+ });
+ const scopeById = Object.fromEntries(scopeRes.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(scopeById['uc-a'].status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+ assert.equal(scopeById['uc-b'].redeemedCents, 0);
+ assert.equal(scopeById['stmt-unattr'].redeemedCents, 0);
+ assert.equal(scopeById['stmt-unattr'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.equal(scopeById['stmt-explicit'].status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+
+ // Post-expiry January credits reimbursing December charges vs unrelated January credit
+ const janNowMs = Date.parse('2027-01-05T18:00:00.000Z');
+ const janFreshIso = '2027-01-05T17:00:00.000Z';
+ const janAdapter = createUberBenefitsAdapter({ enabled: true, authorize: allowOwner, now: () => janNowMs });
+
+ const decEnt = makeEntitlement({ id: 'stmt-dec', kind: BENEFIT_KINDS.STATEMENT_CREDIT, amountCents: 1000, cardSlotId: 'slot-b', periodStart: '2026-12-01T00:00:00.000Z', expiresAt: '2026-12-31T23:59:59.000Z' });
+ const janEnt = makeEntitlement({ id: 'stmt-jan', kind: BENEFIT_KINDS.STATEMENT_CREDIT, amountCents: 1000, cardSlotId: 'slot-b', periodStart: '2027-01-01T00:00:00.000Z', expiresAt: '2027-01-31T23:59:59.000Z' });
+
+ const rChargeLag = await janAdapter.reconcile(OWNER, {
+  entitlements: [decEnt, janEnt],
+  statementSync: {
+   syncedAt: janFreshIso,
+   complete: false,
+   charges: [{ id: 'chg-dec-29', merchant: 'UBER TRIP', postedAt: '2026-12-29T18:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b' }],
+   statementCredits: [{ id: 'crd-jan-03', merchant: 'UBER TRIP CREDIT', postedAt: '2027-01-03T12:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b' }]
+  }
+ });
+ const lagById = Object.fromEntries(rChargeLag.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(lagById['stmt-dec'].status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+ assert.equal(lagById['stmt-jan'].redeemedCents, 0);
+
+ const rExplicit = await janAdapter.reconcile(OWNER, {
+  entitlements: [decEnt, janEnt],
+  statementSync: {
+   syncedAt: janFreshIso,
+   complete: false,
+   charges: [],
+   statementCredits: [{ id: 'crd-jan-exp', merchant: 'UBER TRIP CREDIT', postedAt: '2027-01-03T12:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b', entitlementId: 'stmt-dec' }]
+  }
+ });
+ assert.equal(rExplicit.entitlements.find(e => e.entitlementId === 'stmt-dec').status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+
+ const rQualDate = await janAdapter.reconcile(OWNER, {
+  entitlements: [decEnt, janEnt],
+  statementSync: {
+   syncedAt: janFreshIso,
+   complete: false,
+   charges: [],
+   statementCredits: [{ id: 'crd-jan-qual', merchant: 'UBER TRIP CREDIT', postedAt: '2027-01-03T12:00:00.000Z', qualifyingChargeAt: '2026-12-29T18:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b' }]
+  }
+ });
+ assert.equal(rQualDate.entitlements.find(e => e.entitlementId === 'stmt-dec').status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+ assert.equal(rQualDate.entitlements.find(e => e.entitlementId === 'stmt-jan').redeemedCents, 0);
+
+ const rJanOnly = await janAdapter.reconcile(OWNER, {
+  entitlements: [decEnt, janEnt],
+  statementSync: {
+   syncedAt: janFreshIso,
+   complete: false,
+   charges: [],
+   statementCredits: [{ id: 'crd-jan-only', merchant: 'UBER TRIP CREDIT', postedAt: '2027-01-03T12:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-b' }]
+  }
+ });
+ assert.equal(rJanOnly.entitlements.find(e => e.entitlementId === 'stmt-dec').redeemedCents, 0);
+ assert.equal(rJanOnly.entitlements.find(e => e.entitlementId === 'stmt-jan').status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+});
+
+test('isolates colon-containing ownerId/confirmationId tuples in manual confirmation idempotency cache', async () => {
+ let writes = 0;
+ const adapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: async (principal) => ({ allowed: true, ownerId: principal.id }),
+  manualConfirmations: {
+   async getLatest() { return null; },
+   async record({ ownerId, confirmation }) {
+    writes++;
+    return { ...confirmation, recordedFor: ownerId };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const [r1, r2] = await Promise.all([
+  adapter.recordManualConfirmation({ id: 'a:b' }, { confirmManualBalance: true, confirmationId: 'c', uberCashBalanceCents: 1500, expiringCreditCents: 1500 }),
+  adapter.recordManualConfirmation({ id: 'a' }, { confirmManualBalance: true, confirmationId: 'b:c', uberCashBalanceCents: 500, expiringCreditCents: 500 })
+ ]);
+ assert.equal(writes, 2);
+ assert.equal(r1.ok, true);
+ assert.equal(r2.ok, true);
+ assert.equal(r1.idempotentReplay, false);
+ assert.equal(r2.idempotentReplay, false);
+ assert.equal(r1.confirmation.uberCashBalanceCents, 1500);
+ assert.equal(r2.confirmation.uberCashBalanceCents, 500);
+});
+
+test('isolates direct API capability errors/timeouts and evaluates direct capability freshness independently', async () => {
+ // Order history times out, but fresh wallet snapshot is retained
+ const partialTimeoutAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  timeoutMs: 25,
+  accountClient: {
+   async getWalletSnapshot() {
+    return { supported: true, fetchedAt: '2026-12-15T17:00:00.000Z', expiringCredits: [{ entitlementId: 'uc-1', amountCents: 1500 }] };
+   },
+   getOrderHistory({ signal }) {
+    return new Promise((_resolve, reject) => { signal.addEventListener('abort', () => reject(Error('aborted'))); });
+   },
+   async getMembershipStatus() {
+    return { supported: false, reason: 'no_public_consumer_api' };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const rPartial = await partialTimeoutAdapter.reconcile(OWNER, { entitlements: [makeEntitlement({ id: 'uc-1', amountCents: 1500 })] });
+ assert.equal(rPartial.directApiStatus, 'supported');
+ assert.equal(rPartial.sourceFreshness.directApi.capabilities.wallet.state, 'fresh');
+ assert.equal(rPartial.sourceFreshness.directApi.capabilities.orderHistory.state, 'error');
+ assert.equal(rPartial.entitlements[0].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
+ assert.ok(rPartial.entitlements[0].reasons.includes('direct_api_provider_timeout'));
+
+ // Undated wallet must NOT inherit fresh order history timestamp
+ const undatedWalletAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  accountClient: {
+   async getWalletSnapshot() {
+    return { supported: true, expiringCredits: [{ entitlementId: 'uc-1', amountCents: 1500 }] };
+   },
+   async getOrderHistory() {
+    return { supported: true, fetchedAt: FRESH_ISO, orders: [] };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const rUndated = await undatedWalletAdapter.reconcile(OWNER, { entitlements: [makeEntitlement({ id: 'uc-1', amountCents: 1500 })] });
+ assert.equal(rUndated.sourceFreshness.directApi.capabilities.wallet.state, 'unavailable');
+ assert.equal(rUndated.sourceFreshness.directApi.capabilities.orderHistory.state, 'fresh');
+ assert.equal(rUndated.sourceFreshness.directApi.state, 'unavailable');
+ assert.equal(rUndated.entitlements[0].status, BENEFIT_STATUSES.UNVERIFIED);
+
+ // Fresh wallet must NOT mask stale membership; distinct fresh timestamps preserved per capability
+ const mixedFreshAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  accountClient: {
+   async getWalletSnapshot() {
+    return { supported: true, fetchedAt: '2026-12-15T17:00:00.000Z', expiringCredits: [{ entitlementId: 'uc-1', amountCents: 1500 }] };
+   },
+   async getOrderHistory() {
+    return { supported: true, fetchedAt: FRESH_ISO, orders: 'not-an-array' };
+   },
+   async getMembershipStatus() {
+    return { supported: true, fetchedAt: STALE_ISO, active: true, fundedBy: 'statement_credit', billedAmountCents: 999 };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const rMixed = await mixedFreshAdapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'uc-1', amountCents: 1500 }),
+   makeEntitlement({ id: 'mem-1', kind: BENEFIT_KINDS.MEMBERSHIP_CREDIT, amountCents: 999 })
+  ]
+ });
+ const mixedById = Object.fromEntries(rMixed.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(rMixed.sourceFreshness.directApi.capabilities.orderHistory.state, 'error');
+ assert.equal(mixedById['uc-1'].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
+ assert.equal(mixedById['uc-1'].evidence[0].occurredAt, '2026-12-15T17:00:00.000Z');
+ assert.equal(mixedById['mem-1'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.equal(mixedById['mem-1'].pendingChargeCents, 0);
+ assert.ok(mixedById['mem-1'].reasons.includes('stale_direct_api'));
+
+ // Invalid direct wallet payload still retains valid order history & membership
+ const badWalletAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  accountClient: {
+   async getWalletSnapshot() { return null; },
+   async getOrderHistory() {
+    return { supported: true, fetchedAt: FRESH_ISO, orders: [{ id: 'o1', type: 'eats_order', occurredAt: '2026-12-10T12:00:00.000Z', totalCents: 1500, uberCashCents: 1500, cardChargedCents: 0 }] };
+   },
+   async getMembershipStatus() {
+    return { supported: true, fetchedAt: '2026-12-15T15:00:00.000Z', active: true, fundedBy: 'statement_credit', billedAmountCents: 999 };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const rBadWallet = await badWalletAdapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'uc-1', amountCents: 1500 }),
+   makeEntitlement({ id: 'mem-1', kind: BENEFIT_KINDS.MEMBERSHIP_CREDIT, amountCents: 999 })
+  ]
+ });
+ const bwById = Object.fromEntries(rBadWallet.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(bwById['uc-1'].status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+ assert.ok(bwById['uc-1'].reasons.includes('direct_api_invalid_direct_payload'));
+ assert.equal(bwById['mem-1'].pendingChargeCents, 999);
+ assert.equal(bwById['mem-1'].evidence[0].occurredAt, '2026-12-15T15:00:00.000Z');
+});
+
+test('validates receipt/statement array shapes and clears completeness on malformed records while preserving legitimate exclusions', async () => {
+ // Missing/non-array receipts fails as invalid_receipt_payload
+ const badReceiptShape = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  receiptSource: { async listReceipts() { return { syncedAt: FRESH_ISO, complete: true, receipts: 'bad' }; } },
+  now: () => NOW_MS
+ });
+ const rBadRcpt = await badReceiptShape.reconcile(OWNER, { entitlements: [makeEntitlement()] });
+ assert.equal(rBadRcpt.sourceFreshness.emailReceipts.state, 'error');
+ assert.equal(rBadRcpt.entitlements[0].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(rBadRcpt.entitlements[0].reasons.includes('receipt_source_invalid_receipt_payload'));
+
+ // Missing/non-array statement fields fail on both inline statementSync and statementSource
+ const cleanReceipts = { async listReceipts() { return { syncedAt: FRESH_ISO, complete: true, receipts: [] }; } };
+ const stmtShapeAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  receiptSource: cleanReceipts,
+  statementSource: { async listTransactions() { return { syncedAt: FRESH_ISO, complete: true, charges: [] }; } },
+  now: () => NOW_MS
+ });
+ const rBadStmtSource = await stmtShapeAdapter.reconcile(OWNER, {
+  entitlements: [makeEntitlement({ id: 's1', kind: BENEFIT_KINDS.STATEMENT_CREDIT })]
+ });
+ assert.equal(rBadStmtSource.sourceFreshness.statementSync.state, 'error');
+ assert.equal(rBadStmtSource.entitlements[0].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(rBadStmtSource.entitlements[0].reasons.includes('statement_source_invalid_statement_payload'));
+
+ const rBadStmtInline = await stmtShapeAdapter.reconcile(OWNER, {
+  entitlements: [makeEntitlement({ id: 's1', kind: BENEFIT_KINDS.STATEMENT_CREDIT })],
+  statementSync: { syncedAt: FRESH_ISO, complete: true, charges: 'bad', statementCredits: [] }
+ });
+ assert.equal(rBadStmtInline.sourceFreshness.statementSync.state, 'error');
+ assert.equal(rBadStmtInline.entitlements[0].status, BENEFIT_STATUSES.UNVERIFIED);
+
+ // Malformed receipt record clears complete -> UNVERIFIED (not LIKELY_UNUSED)
+ const malformedReceiptAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  receiptSource: {
+   async listReceipts() {
+    return { syncedAt: FRESH_ISO, complete: true, receipts: [{ id: 'bad', type: 'ride', occurredAt: 'not-a-date', totalCents: 100 }] };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const rMalRcpt = await malformedReceiptAdapter.reconcile(OWNER, { entitlements: [makeEntitlement()] });
+ assert.equal(rMalRcpt.entitlements[0].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(rMalRcpt.entitlements[0].reasons.includes('receipt_source_malformed_records'));
+
+ // Malformed statement record clears complete -> UNVERIFIED (not LIKELY_UNUSED)
+ const rMalStmt = await stmtShapeAdapter.reconcile(OWNER, {
+  entitlements: [makeEntitlement({ id: 's1', kind: BENEFIT_KINDS.STATEMENT_CREDIT })],
+  statementSync: {
+   syncedAt: FRESH_ISO,
+   complete: true,
+   charges: [{ product: 'lyft', postedAt: '2026-12-08T12:00:00.000Z', amountCents: 1000 }],
+   statementCredits: []
+  }
+ });
+ assert.equal(rMalStmt.entitlements[0].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(rMalStmt.entitlements[0].reasons.includes('statement_source_malformed_records'));
+});
+
+test('reserves explicit manual shares independent of ordering and carries post-snapshot debit overflow across entitlements', async () => {
+ // Explicit balance on later-expiring a must reserve from pool before earlier-expiring b
+ const reserveAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  manualConfirmations: {
+   async getLatest() {
+    return {
+     confirmationId: 'm-res',
+     confirmedAt: FRESH_ISO,
+     uberCashBalanceCents: 1500,
+     expiringCreditCents: 1500,
+     entitlementBalances: { a: 1500 }
+    };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const rOrder = await reserveAdapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'b', amountCents: 1500, expiresAt: '2026-12-20T23:59:59.000Z' }),
+   makeEntitlement({ id: 'a', amountCents: 1500, expiresAt: '2026-12-31T23:59:59.000Z' })
+  ]
+ });
+ const orderById = Object.fromEntries(rOrder.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(orderById['a'].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
+ assert.equal(orderById['b'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(orderById['b'].reasons.includes('manual_balance_ambiguous'));
+
+ // Post-manual receipt on reserved a must not double-deduct from b's residual pool
+ const conserveAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  receiptSource: {
+   async listReceipts() {
+    return {
+     syncedAt: FRESH_ISO,
+     complete: false,
+     receipts: [
+      { id: 'r-post-a', type: 'eats_order', occurredAt: '2026-12-15T17:00:00.000Z', totalCents: 600, uberCashCents: 600, cardChargedCents: 0, entitlementId: 'a' }
+     ]
+    };
+   }
+  },
+  manualConfirmations: {
+   async getLatest() {
+    return {
+     confirmationId: 'm-cons',
+     confirmedAt: '2026-12-15T12:00:00.000Z',
+     uberCashBalanceCents: 1500,
+     expiringCreditCents: 1500,
+     entitlementBalances: { a: 1000, 'other-unlisted': 0 }
+    };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const rCons = await conserveAdapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'a', amountCents: 1500 }),
+   makeEntitlement({ id: 'b', amountCents: 500 })
+  ]
+ });
+ const consById = Object.fromEntries(rCons.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(consById['a'].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
+ assert.equal(consById['a'].remainingCents, 400);
+ assert.equal(consById['b'].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
+ assert.equal(consById['b'].remainingCents, 500);
+
+ // Post-snapshot untagged 600-cent debit carries 100-cent overflow from a (500 left) to pooled b (1500 left)
+ const overflowAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  receiptSource: {
+   async listReceipts() {
+    return {
+     syncedAt: FRESH_ISO,
+     complete: false,
+     receipts: [
+      { id: 'r-overflow', type: 'ride', occurredAt: '2026-12-15T17:00:00.000Z', totalCents: 600, uberCashCents: 600, cardChargedCents: 0 }
+     ]
+    };
+   }
+  },
+  manualConfirmations: {
+   async getLatest() {
+    return {
+     confirmationId: 'm-ovf',
+     confirmedAt: '2026-12-15T12:00:00.000Z',
+     uberCashBalanceCents: 2000,
+     expiringCreditCents: 2000,
+     entitlementBalances: { a: 500 }
+    };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const rOvf = await overflowAdapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'a', amountCents: 1500, expiresAt: '2026-12-20T23:59:59.000Z' }),
+   makeEntitlement({ id: 'b', amountCents: 1500, expiresAt: '2026-12-31T23:59:59.000Z' })
+  ]
+ });
+ const ovfById = Object.fromEntries(rOvf.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(ovfById['a'].status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+ assert.equal(ovfById['a'].remainingCents, 0);
+ assert.equal(ovfById['b'].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
+ assert.equal(ovfById['b'].remainingCents, 1400);
+ assert.equal(ovfById['b'].redeemedCents, 100);
+});
+
+test('enforces currency and grant-period provenance on direct wallet and manual snapshots', async () => {
+ const directProvAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  accountClient: {
+   async getWalletSnapshot() {
+    return {
+     supported: true,
+     fetchedAt: '2026-12-15T12:00:00.000Z',
+     currency: 'USD',
+     expiringCredits: [
+      { amountCents: 1500, currency: 'USD', periodStart: '2026-12-01T00:00:00.000Z', expiresAt: '2026-12-31T23:59:59.000Z' },
+      { entitlementId: 'uc-jan', amountCents: 0, currency: 'USD' },
+      { entitlementId: 'uc-nov', amountCents: 1500, currency: 'USD' },
+      { amountCents: 500, currency: 'USD', expiresAt: 'not-a-date' }
+     ]
+    };
+   }
+  },
+  receiptSource: {
+   async listReceipts() {
+    return {
+     syncedAt: FRESH_ISO,
+     complete: false,
+     receipts: [
+      // Post-snapshot CAD debit must NOT reduce USD direct pool
+      { id: 'r-cad', type: 'ride', occurredAt: '2026-12-15T16:00:00.000Z', totalCents: 1500, uberCashCents: 1500, cardChargedCents: 0, currency: 'CAD', entitlementId: 'other-cad' }
+     ]
+    };
+   }
+  },
+  now: () => NOW_MS
+ });
+ const rDirect = await directProvAdapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'uc-dec-usd', amountCents: 1500, currency: 'USD' }),
+   makeEntitlement({ id: 'uc-dec-cad', amountCents: 1500, currency: 'CAD' }),
+   makeEntitlement({ id: 'uc-nov', amountCents: 1500, periodStart: '2026-11-01T00:00:00.000Z', expiresAt: '2026-11-30T23:59:59.000Z' }),
+   makeEntitlement({ id: 'uc-jan', amountCents: 1500, periodStart: '2027-01-01T00:00:00.000Z', expiresAt: '2027-01-31T23:59:59.000Z' })
+  ]
+ });
+ const dById = Object.fromEntries(rDirect.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(dById['uc-dec-usd'].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
+ assert.equal(dById['uc-dec-cad'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(dById['uc-dec-cad'].reasons.includes('direct_wallet_currency_mismatch'));
+ assert.equal(dById['uc-nov'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(dById['uc-nov'].reasons.includes('direct_wallet_period_mismatch'));
+ assert.equal(dById['uc-jan'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(dById['uc-jan'].reasons.includes('direct_wallet_snapshot_before_period'));
+
+ // Manual pre-period zero snapshot must NOT mark upcoming January entitlement redeemed
+ let manualSnap = {
+  confirmationId: 'm-zero',
+  confirmedAt: FRESH_ISO,
+  currency: 'USD',
+  uberCashBalanceCents: 0,
+  expiringCreditCents: 0
+ };
+ const manualProvAdapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  manualConfirmations: { async getLatest() { return manualSnap; } },
+  now: () => NOW_MS
+ });
+ const rJanZero = await manualProvAdapter.reconcile(OWNER, {
+  entitlements: [makeEntitlement({ id: 'uc-jan', periodStart: '2027-01-01T00:00:00.000Z', expiresAt: '2027-01-31T23:59:59.000Z' })]
+ });
+ assert.equal(rJanZero.entitlements[0].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(rJanZero.entitlements[0].reasons.includes('manual_snapshot_before_period'));
+
+ // Manual currency mismatch, expired period mismatch, and mismatched expiresAt
+ manualSnap = {
+  confirmationId: 'm-cur',
+  confirmedAt: FRESH_ISO,
+  currency: 'USD',
+  expiresAt: '2027-01-31T23:59:59.000Z',
+  uberCashBalanceCents: 1500,
+  expiringCreditCents: 1500,
+  confirmedRedeemedEntitlementIds: ['stmt-cad'],
+  confirmedUnusedEntitlementIds: ['uc-cad', 'uc-nov-unused'],
+  entitlementBalances: { 'uc-nov-exp': 500 }
+ };
+ const rManualScope = await manualProvAdapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'uc-cad', currency: 'CAD' }),
+   makeEntitlement({ id: 'stmt-cad', kind: BENEFIT_KINDS.STATEMENT_CREDIT, currency: 'CAD' }),
+   makeEntitlement({ id: 'uc-nov-exp', periodStart: '2026-11-01T00:00:00.000Z', expiresAt: '2026-11-30T23:59:59.000Z' }),
+   makeEntitlement({ id: 'uc-nov-unused', periodStart: '2026-11-01T00:00:00.000Z', expiresAt: '2026-11-30T23:59:59.000Z' }),
+   makeEntitlement({ id: 'uc-dec-exp-mismatch', amountCents: 1500 })
+  ]
+ });
+ const mById = Object.fromEntries(rManualScope.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(mById['uc-cad'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(mById['uc-cad'].reasons.includes('manual_currency_mismatch'));
+ assert.equal(mById['stmt-cad'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(mById['stmt-cad'].reasons.includes('manual_currency_mismatch'));
+ assert.equal(mById['uc-nov-exp'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(mById['uc-nov-exp'].reasons.includes('manual_period_mismatch'));
+ assert.equal(mById['uc-nov-unused'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(mById['uc-nov-unused'].reasons.includes('manual_period_mismatch'));
+ assert.equal(mById['uc-dec-exp-mismatch'].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.ok(mById['uc-dec-exp-mismatch'].reasons.includes('manual_period_mismatch'));
+});
+
+test('honors manual redemption precedence and numeric manual balances on statement and membership credits', async () => {
+ let snap = {
+  confirmationId: 'm-stmt-1',
+  confirmedAt: '2026-12-15T12:00:00.000Z',
+  currency: 'USD',
+  uberCashBalanceCents: 0,
+  expiringCreditCents: 0,
+  confirmedRedeemedEntitlementIds: ['stmt-override', 'mem-override'],
+  entitlementBalances: { 'stmt-num': 400, 'stmt-zero': 0 }
+ };
+ const adapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  accountClient: {
+   async getMembershipStatus() {
+    return { supported: true, fetchedAt: FRESH_ISO, active: true, fundedBy: 'statement_credit', billedAmountCents: 999 };
+   }
+  },
+  manualConfirmations: { async getLatest() { return snap; } },
+  now: () => NOW_MS
+ });
+
+ const r1 = await adapter.reconcile(OWNER, {
+  entitlements: [
+   makeEntitlement({ id: 'stmt-override', kind: BENEFIT_KINDS.STATEMENT_CREDIT, amountCents: 1000, cardSlotId: 'slot-1' }),
+   makeEntitlement({ id: 'mem-override', kind: BENEFIT_KINDS.MEMBERSHIP_CREDIT, amountCents: 999, cardSlotId: 'slot-2' }),
+   makeEntitlement({ id: 'stmt-num', kind: BENEFIT_KINDS.STATEMENT_CREDIT, amountCents: 1000, cardSlotId: 'slot-3' }),
+   makeEntitlement({ id: 'stmt-zero', kind: BENEFIT_KINDS.STATEMENT_CREDIT, amountCents: 1000, cardSlotId: 'slot-4' })
+  ],
+  statementSync: {
+   syncedAt: FRESH_ISO,
+   complete: false,
+   charges: [
+    { id: 'chg-ovr', merchant: 'UBER EATS', postedAt: '2026-12-10T10:00:00.000Z', amountCents: 1000, cardSlotId: 'slot-1' }
+   ],
+   statementCredits: [
+    // Post-manual 150-cent statement credit lowers stmt-num remaining from 400 -> 250
+    { id: 'crd-post-manual', merchant: 'UBER EATS CREDIT', postedAt: '2026-12-15T16:00:00.000Z', amountCents: 150, cardSlotId: 'slot-3' }
+   ]
+  }
+ });
+ const b1 = Object.fromEntries(r1.entitlements.map(e => [e.entitlementId, e]));
+ assert.equal(b1['stmt-override'].status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+ assert.equal(b1['stmt-override'].pendingChargeCents, 0);
+ assert.equal(b1['stmt-override'].redeemedCents, 1000);
+ assert.equal(b1['mem-override'].status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+ assert.equal(b1['mem-override'].pendingChargeCents, 0);
+ assert.equal(b1['stmt-num'].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
+ assert.equal(b1['stmt-num'].remainingCents, 250);
+ assert.equal(b1['stmt-num'].redeemedCents, 750);
+ assert.equal(b1['stmt-num'].partialRedemption, true);
+ assert.equal(b1['stmt-num'].fundingBreakdown.statementCreditRedeemedCents, 750);
+ assert.equal(b1['stmt-zero'].status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+ assert.equal(b1['stmt-zero'].remainingCents, 0);
+
+ // Post-manual 400-cent credit exhausts stmt-num -> VERIFIED_REDEEMED
+ const r2 = await adapter.reconcile(OWNER, {
+  entitlements: [makeEntitlement({ id: 'stmt-num', kind: BENEFIT_KINDS.STATEMENT_CREDIT, amountCents: 1000, cardSlotId: 'slot-3' })],
+  statementSync: {
+   syncedAt: FRESH_ISO,
+   complete: false,
+   charges: [],
+   statementCredits: [
+    { id: 'crd-post-full', merchant: 'UBER EATS CREDIT', postedAt: '2026-12-15T16:00:00.000Z', amountCents: 400, cardSlotId: 'slot-3' }
+   ]
+  }
+ });
+ assert.equal(r2.entitlements[0].status, BENEFIT_STATUSES.VERIFIED_REDEEMED);
+ assert.equal(r2.entitlements[0].remainingCents, 0);
+ assert.equal(r2.entitlements[0].redeemedCents, 1000);
+ assert.equal(r2.summary.currency, 'USD');
+ assert.equal(r2.summary.totalRedeemedCents, 1000);
+ assert.deepEqual(r2.summary.totalsByCurrency, { USD: { remainingCents: 0, redeemedCents: 1000 } });
 });

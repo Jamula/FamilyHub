@@ -38,13 +38,14 @@ The adapter separates three distinct benefit mechanics so they are never conflat
    - When a qualifying card charge has posted without a statement credit yet, the entitlement remains `unverified` with `charge_posted_credit_pending` and surfaces `pendingChargeCents` so the owner is not prompted to spend again.
 3. **`membership_credit`**: Uber One membership benefit (defaults to `settlementKind: 'statement_credit'`, or `'uber_cash_credit'` when voucher/wallet settled). Tracked separately from general Uber Cash wallet credits.
 
-Each ride or order record is classified into one of four funding types:
+Each ride or order record is classified into one of five funding types:
 - `fully_wallet_funded`: `uberCashCents > 0` and `cardChargedCents === 0` (`cardChargeExpected: false`)
 - `partially_wallet_funded`: `uberCashCents > 0` and `cardChargedCents > 0` (`cardChargeExpected: true`)
 - `card_funded`: `uberCashCents === 0` and `cardChargedCents > 0` (`cardChargeExpected: true`)
-- `promo_or_zero`: `uberCashCents === 0` and `cardChargedCents === 0` (`cardChargeExpected: false`)
+- `promo_or_zero`: `totalCents === 0` or `promoCents >= totalCents` (`cardChargeExpected: false`)
+- `unverified_funding`: `totalCents > 0` with `uberCashCents === 0`, `cardChargedCents === 0`, and `promoCents < totalCents` (`cardChargeExpected: null`); prevents a receipt sync from asserting `likely_unused`.
 
-Refunded or cancelled receipts/orders and reversed statement credits are excluded from redemption totals.
+Credit grants, pending statement entries, and future-dated records beyond clock-skew tolerance are excluded from redemption allocation. Terminal refund, cancellation, and reversal updates resolve against transaction identity across sources before allocation. Pooled Uber Cash debits ignore charged card slots, while card-specific statement evidence requires a matching card slot or explicit entitlement identity; post-expiry statement credits may still redeem an explicitly linked entitlement or a qualifying in-period charge.
 
 ---
 
@@ -53,15 +54,17 @@ Refunded or cancelled receipts/orders and reversed statement credits are exclude
 Every reconciled entitlement reports one of four labels aligned with [#106](https://github.com/Jamula/FamilyHub/issues/106):
 
 - **`verified_redeemed`**: Direct authoritative proof that the full entitlement was redeemed within its active period (verified Uber/Uber Eats receipt showing Uber Cash applied—including fully wallet-funded `$0` card-charge orders—supported API wallet debit, verified posted statement credit, or explicit owner manual confirmation of redemption).
-- **`verified_unused`**: Fresh, authoritative confirmation that remaining unspent balance exists (supported direct API wallet snapshot within freshness window, or fresh owner manual balance confirmation not superseded by newer Uber Cash receipts).
-- **`likely_unused`**: Fresh, non-authoritative corroborating signal suggesting remaining balance (for `uber_cash_credit`: fresh, complete authorized email receipt sync covering the period without full consumption; for `statement_credit`: both fresh complete statement sync and fresh complete authorized email receipt sync showing no qualifying charge or credit).
+- **`verified_unused`**: Fresh, authoritative confirmation that remaining unspent balance exists for the entitlement's currency and active grant period (identified expiring grants from a supported direct API wallet snapshot, or fresh owner manual grant/entitlement confirmation not superseded by newer Uber Cash receipts). Total wallet balance (`uberCashBalanceCents`) is informational only and does not prove expiring card grants exist. Explicit per-entitlement confirmations reserve their share before allocating any residual expiring pool, and post-snapshot debits are capped by confirmed remaining balances with excess carried to the next eligible entitlement.
+- **`likely_unused`**: Fresh, non-authoritative corroborating signal suggesting remaining balance (for `uber_cash_credit`: fresh, complete authorized email receipt sync covering the period without full consumption or unverified-funding orders; for `statement_credit`: both fresh complete statement sync and fresh complete authorized email receipt sync showing no qualifying charge, credit, or unverified-funding order).
 - **`unverified`**: Default whenever direct API access is unsupported without fresh corroborating fallback, source data is stale or errored, authorization fails for a source, a qualifying charge is still awaiting issuer credit, or **only absent credit-card charges are observed**.
+
+Multi-currency reconciliations report monetary totals grouped by currency under `summary.totalsByCurrency`; `summary.currency`, `summary.totalRemainingCents`, and `summary.totalRedeemedCents` are populated only for single-currency (or empty) reconciliations and `null` when multiple currencies are present.
 
 ### Non-Inference Invariant
 **Absent credit-card charges alone NEVER produce `verified_unused` or `likely_unused`.** Because fully wallet-funded rides and Uber Eats orders create zero card activity, an empty card statement without fresh wallet/manual/receipt corroboration always evaluates to `unverified` with reason `absent_card_charge_not_proof_of_unused`.
 
 ### Source Freshness
-Every reconciliation output includes `sourceFreshness` timestamps (`observedAt`, `ageMs`, and `state`: `fresh | stale | unavailable | unsupported | error`) for `directApi`, `emailReceipts`, `statementSync`, and `manualConfirmation`. Snapshots older than `freshnessWindowMs` (default 24 hours) or with invalid/future timestamps beyond clock-skew tolerance degrade to `stale` and cannot assert `verified_unused` or `likely_unused`.
+Every reconciliation output includes `sourceFreshness` timestamps (`observedAt`, `ageMs`, and `state`: `fresh | stale | unavailable | unsupported | error`) for `directApi`, `emailReceipts`, `statementSync`, and `manualConfirmation`. Direct API capabilities (`wallet`, `orderHistory`, `membership`) isolate failures/timeouts and evaluate freshness independently (surfaced under `sourceFreshness.directApi.capabilities`), so an error or stale/missing timestamp on one capability never discards or masks another. Snapshots older than `freshnessWindowMs` (default 24 hours) or with invalid/future timestamps beyond clock-skew tolerance degrade to `stale` and cannot assert `verified_unused` or `likely_unused`. Missing/non-array receipt or statement payload fields fail as invalid payloads, and malformed records clear completeness so unreadable evidence cannot assert `likely_unused` (while legitimate exclusions such as credit grants, pending entries, refunded receipts, reversed entries, and non-Uber charges preserve completeness).
 
 ---
 
