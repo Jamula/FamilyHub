@@ -11,7 +11,7 @@ test('phase timing reports success and every subprocess failure before stopping 
   };
   if(result.status===0){await work();assert.equal(next,true);}
   else{
-   await assert.rejects(work,error=>error instanceof CommandFailure&&error.exitCode===(result.status??1));
+   await assert.rejects(work,error=>error instanceof CommandFailure && error.exitCode === (result.status ?? 1));
    assert.equal(next,false);
   }
   assert.deepEqual(logs,['[ci timing] validation: 1.25s']);
@@ -27,6 +27,6 @@ test('async validation rejection still emits phase timing and propagates the ori
 test('startup diagnostics distinguish missing executable and permission denied',()=>{
  for(const code of ['ENOENT','EACCES']){
   const cause=Object.assign(new Error('synthetic startup failure '+code),{code});
-  assert.throws(()=>runCommand('fixture',[],()=>({status:null,error:cause})),error=>error instanceof CommandFailure&&error.exitCode===1&&error.cause===cause&&error.message.includes(code)&&error.message.includes(cause.message));
+  assert.throws(()=>runCommand('fixture',[],()=>({status:null,error:cause})),error=>error instanceof CommandFailure && error.exitCode === 1 && error.cause === cause && error.message.includes(code) && error.message.includes(cause.message));
  }
 });
