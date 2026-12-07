@@ -60,6 +60,11 @@ const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 const UNSAFE_URI_OR_SECRET = /:\/\/|\b(?:data|blob|javascript|rtsp|rtsps|http|https|ws|wss|file|ftp):|\b(?:token|secret|password|credential|auth|cookie|api[_-]?key|sig(?:nature)?)\s*[:=]|\bBearer\s+/i;
 const THERMOSTAT_MODES = new Set(['HEAT', 'COOL', 'HEATCOOL', 'OFF']);
+const SETPOINT_REQUIRED_MODE = Object.freeze({
+  'thermostat.set_heat': 'HEAT',
+  'thermostat.set_cool': 'COOL',
+  'thermostat.set_range': 'HEATCOOL'
+});
 const ECO_MODES = new Set(['OFF', 'MANUAL_ECO']);
 const HVAC_STATUSES = new Set(['HEATING', 'COOLING', 'OFF']);
 const FAN_MODES = new Set(['ON', 'OFF']);
@@ -867,6 +872,14 @@ export function createHomeHubNestAdapter({
           return Object.freeze({ ok: false, code: 'unsupported_trait', error: 'Device does not support the requested thermostat mode' });
         }
       }
+      if (Object.hasOwn(SETPOINT_REQUIRED_MODE, command)) {
+        const ecoMode = device.traits.thermostat_eco?.mode;
+        const currentMode = device.traits.thermostat_mode?.mode;
+        if (ecoMode === 'MANUAL_ECO' || currentMode !== SETPOINT_REQUIRED_MODE[command]) {
+          await emitAudit({ operation: 'execute_control', outcome: 'denied', code: 'unsupported_trait', member, deviceId, room: device.room, command, requestId, provider: spec.provider });
+          return Object.freeze({ ok: false, code: 'unsupported_trait', error: 'Thermostat mode or Eco state does not allow this setpoint command' });
+        }
+      }
       let approved = false;
       if (approval !== undefined && approval !== null) {
         try {
@@ -889,8 +902,11 @@ export function createHomeHubNestAdapter({
 
       const fingerprint = JSON.stringify({ memberId: member.id, deviceId, command, params: normalizedParams });
       const auditBase = { operation: 'execute_control', member, deviceId, room: device.room, command, requestId, provider: spec.provider };
+      const isPreDispatchFailure = res =>
+        res?.ok === false &&
+        (res.code === 'cancelled' || res.code === 'device_offline' || res.code === 'provider_rejected');
 
-      const resolveLocalControl = () => {
+      const resolveLocalControl = ({ newlyClaimed = false } = {}) => {
         const localExisting = localControlReceipts.get(requestId);
         if (localExisting) {
           if (localExisting.fingerprint !== fingerprint) {
@@ -905,11 +921,29 @@ export function createHomeHubNestAdapter({
         const active = inFlightControls.get(requestId);
         if (active) {
           if (active.fingerprint !== fingerprint) {
-            return emitAudit({ ...auditBase, outcome: 'denied', code: 'idempotency_conflict' }).then(() =>
-              Object.freeze({ ok: false, code: 'idempotency_conflict', error: 'Request ID already in progress with different parameters' })
-            );
+            return (async () => {
+              if (newlyClaimed) {
+                const shared = await active.promise;
+                if (isPreDispatchFailure(shared)) {
+                  try {
+                    await backingStore.releaseControl(requestId, fingerprint);
+                  } catch {
+                    // Fail closed by leaving the claim intact if release fails.
+                  }
+                }
+              }
+              await emitAudit({ ...auditBase, outcome: 'denied', code: 'idempotency_conflict' });
+              return Object.freeze({ ok: false, code: 'idempotency_conflict', error: 'Request ID already in progress with different parameters' });
+            })();
           }
           return active.promise.then(async shared => {
+            if (newlyClaimed && isPreDispatchFailure(shared)) {
+              try {
+                await backingStore.releaseControl(requestId, fingerprint);
+              } catch {
+                // Fail closed by leaving the claim intact if release fails.
+              }
+            }
             await emitAudit({ ...auditBase, outcome: shared.ok ? 'allowed' : 'error', code: shared.code ?? 'ok', replayed: true });
             return Object.freeze({ ...shared, replayed: true });
           });
@@ -939,7 +973,7 @@ export function createHomeHubNestAdapter({
         return Object.freeze({ ok: false, code: 'storage_unavailable', error: 'Idempotency store unavailable' });
       }
 
-      const postClaimLocal = resolveLocalControl();
+      const postClaimLocal = resolveLocalControl({ newlyClaimed: claim?.status === 'claimed' });
       if (postClaimLocal) return postClaimLocal;
 
       if (!isObject(claim)) {

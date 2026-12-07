@@ -714,17 +714,58 @@ test('explicit approval is required for every control and valid bounded controls
     'approval_required'
   );
 
-  // All valid Nest control commands succeed with exact approval
-  const cases = [
-    ['thermostat.set_mode', { mode: 'HEATCOOL' }, 'req-ok-1'],
-    ['thermostat.set_heat', { heatCelsius: 20.54 }, 'req-ok-2'],
-    ['thermostat.set_cool', { coolCelsius: 24.5 }, 'req-ok-3'],
-    ['thermostat.set_range', { heatCelsius: 19, coolCelsius: 24 }, 'req-ok-4'],
-    ['thermostat.set_eco', { mode: 'MANUAL_ECO' }, 'req-ok-5'],
-    ['fan.set_timer', { timerMode: 'ON', durationSeconds: 900 }, 'req-ok-6'],
-    ['fan.set_timer', { timerMode: 'OFF' }, 'req-ok-7']
+  // Setpoint commands require compatible thermostat mode and non-MANUAL_ECO state
+  const badSetpoints = [
+    ['thermostat.set_cool', { coolCelsius: 24.5 }, 'HEAT', 'OFF'],
+    ['thermostat.set_range', { heatCelsius: 19, coolCelsius: 24 }, 'HEAT', 'OFF'],
+    ['thermostat.set_heat', { heatCelsius: 21 }, 'COOL', 'OFF'],
+    ['thermostat.set_heat', { heatCelsius: 21 }, 'HEAT', 'MANUAL_ECO'],
+    ['thermostat.set_cool', { coolCelsius: 24.5 }, 'COOL', 'MANUAL_ECO'],
+    ['thermostat.set_range', { heatCelsius: 19, coolCelsius: 24 }, 'HEATCOOL', 'MANUAL_ECO']
   ];
-  for (const [command, params, requestId] of cases) {
+  for (const [command, params, mode, eco] of badSetpoints) {
+    h.devices.set(
+      'nest-thermostat-living',
+      thermostatFixture({
+        traits: {
+          ...thermostatFixture().traits,
+          'sdm.devices.traits.ThermostatMode': { mode, availableModes: ['HEAT', 'COOL', 'HEATCOOL', 'OFF'] },
+          'sdm.devices.traits.ThermostatEco': { mode: eco, heatCelsius: 15, coolCelsius: 26 }
+        }
+      })
+    );
+    const denied = await h.adapter.executeControl('sess-owner', {
+      deviceId: 'nest-thermostat-living',
+      command,
+      params,
+      requestId: `req-bad-sp-${command}-${mode}-${eco}`,
+      approval: { approved: true, deviceId: 'nest-thermostat-living', command, requestId: `req-bad-sp-${command}-${mode}-${eco}` }
+    });
+    assert.equal(denied.ok, false, `expected ${command} in ${mode}/${eco} to fail`);
+    assert.equal(denied.code, 'unsupported_trait');
+  }
+  assert.equal(h.calls.execute, 0);
+
+  // All valid Nest control commands succeed with exact approval and compatible device mode
+  const cases = [
+    ['thermostat.set_mode', { mode: 'HEATCOOL' }, 'req-ok-1', 'HEAT'],
+    ['thermostat.set_heat', { heatCelsius: 20.54 }, 'req-ok-2', 'HEAT'],
+    ['thermostat.set_cool', { coolCelsius: 24.5 }, 'req-ok-3', 'COOL'],
+    ['thermostat.set_range', { heatCelsius: 19, coolCelsius: 24 }, 'req-ok-4', 'HEATCOOL'],
+    ['thermostat.set_eco', { mode: 'MANUAL_ECO' }, 'req-ok-5', 'HEAT'],
+    ['fan.set_timer', { timerMode: 'ON', durationSeconds: 900 }, 'req-ok-6', 'HEAT'],
+    ['fan.set_timer', { timerMode: 'OFF' }, 'req-ok-7', 'HEAT']
+  ];
+  for (const [command, params, requestId, mode] of cases) {
+    h.devices.set(
+      'nest-thermostat-living',
+      thermostatFixture({
+        traits: {
+          ...thermostatFixture().traits,
+          'sdm.devices.traits.ThermostatMode': { mode, availableModes: ['HEAT', 'COOL', 'HEATCOOL', 'OFF'] }
+        }
+      })
+    );
     const res = await h.adapter.executeControl('sess-owner', {
       deviceId: 'nest-thermostat-living',
       command,
@@ -1024,6 +1065,101 @@ test('atomic control claims prevent cross-adapter and delayed-lookup double disp
   assert.equal(retryAfterRelease.ok, true);
   assert.equal(retryAfterRelease.replayed, false);
   assert.equal(hRelease.calls.execute, 2);
+
+  // Delayed claimControl acquiring a new reservation while an earlier pre-dispatch failure is still auditing
+  // must release its new reservation after coalescing so subsequent retries do not stall in in_progress.
+  const asyncClaimStore = new Map();
+  let releaseFirstAudit;
+  const firstAuditGate = new Promise(resolve => {
+    releaseFirstAudit = resolve;
+  });
+  let markFirstAuditEntered;
+  const firstAuditEntered = new Promise(resolve => {
+    markFirstAuditEntered = resolve;
+  });
+  let releaseSecondClaim;
+  const secondClaimGate = new Promise(resolve => {
+    releaseSecondClaim = resolve;
+  });
+  let markSecondClaimEntered;
+  const secondClaimEntered = new Promise(resolve => {
+    markSecondClaimEntered = resolve;
+  });
+  let claimCallNum = 0;
+  let strandExecCalls = 0;
+  let strandFailPreDispatch = true;
+  const hStrand = createHarness({
+    provider: {
+      async executeCommand() {
+        strandExecCalls++;
+        if (strandFailPreDispatch) {
+          throw Object.assign(Error('pre-dispatch reject'), { executed: false, retryable: false });
+        }
+        return { ok: true };
+      }
+    },
+    options: {
+      audit: async rec => {
+        if (rec.operation === 'execute_control' && rec.code === 'provider_rejected' && !rec.replayed) {
+          markFirstAuditEntered();
+          await firstAuditGate;
+        }
+      },
+      store: {
+        async claimControl(id, fp) {
+          claimCallNum++;
+          if (claimCallNum === 2) {
+            markSecondClaimEntered();
+            await secondClaimGate;
+          }
+          const existing = asyncClaimStore.get(id);
+          if (existing) {
+            if (existing.fingerprint !== fp) return { status: 'conflict' };
+            if (existing.status === 'completed') return { status: 'completed', result: existing.result };
+            return { status: 'in_progress' };
+          }
+          asyncClaimStore.set(id, { status: 'in_progress', fingerprint: fp });
+          return { status: 'claimed' };
+        },
+        async setControl(id, entry) {
+          asyncClaimStore.set(id, { status: 'completed', fingerprint: entry.fingerprint, result: entry.result });
+        },
+        async releaseControl(id, fp) {
+          const existing = asyncClaimStore.get(id);
+          if (existing?.status === 'in_progress' && existing.fingerprint === fp) {
+            asyncClaimStore.delete(id);
+          }
+        },
+        consumeConsent: async () => true,
+        acceptEvent: async () => ({ status: 'accepted' })
+      }
+    }
+  });
+  const strandReq = {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_mode',
+    params: { mode: 'HEAT' },
+    requestId: 'req-strand-race',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId: 'req-strand-race' }
+  };
+  const strandCall1 = hStrand.adapter.executeControl('sess-owner', strandReq);
+  const strandCall2 = hStrand.adapter.executeControl('sess-owner', strandReq);
+  await Promise.all([firstAuditEntered, secondClaimEntered]);
+  // Call 1 has released its claim and is paused in audit (still in inFlightControls).
+  // Now let Call 2 acquire a fresh claim from asyncClaimStore and coalesce onto Call 1!
+  releaseSecondClaim();
+  await Promise.resolve();
+  releaseFirstAudit();
+  const [strandRes1, strandRes2] = await Promise.all([strandCall1, strandCall2]);
+  assert.equal(strandRes1.code, 'provider_rejected');
+  assert.equal(strandRes2.code, 'provider_rejected');
+  assert.equal(strandRes2.replayed, true);
+  assert.equal(asyncClaimStore.has('req-strand-race'), false);
+  // Subsequent retry must succeed rather than getting stuck in in_progress!
+  strandFailPreDispatch = false;
+  const strandCall3 = await hStrand.adapter.executeControl('sess-owner', strandReq);
+  assert.equal(strandCall3.ok, true);
+  assert.equal(strandExecCalls, 2);
 
   // Failing releaseControl on pre-dispatch cancel/reject still returns safe error
   const releaseAbort = new AbortController();
