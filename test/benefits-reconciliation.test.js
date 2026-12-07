@@ -293,7 +293,7 @@ test('partial statement credits track remaining balance, accumulate multiple cre
   // Single partial credit ($12 of $20).
   const singlePartial = await engine.reconcile(
     {
-      asOf: '2026-01-15T12:00:00.000Z',
+      asOf: '2026-01-20T12:00:00.000Z',
       benefits: [baseBenefit],
       transactions: [
         { id: 'c1', type: 'charge', status: 'posted', accountId: 'acct-gold-1', amountCents: 1200, merchant: 'BistroBox', postedAt: '2026-01-04T10:00:00.000Z' },
@@ -929,4 +929,709 @@ test('concurrent reconciliations remain isolated, deterministic, and deeply froz
   assert.throws(() => {
     resA.results[0].status = 'tampered';
   }, TypeError);
+});
+
+function freshSources(syncedAt, coverageStart = '2026-01-01T00:00:00.000Z') {
+  return {
+    transactions: { available: true, syncedAt, coverageStart, complete: true },
+    emailReceipts: { available: true, syncedAt, coverageStart, complete: true }
+  };
+}
+
+test('out-of-range numeric timestamps fail cleanly without throwing RangeError', async () => {
+  const engine = createEngine();
+  const benefit = {
+    id: 'b-ts',
+    accountId: 'acct-1',
+    cadence: 'monthly',
+    entitlementCents: 1500,
+    merchants: ['streamco']
+  };
+
+  for (const badTs of [1e100, -1e100, 8_640_000_000_000_001, -8_640_000_000_000_001]) {
+    const asOfRes = await engine.reconcile({ asOf: badTs, benefits: [benefit] }, OWNER_CTX);
+    assert.equal(asOfRes.ok, false);
+    assert.equal(asOfRes.status, 'invalid_input');
+
+    const winRes = await engine.reconcile(
+      { asOf: '2026-01-20T12:00:00.000Z', windowDate: badTs, benefits: [benefit] },
+      OWNER_CTX
+    );
+    assert.equal(winRes.ok, false);
+    assert.equal(winRes.status, 'invalid_input');
+  }
+
+  const deduped = deduplicateTransactions([
+    { id: 'tx-huge', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: 1e100 }
+  ]);
+  assert.equal(deduped.posted.length, 0);
+  assert.equal(deduped.rejected.length, 1);
+  assert.equal(deduped.rejected[0].reason, 'malformed_transaction');
+
+  const recRes = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefit],
+      transactions: [
+        { id: 'tx-huge', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: 1e100 }
+      ],
+      receipts: [
+        { id: 'r-huge', merchant: 'StreamCo', amountCents: 1500, receivedAt: 1e100 }
+      ],
+      providerStatuses: [
+        { benefitId: 'b-ts', accountId: 'acct-1', state: 'unused', authoritative: true, observedAt: 1e100 }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(recRes.ok, true);
+  assert.equal(recRes.diagnostics.rejectedTransactionCount, 1);
+  assert.equal(recRes.diagnostics.rejectedReceiptCount, 1);
+  assert.equal(recRes.diagnostics.rejectedProviderStatusCount, 1);
+
+  assert.equal(resolveBenefitWindow({ cadence: 'monthly' }, 8_640_000_000_000_001), null);
+  assert.equal(resolveBenefitWindow({ cadence: 'monthly' }, 8_640_000_000_000_000), null);
+});
+
+test('duplicate transaction and receipt IDs with differing matching fields are rejected as conflicts', async () => {
+  const base = {
+    id: 'tx-dup-1',
+    type: 'charge',
+    status: 'posted',
+    accountId: 'acct-1',
+    amountCents: 1500,
+    merchant: 'StreamCo',
+    descriptor: 'STREAMCO MONTHLY',
+    benefitId: 'b-1',
+    pendingTransactionId: 'p-1',
+    authorizationCode: 'AUTH1',
+    linkedChargeId: null,
+    postedAt: '2026-01-10T10:00:00.000Z'
+  };
+
+  const identical = deduplicateTransactions([base, { ...base }]);
+  assert.equal(identical.posted.length, 1);
+  assert.deepEqual(identical.duplicateIds, ['tx-dup-1']);
+  assert.equal(identical.rejected.length, 0);
+
+  for (const override of [
+    { merchant: 'OtherMerchant' },
+    { descriptor: 'OTHER DESC' },
+    { benefitId: 'b-2' },
+    { pendingTransactionId: 'p-2' },
+    { authorizationCode: 'AUTH2' },
+    { linkedChargeId: 'c-99' }
+  ]) {
+    const out = deduplicateTransactions([base, { ...base, ...override }]);
+    assert.equal(out.posted.length, 1);
+    assert.equal(out.duplicateIds.length, 0);
+    assert.equal(out.rejected.length, 1);
+    assert.equal(out.rejected[0].id, 'tx-dup-1');
+    assert.equal(out.rejected[0].reason, 'duplicate_id_conflict');
+  }
+
+  const engine = createEngine();
+  const benefit = { id: 'b-rcpt', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 2000, merchants: ['rideapp'] };
+
+  const txConflict = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [{ id: 'b-1', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['streamco'] }],
+      transactions: [
+        { id: 'tx-c', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'Unrelated', postedAt: '2026-01-10T10:00:00.000Z' },
+        { id: 'tx-c', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-01-10T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(txConflict.diagnostics.rejectedTransactionCount, 1);
+  assert.equal(txConflict.results[0].freshness.transactions.status, SOURCE_FRESHNESS.INCOMPLETE);
+  assert.equal(txConflict.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+
+  const exactReceipt = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefit],
+      transactions: [],
+      receipts: [
+        { id: 'r-1', merchant: 'OtherShop', amountCents: 2000, paymentMethod: 'card', receivedAt: '2026-01-10T10:00:00.000Z' },
+        { id: 'r-1', merchant: 'OtherShop', amountCents: 2000, paymentMethod: 'card', receivedAt: '2026-01-10T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(exactReceipt.diagnostics.rejectedReceiptCount, 0);
+  assert.equal(exactReceipt.results[0].freshness.emailReceipts.status, SOURCE_FRESHNESS.FRESH);
+  assert.equal(exactReceipt.results[0].status, RECONCILIATION_STATUS.LIKELY_UNUSED);
+
+  const conflictReceipt = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefit],
+      transactions: [],
+      receipts: [
+        { id: 'r-1', merchant: 'OtherShop', amountCents: 2000, paymentMethod: 'card', receivedAt: '2026-01-10T10:00:00.000Z' },
+        { id: 'r-1', merchant: 'RideApp', amountCents: 2000, paymentMethod: 'wallet', receivedAt: '2026-01-10T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(conflictReceipt.diagnostics.rejectedReceiptCount, 1);
+  assert.equal(conflictReceipt.results[0].freshness.emailReceipts.status, SOURCE_FRESHNESS.INCOMPLETE);
+  assert.equal(conflictReceipt.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+});
+
+test('mutating input payload or principal during pending authorize cannot bypass authorization scope', async () => {
+  const authCalls = [];
+  const mutableBenefit = {
+    id: 'b-toctou',
+    accountId: 'acct-a',
+    cadence: 'monthly',
+    entitlementCents: 1500,
+    merchants: ['streamco']
+  };
+  const mutableTx = {
+    id: 'tx-toctou',
+    type: 'credit',
+    status: 'posted',
+    accountId: 'acct-a',
+    amountCents: 1500,
+    merchant: 'StreamCo',
+    postedAt: '2026-01-10T10:00:00.000Z'
+  };
+  const mutableAliases = { 'old-a': 'acct-a' };
+  const mutableSources = freshSources('2026-01-20T12:00:00.000Z');
+  const mutableInput = {
+    asOf: '2026-01-20T12:00:00.000Z',
+    benefits: [mutableBenefit],
+    transactions: [mutableTx],
+    receipts: [],
+    accountAliases: mutableAliases,
+    sources: mutableSources
+  };
+  const mutableContext = { principal: { id: 'member-a', role: 'member' } };
+
+  const engine = createEngine({
+    authorize: async (principal, scope) => {
+      authCalls.push({ principal, scope });
+      await Promise.resolve();
+      mutableBenefit.accountId = 'acct-b';
+      mutableTx.accountId = 'acct-b';
+      mutableAliases['old-a'] = 'acct-b';
+      mutableSources.transactions.complete = false;
+      mutableInput.benefits.push({
+        id: 'b-injected',
+        accountId: 'acct-b',
+        cadence: 'monthly',
+        entitlementCents: 5000,
+        merchants: ['evil']
+      });
+      mutableContext.principal.id = 'member-escalated';
+      mutableContext.principal.role = 'admin';
+      return scope.accountIds.every(id => id === 'acct-a') && principal?.id === 'member-a';
+    }
+  });
+
+  const res = await engine.reconcile(mutableInput, mutableContext);
+  assert.equal(res.ok, true);
+  assert.equal(res.results.length, 1);
+  assert.equal(res.results[0].accountId, 'acct-a');
+  assert.equal(res.results[0].status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+  assert.equal(res.results[0].freshness.transactions.status, SOURCE_FRESHNESS.FRESH);
+  assert.equal(authCalls.length, 2);
+  assert.equal(authCalls[0].principal.id, 'member-a');
+  assert.equal(authCalls[1].principal.id, 'member-a');
+  assert.deepEqual(authCalls[0].scope.accountIds, ['acct-a']);
+  assert.deepEqual(authCalls[1].scope.accountIds, ['acct-a']);
+  assert.equal(Object.isFrozen(mutableBenefit), false);
+  assert.equal(Object.isFrozen(mutableContext.principal), false);
+});
+
+test('future-dated transactions and receipts beyond maxFutureSkewMs are rejected and mark source incomplete', async () => {
+  const engine = createEngine();
+  const benefit = { id: 'b-future', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['streamco'] };
+
+  const futureCreditRes = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefit],
+      transactions: [
+        { id: 'cr-future', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-01-25T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(futureCreditRes.diagnostics.rejectedTransactionCount, 1);
+  assert.equal(futureCreditRes.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(futureCreditRes.results[0].verifiedRedeemedCents, 0);
+  assert.equal(futureCreditRes.results[0].freshness.transactions.status, SOURCE_FRESHNESS.INCOMPLETE);
+
+  const futureRefundRes = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefit],
+      transactions: [
+        { id: 'c-jan10', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-01-10T10:00:00.000Z' },
+        { id: 'rf-jan25', type: 'refund', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', linkedChargeId: 'c-jan10', postedAt: '2026-01-25T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(futureRefundRes.diagnostics.rejectedTransactionCount, 1);
+  assert.equal(futureRefundRes.results[0].reason, 'credit_pending_window');
+  assert.equal(futureRefundRes.results[0].unreimbursedChargeCents, 1500);
+
+  const futureReceiptRes = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefit],
+      transactions: [],
+      receipts: [
+        { id: 'rcpt-future', merchant: 'StreamCo', amountCents: 1500, paymentMethod: 'wallet', receivedAt: '2026-01-25T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(futureReceiptRes.diagnostics.rejectedReceiptCount, 1);
+  assert.equal(futureReceiptRes.results[0].evidence.walletReceipts.length, 0);
+  assert.equal(futureReceiptRes.results[0].freshness.emailReceipts.status, SOURCE_FRESHNESS.INCOMPLETE);
+  assert.equal(futureReceiptRes.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+
+  const withinSkewRes = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefit],
+      transactions: [
+        { id: 'cr-skew', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-01-20T12:04:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(withinSkewRes.diagnostics.rejectedTransactionCount, 0);
+  assert.equal(withinSkewRes.results[0].status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+});
+
+test('linked refunds require matching canonical account and non-preceding timestamp without heuristic fallback', async () => {
+  const engine = createEngine();
+  const benefitA = { id: 'b-acct-a', accountId: 'acct-a', cadence: 'monthly', entitlementCents: 2000, merchants: ['hotelco'] };
+
+  const crossAcctRes = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefitA],
+      transactions: [
+        { id: 'c-a', type: 'charge', status: 'posted', accountId: 'acct-a', amountCents: 2000, merchant: 'HotelCo', postedAt: '2026-01-10T10:00:00.000Z' },
+        { id: 'r-other', type: 'refund', status: 'posted', accountId: 'acct-other', amountCents: 2000, merchant: 'HotelCo', linkedChargeId: 'c-a', postedAt: '2026-01-12T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(crossAcctRes.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(crossAcctRes.results[0].reason, 'credit_pending_window');
+  assert.equal(crossAcctRes.results[0].unreimbursedChargeCents, 2000);
+
+  const preDateRes = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefitA],
+      transactions: [
+        { id: 'c-a', type: 'charge', status: 'posted', accountId: 'acct-a', amountCents: 2000, merchant: 'HotelCo', postedAt: '2026-01-10T10:00:00.000Z' },
+        { id: 'r-early', type: 'refund', status: 'posted', accountId: 'acct-a', amountCents: 2000, merchant: 'HotelCo', linkedChargeId: 'c-a', postedAt: '2026-01-09T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(preDateRes.results[0].unreimbursedChargeCents, 2000);
+
+  const aliasMatchRes = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      accountAliases: { 'acct-a-old': 'acct-a' },
+      benefits: [benefitA],
+      transactions: [
+        { id: 'c-a', type: 'charge', status: 'posted', accountId: 'acct-a', amountCents: 2000, merchant: 'HotelCo', postedAt: '2026-01-10T10:00:00.000Z' },
+        { id: 'r-alias', type: 'refund', status: 'posted', accountId: 'acct-a-old', amountCents: 2000, merchant: 'HotelCo', linkedChargeId: 'c-a', postedAt: '2026-01-12T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(aliasMatchRes.results[0].unreimbursedChargeCents, 0);
+  assert.equal(aliasMatchRes.results[0].status, RECONCILIATION_STATUS.LIKELY_UNUSED);
+});
+
+test('multi-window provider statuses retain earlier windows and restrict window-less observations to observedAt window', async () => {
+  const engine = createEngine({ now: () => Date.parse('2026-02-05T12:00:00.000Z') });
+  const benefit = { id: 'dining-monthly', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['bistro'] };
+
+  // Earlier-window observation is preserved alongside a newer-window observation.
+  const multiWin = await engine.reconcile(
+    {
+      asOf: '2026-02-05T12:00:00.000Z',
+      windowDate: '2026-01-15T00:00:00.000Z',
+      benefits: [benefit],
+      transactions: [],
+      providerStatuses: [
+        { benefitId: 'dining-monthly', accountId: 'acct-1', state: 'redeemed', redeemedCents: 1500, authoritative: true, windowKey: '2026-01', observedAt: '2026-02-05T10:00:00.000Z' },
+        { benefitId: 'dining-monthly', accountId: 'acct-1', state: 'unused', redeemedCents: 0, authoritative: true, windowKey: '2026-02', observedAt: '2026-02-05T11:00:00.000Z' }
+      ],
+      sources: { transactions: { available: true, syncedAt: '2026-02-05T11:30:00.000Z', coverageStart: '2026-01-01T00:00:00.000Z', complete: true } }
+    },
+    OWNER_CTX
+  );
+  assert.equal(multiWin.results[0].status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+  assert.equal(multiWin.results[0].reason, 'authoritative_provider_redeemed');
+
+  // Fresh Feb unused observation without windowKey must NOT mark January verified_unused.
+  const janNoKey = await engine.reconcile(
+    {
+      asOf: '2026-02-05T12:00:00.000Z',
+      windowDate: '2026-01-15T00:00:00.000Z',
+      benefits: [benefit],
+      transactions: [],
+      providerStatuses: [
+        { benefitId: 'dining-monthly', accountId: 'acct-1', state: 'unused', authoritative: true, observedAt: '2026-02-05T11:00:00.000Z' }
+      ],
+      sources: { transactions: { available: true, syncedAt: '2026-02-05T11:30:00.000Z', coverageStart: '2026-01-01T00:00:00.000Z', complete: true } }
+    },
+    OWNER_CTX
+  );
+  assert.equal(janNoKey.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(janNoKey.results[0].evidence.providerStatus, null);
+
+  // Explicit windowKey: '2026-01' IS accepted retrospectively alongside a newer window-less Feb record.
+  const janWithKey = await engine.reconcile(
+    {
+      asOf: '2026-02-05T12:00:00.000Z',
+      windowDate: '2026-01-15T00:00:00.000Z',
+      benefits: [benefit],
+      transactions: [],
+      providerStatuses: [
+        { benefitId: 'dining-monthly', accountId: 'acct-1', state: 'redeemed', authoritative: true, observedAt: '2026-02-05T11:30:00.000Z' },
+        { benefitId: 'dining-monthly', accountId: 'acct-1', state: 'unused', authoritative: true, observedAt: '2026-02-05T11:00:00.000Z', windowKey: '2026-01' }
+      ],
+      sources: { transactions: { available: true, syncedAt: '2026-02-05T11:30:00.000Z', coverageStart: '2026-01-01T00:00:00.000Z', complete: true } }
+    },
+    OWNER_CTX
+  );
+  assert.equal(janWithKey.results[0].status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+});
+
+test('explicit charge/credit ownership prevents merchant fallback theft and blocks contradictory or unresolved links', async () => {
+  const engine = createEngine();
+  const benefitA = { id: 'a-generic', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['sharedmart'] };
+  const benefitZ = { id: 'z-targeted', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['sharedmart'] };
+
+  const linkedToTargetedCharge = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefitA, benefitZ],
+      transactions: [
+        { id: 'c-z', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', benefitId: 'z-targeted', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'cr-z', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', linkedChargeId: 'c-z', postedAt: '2026-01-07T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(linkedToTargetedCharge.results[0].status, RECONCILIATION_STATUS.LIKELY_UNUSED);
+  assert.equal(linkedToTargetedCharge.results[0].verifiedRedeemedCents, 0);
+  assert.equal(linkedToTargetedCharge.results[1].status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+  assert.equal(linkedToTargetedCharge.results[1].verifiedRedeemedCents, 1500);
+
+  const creditTargetsCharge = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefitA, benefitZ],
+      transactions: [
+        { id: 'c-unattr', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'cr-z2', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', benefitId: 'z-targeted', linkedChargeId: 'c-unattr', postedAt: '2026-01-07T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(creditTargetsCharge.results[0].status, RECONCILIATION_STATUS.LIKELY_UNUSED);
+  assert.equal(creditTargetsCharge.results[1].status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+  assert.equal(creditTargetsCharge.results[1].evidence.postedCharges[0].id, 'c-unattr');
+
+  const contradictory = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefitA, benefitZ],
+      transactions: [
+        { id: 'c-contra', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', benefitId: 'a-generic', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'cr-contra', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', benefitId: 'z-targeted', linkedChargeId: 'c-contra', postedAt: '2026-01-07T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  for (const r of contradictory.results) {
+    assert.equal(r.status, RECONCILIATION_STATUS.UNVERIFIED);
+    assert.equal(r.reason, 'conflicting_evidence');
+    assert.equal(r.verifiedRedeemedCents, 0);
+    assert.equal(r.remainingCents, null);
+  }
+
+  const unresolvedAndCrossAcct = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [benefitA],
+      transactions: [
+        { id: 'c-other-acct', type: 'charge', status: 'posted', accountId: 'acct-2', amountCents: 1500, merchant: 'SharedMart', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'cr-missing', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', linkedChargeId: 'does-not-exist', postedAt: '2026-01-07T10:00:00.000Z' },
+        { id: 'cr-cross', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'SharedMart', linkedChargeId: 'c-other-acct', postedAt: '2026-01-08T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(unresolvedAndCrossAcct.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(unresolvedAndCrossAcct.results[0].verifiedRedeemedCents, 0);
+  assert.equal(unresolvedAndCrossAcct.results[0].remainingCents, null);
+});
+
+test('overlapping same-account entitlements keep all plausibly affected benefits unverified without double-counting', async () => {
+  const engine = createEngine();
+  const b1 = { id: 'uber-benefit-1', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['uber'] };
+  const b2 = { id: 'uber-benefit-2', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['uber'] };
+
+  const sharedCharge = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [b1, b2],
+      transactions: [
+        { id: 'c-uber-1', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'Uber', postedAt: '2026-01-12T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(sharedCharge.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(sharedCharge.results[0].unreimbursedChargeCents, 1500);
+  assert.equal(sharedCharge.results[1].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(sharedCharge.results[1].reason, 'ambiguous_shared_merchant_activity');
+  assert.equal(sharedCharge.results[1].unreimbursedChargeCents, 0);
+  assert.equal(sharedCharge.results[1].remainingCents, null);
+
+  const sharedReceipt = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [b1, b2],
+      transactions: [],
+      receipts: [
+        { id: 'rcpt-uber-shared', merchant: 'Uber', amountCents: 1500, paymentMethod: 'wallet', receivedAt: '2026-01-12T10:00:00.000Z' }
+      ],
+      providerStatuses: [
+        { benefitId: 'uber-benefit-2', accountId: 'acct-1', state: 'unused', authoritative: true, observedAt: '2026-01-20T11:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(sharedReceipt.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(sharedReceipt.results[0].supplementaryRedeemedCents, 1500);
+  assert.equal(sharedReceipt.results[1].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(sharedReceipt.results[1].supplementaryRedeemedCents, 0);
+  assert.equal(sharedReceipt.results[1].remainingCents, null);
+});
+
+test('cross-boundary delayed credits handle post-credit charges and ambiguous adjacent windows consistently', async () => {
+  const engine = createEngine({ creditGraceDays: 14 });
+  const benefit = { id: 'monthly-stream', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['streamco'] };
+  const sources = freshSources('2026-02-05T12:00:00.000Z');
+
+  // Jan 30 charge + Feb 2 credit + Feb 3 charge (after credit) -> belongs ONLY to January.
+  const txsAfterCredit = [
+    { id: 'c-jan30', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-01-30T15:00:00.000Z' },
+    { id: 'cr-feb02', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-02-02T09:00:00.000Z' },
+    { id: 'c-feb03', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-02-03T15:00:00.000Z' }
+  ];
+  const janA = await engine.reconcile(
+    { asOf: '2026-02-05T12:00:00.000Z', windowDate: '2026-01-31T00:00:00.000Z', benefits: [benefit], transactions: txsAfterCredit, sources },
+    OWNER_CTX
+  );
+  const febA = await engine.reconcile(
+    { asOf: '2026-02-05T12:00:00.000Z', benefits: [benefit], transactions: txsAfterCredit, sources },
+    OWNER_CTX
+  );
+  assert.equal(janA.results[0].status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+  assert.equal(janA.results[0].reason, 'posted_credit_reimbursed_cross_boundary');
+  assert.equal(febA.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(febA.results[0].reason, 'credit_pending_window');
+  assert.equal(febA.results[0].verifiedRedeemedCents, 0);
+
+  // Jan 30 charge + Feb 1 charge + Feb 2 unlinked credit -> ambiguous across both windows -> both unverified.
+  const txsAmbiguous = [
+    { id: 'c-jan30', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-01-30T15:00:00.000Z' },
+    { id: 'c-feb01', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-02-01T15:00:00.000Z' },
+    { id: 'cr-feb02', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-02-02T09:00:00.000Z' }
+  ];
+  const janB = await engine.reconcile(
+    { asOf: '2026-02-05T12:00:00.000Z', windowDate: '2026-01-31T00:00:00.000Z', benefits: [benefit], transactions: txsAmbiguous, sources },
+    OWNER_CTX
+  );
+  const febB = await engine.reconcile(
+    { asOf: '2026-02-05T12:00:00.000Z', benefits: [benefit], transactions: txsAmbiguous, sources },
+    OWNER_CTX
+  );
+  for (const view of [janB, febB]) {
+    assert.equal(view.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+    assert.equal(view.results[0].reason, 'ambiguous_cross_boundary_credit');
+    assert.equal(view.results[0].verifiedRedeemedCents, 0);
+    assert.equal(view.results[0].remainingCents, null);
+  }
+});
+
+test('per-charge grace tracking, authoritative provider reconciliation, and partial-credit remainder verification', async () => {
+  const engine = createEngine({ creditGraceDays: 10 });
+  const dining = { id: 'dining-monthly', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 2000, merchants: ['bistro'] };
+
+  // Reimbursed old charge (Jan 2) + recent uncovered charge (Jan 18) -> within 10-day grace on Jan 20.
+  const coveredOld = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [dining],
+      transactions: [
+        { id: 'c1', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1000, merchant: 'Bistro', postedAt: '2026-01-02T10:00:00.000Z' },
+        { id: 'cr1', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1000, merchant: 'Bistro', postedAt: '2026-01-03T10:00:00.000Z' },
+        { id: 'c2', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1000, merchant: 'Bistro', postedAt: '2026-01-18T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(coveredOld.results[0].reason, 'partial_credit_pending_window');
+
+  // Linked credit covers newer Jan 18 charge while older Jan 2 charge stays uncovered -> overdue.
+  const uncoveredOld = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [dining],
+      transactions: [
+        { id: 'c1', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1000, merchant: 'Bistro', postedAt: '2026-01-02T10:00:00.000Z' },
+        { id: 'c2', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1000, merchant: 'Bistro', postedAt: '2026-01-18T10:00:00.000Z' },
+        { id: 'cr2', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 1000, merchant: 'Bistro', linkedChargeId: 'c2', postedAt: '2026-01-19T10:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(uncoveredOld.results[0].reason, 'partial_credit_with_missing_credit');
+
+  // Authoritative provider totals reconcile with partial posted credits without double-counting.
+  const uber = { id: 'uber-monthly', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['uber'] };
+  const fullProvider = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [uber],
+      transactions: [
+        { id: 'c1', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Uber', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'cr1', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Uber', postedAt: '2026-01-06T10:00:00.000Z' },
+        { id: 'c2', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1000, merchant: 'Uber', postedAt: '2026-01-15T10:00:00.000Z' }
+      ],
+      providerStatuses: [
+        { benefitId: 'uber-monthly', accountId: 'acct-1', state: 'redeemed', authoritative: true, redeemedCents: 1500, observedAt: '2026-01-20T11:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(fullProvider.results[0].status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+  assert.equal(fullProvider.results[0].verifiedRedeemedCents, 1500);
+  assert.equal(fullProvider.results[0].remainingCents, 0);
+
+  const partialProvider = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [uber],
+      transactions: [
+        { id: 'c1', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Uber', postedAt: '2026-01-05T10:00:00.000Z' },
+        { id: 'cr1', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Uber', postedAt: '2026-01-06T10:00:00.000Z' }
+      ],
+      providerStatuses: [
+        { benefitId: 'uber-monthly', accountId: 'acct-1', state: 'partial', authoritative: true, redeemedCents: 1000, observedAt: '2026-01-20T11:00:00.000Z' }
+      ],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(partialProvider.results[0].status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+  assert.equal(partialProvider.results[0].verifiedRedeemedCents, 1000);
+  assert.equal(partialProvider.results[0].remainingCents, 500);
+
+  // Partial credit stays unverified with null remainingCents when wallet/unmatched receipts, stale feed, or wallet channel remain unresolved.
+  const cardBenefit = { id: 'dining-card', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['bistro'] };
+  const walletBenefit = { ...cardBenefit, id: 'dining-wallet', allowsWalletFunding: true };
+  const partialTxs = [
+    { id: 'c1', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', postedAt: '2026-01-05T10:00:00.000Z' },
+    { id: 'cr1', type: 'credit', status: 'posted', accountId: 'acct-1', amountCents: 500, merchant: 'Bistro', postedAt: '2026-01-06T10:00:00.000Z' }
+  ];
+
+  const withWalletReceipt = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [cardBenefit],
+      transactions: partialTxs,
+      receipts: [{ id: 'r-wallet', merchant: 'Bistro', amountCents: 800, paymentMethod: 'wallet', receivedAt: '2026-01-12T10:00:00.000Z' }],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(withWalletReceipt.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(withWalletReceipt.results[0].reason, 'partial_credit_with_wallet_receipt');
+  assert.equal(withWalletReceipt.results[0].verifiedRedeemedCents, 500);
+  assert.equal(withWalletReceipt.results[0].remainingCents, null);
+
+  const withStaleFeed = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [cardBenefit],
+      transactions: partialTxs,
+      sources: { transactions: { available: true, syncedAt: '2026-01-15T12:00:00.000Z', complete: true } }
+    },
+    OWNER_CTX
+  );
+  assert.equal(withStaleFeed.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(withStaleFeed.results[0].reason, 'partial_credit_stale_source_data');
+  assert.equal(withStaleFeed.results[0].verifiedRedeemedCents, 500);
+  assert.equal(withStaleFeed.results[0].remainingCents, null);
+
+  const withUnmatchedReceipt = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [cardBenefit],
+      transactions: partialTxs,
+      receipts: [{ id: 'r-unmatched', merchant: 'Bistro', amountCents: 1000, paymentMethod: 'card', receivedAt: '2026-01-19T10:00:00.000Z' }],
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(withUnmatchedReceipt.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(withUnmatchedReceipt.results[0].reason, 'partial_credit_with_unmatched_receipt');
+  assert.equal(withUnmatchedReceipt.results[0].remainingCents, null);
+
+  const walletChannelUnverified = await engine.reconcile(
+    {
+      asOf: '2026-01-20T12:00:00.000Z',
+      benefits: [walletBenefit],
+      transactions: partialTxs,
+      sources: FRESH_SOURCES
+    },
+    OWNER_CTX
+  );
+  assert.equal(walletChannelUnverified.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(walletChannelUnverified.results[0].reason, 'partial_credit_wallet_channel_unverified');
+  assert.equal(walletChannelUnverified.results[0].remainingCents, null);
 });

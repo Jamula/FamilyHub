@@ -36,6 +36,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
 });
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_DATE_MS = 8_640_000_000_000_000;
 const RAW_PAN_PATTERN = /^(?:\d[ -]?){13,19}$/;
 const LAST4_PATTERN = /^\d{4}$/;
 const VALID_TX_TYPES = new Set(['charge', 'credit', 'refund']);
@@ -59,9 +60,49 @@ function isPlainObject(value) {
   return proto === Object.prototype || proto === null;
 }
 
+function snapshotPlainValue(value) {
+  const seen = new WeakMap();
+  const created = [];
+
+  function clone(current) {
+    if (current === null || typeof current !== 'object') return current;
+    if (seen.has(current)) return seen.get(current);
+    if (Array.isArray(current)) {
+      const copy = new Array(current.length);
+      seen.set(current, copy);
+      created.push(copy);
+      for (let i = 0; i < current.length; i++) {
+        copy[i] = clone(current[i]);
+      }
+      return copy;
+    }
+    if (isPlainObject(current)) {
+      const copy = {};
+      seen.set(current, copy);
+      created.push(copy);
+      for (const key of Object.keys(current)) {
+        Object.defineProperty(copy, key, {
+          value: clone(current[key]),
+          writable: true,
+          enumerable: true,
+          configurable: true
+        });
+      }
+      return copy;
+    }
+    return current;
+  }
+
+  const result = clone(value);
+  for (const obj of created) {
+    Object.freeze(obj);
+  }
+  return result;
+}
+
 function parseTimestamp(value) {
   if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : null;
+    return Number.isFinite(value) && Math.abs(value) <= MAX_DATE_MS ? value : null;
   }
   if (typeof value !== 'string' || !value.trim()) return null;
   const trimmed = value.trim();
@@ -71,7 +112,7 @@ function parseTimestamp(value) {
   }
   const normalized = trimmed.length === 10 ? `${trimmed}T00:00:00.000Z` : trimmed;
   const ms = Date.parse(normalized);
-  if (!Number.isFinite(ms)) return null;
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) return null;
   // Guard against calendar rollover like 2026-02-30 becoming March 2.
   const datePart = normalized.slice(0, 10);
   const [y, m, d] = datePart.split('-').map(Number);
@@ -158,7 +199,12 @@ function clampDay(year, month, day) {
 }
 
 export function resolveBenefitWindow(benefit, referenceMs) {
-  if (!isPlainObject(benefit) || !VALID_CADENCES.has(benefit.cadence) || !Number.isFinite(referenceMs)) {
+  if (
+    !isPlainObject(benefit) ||
+    !VALID_CADENCES.has(benefit.cadence) ||
+    !Number.isFinite(referenceMs) ||
+    Math.abs(referenceMs) > MAX_DATE_MS
+  ) {
     return null;
   }
   const ref = new Date(referenceMs);
@@ -168,6 +214,9 @@ export function resolveBenefitWindow(benefit, referenceMs) {
   if (benefit.cadence === 'monthly') {
     const startMs = Date.UTC(year, month - 1, 1);
     const endMs = Date.UTC(year, month, 1);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || Math.abs(startMs) > MAX_DATE_MS || Math.abs(endMs) > MAX_DATE_MS) {
+      return null;
+    }
     const key = `${year}-${String(month).padStart(2, '0')}`;
     return Object.freeze({
       cadence: 'monthly',
@@ -184,6 +233,9 @@ export function resolveBenefitWindow(benefit, referenceMs) {
   if (!hasAnniversary) {
     const startMs = Date.UTC(year, 0, 1);
     const endMs = Date.UTC(year + 1, 0, 1);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || Math.abs(startMs) > MAX_DATE_MS || Math.abs(endMs) > MAX_DATE_MS) {
+      return null;
+    }
     return Object.freeze({
       cadence: 'annual',
       key: `${year}`,
@@ -203,6 +255,9 @@ export function resolveBenefitWindow(benefit, referenceMs) {
   const startYear = referenceMs >= thisYearStartMs ? year : year - 1;
   const startMs = Date.UTC(startYear, annMonth - 1, clampDay(startYear, annMonth, annDay));
   const endMs = Date.UTC(startYear + 1, annMonth - 1, clampDay(startYear + 1, annMonth, annDay));
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || Math.abs(startMs) > MAX_DATE_MS || Math.abs(endMs) > MAX_DATE_MS) {
+    return null;
+  }
   const key = `${startYear}-${String(annMonth).padStart(2, '0')}-${String(clampDay(startYear, annMonth, annDay)).padStart(2, '0')}`;
   return Object.freeze({
     cadence: 'annual',
@@ -227,7 +282,12 @@ function compareByTimeAndId(a, b) {
   return a.id.localeCompare(b.id);
 }
 
-export function deduplicateTransactions(rawTransactions, aliases = {}, pendingSettlementDays = DEFAULT_OPTIONS.pendingSettlementDays) {
+export function deduplicateTransactions(
+  rawTransactions,
+  aliases = {},
+  pendingSettlementDays = DEFAULT_OPTIONS.pendingSettlementDays,
+  maxTimestampMs = null
+) {
   const validPosted = [];
   const validPending = [];
   const rejected = [];
@@ -255,6 +315,11 @@ export function deduplicateTransactions(rawTransactions, aliases = {}, pendingSe
         ? 'prohibited_raw_card_number'
         : 'malformed_transaction';
       rejected.push({ index: i, id: id ?? undefined, reason });
+      continue;
+    }
+
+    if (maxTimestampMs !== null && occurredAtMs > maxTimestampMs) {
+      rejected.push({ index: i, id: id ?? undefined, reason: 'future_timestamp' });
       continue;
     }
 
@@ -286,7 +351,13 @@ export function deduplicateTransactions(rawTransactions, aliases = {}, pendingSe
         existing.status === normalized.status &&
         existing.accountId === normalized.accountId &&
         existing.amountCents === normalized.amountCents &&
-        existing.occurredAtMs === normalized.occurredAtMs;
+        existing.occurredAtMs === normalized.occurredAtMs &&
+        existing.merchant === normalized.merchant &&
+        existing.descriptor === normalized.descriptor &&
+        existing.benefitId === normalized.benefitId &&
+        existing.pendingTransactionId === normalized.pendingTransactionId &&
+        existing.authorizationCode === normalized.authorizationCode &&
+        existing.linkedChargeId === normalized.linkedChargeId;
       if (samePayload) {
         duplicateIds.push(id);
       } else {
@@ -374,10 +445,10 @@ export function deduplicateTransactions(rawTransactions, aliases = {}, pendingSe
   });
 }
 
-function normalizeReceipts(rawReceipts, aliases) {
+function normalizeReceipts(rawReceipts, aliases, maxTimestampMs = null) {
   const valid = [];
   const rejected = [];
-  const seenIds = new Set();
+  const byId = new Map();
 
   for (let i = 0; i < rawReceipts.length; i++) {
     const raw = rawReceipts[i];
@@ -390,7 +461,12 @@ function normalizeReceipts(rawReceipts, aliases) {
     const amountCents = isPositiveInteger(raw.amountCents) ? raw.amountCents : null;
     const receivedAtMs = parseTimestamp(raw.receivedAt ?? raw.purchasedAt);
     const status = raw.status === undefined ? 'confirmed' : raw.status;
-    if (status === 'refunded' || status === 'cancelled') continue;
+    if (status === 'refunded' || status === 'cancelled') {
+      if (maxTimestampMs !== null && receivedAtMs !== null && receivedAtMs > maxTimestampMs) {
+        rejected.push({ index: i, id: id ?? undefined, reason: 'future_timestamp' });
+      }
+      continue;
+    }
 
     let accountId = null;
     if (raw.accountId !== undefined && raw.accountId !== null) {
@@ -428,10 +504,12 @@ function normalizeReceipts(rawReceipts, aliases) {
       continue;
     }
 
-    if (seenIds.has(id)) continue;
-    seenIds.add(id);
+    if (maxTimestampMs !== null && receivedAtMs > maxTimestampMs) {
+      rejected.push({ index: i, id: id ?? undefined, reason: 'future_timestamp' });
+      continue;
+    }
 
-    valid.push({
+    const normalized = {
       id,
       merchant,
       amountCents,
@@ -442,7 +520,26 @@ function normalizeReceipts(rawReceipts, aliases) {
       benefitId: typeof raw.benefitId === 'string' && raw.benefitId.trim() ? raw.benefitId.trim() : null,
       occurredAtMs: receivedAtMs,
       occurredAt: new Date(receivedAtMs).toISOString()
-    });
+    };
+
+    const existing = byId.get(id);
+    if (existing) {
+      const samePayload =
+        existing.merchant === normalized.merchant &&
+        existing.amountCents === normalized.amountCents &&
+        existing.walletFundedCents === normalized.walletFundedCents &&
+        existing.paymentMethod === normalized.paymentMethod &&
+        existing.accountId === normalized.accountId &&
+        existing.cardLast4 === normalized.cardLast4 &&
+        existing.benefitId === normalized.benefitId &&
+        existing.occurredAtMs === normalized.occurredAtMs;
+      if (!samePayload) {
+        rejected.push({ index: i, id, reason: 'duplicate_id_conflict' });
+      }
+      continue;
+    }
+    byId.set(id, normalized);
+    valid.push(normalized);
   }
 
   valid.sort(compareByTimeAndId);
@@ -451,6 +548,7 @@ function normalizeReceipts(rawReceipts, aliases) {
 
 function normalizeProviderStatuses(rawStatuses, aliases, asOfMs, staleAfterMs, maxFutureSkewMs) {
   const byBenefitId = new Map();
+  const records = [];
   const rejected = [];
 
   for (let i = 0; i < rawStatuses.length; i++) {
@@ -492,13 +590,20 @@ function normalizeProviderStatuses(rawStatuses, aliases, asOfMs, staleAfterMs, m
       ageMs: Math.max(0, ageMs)
     };
 
-    const existing = byBenefitId.get(benefitId);
-    if (!existing || record.observedAtMs > existing.observedAtMs) {
-      byBenefitId.set(benefitId, record);
+    records.push(record);
+    let list = byBenefitId.get(benefitId);
+    if (!list) {
+      list = [];
+      byBenefitId.set(benefitId, list);
     }
+    list.push(record);
   }
 
-  return { byBenefitId, rejected };
+  for (const list of byBenefitId.values()) {
+    list.sort((a, b) => b.observedAtMs - a.observedAtMs);
+  }
+
+  return { byBenefitId, records, rejected };
 }
 
 function evaluateSourceFreshness(meta, { asOfMs, staleAfterMs, maxFutureSkewMs, authorized = true, hasMalformed = false, windowStartMs = null }) {
@@ -617,16 +722,30 @@ function validateBenefit(raw, aliases, windowRefMs, defaultCreditGraceDays) {
   };
 }
 
-function txMatchesBenefitCharge(tx, benefit) {
+function txMatchesBenefitCharge(tx, benefit, ownership = null) {
   if (tx.accountId !== benefit.accountId) return false;
-  if (tx.benefitId) return tx.benefitId === benefit.id;
+  if (ownership?.blockedChargeIds.has(tx.id)) return false;
+  const explicitOwner = ownership?.explicitChargeOwner.get(tx.id) ?? tx.benefitId;
+  if (explicitOwner) return explicitOwner === benefit.id;
   return matchesMerchant(tx.merchant, benefit.merchants) || matchesMerchant(tx.descriptor, benefit.merchants);
 }
 
-function txMatchesBenefitCredit(tx, benefit, matchedChargeIds) {
+function txMatchesBenefitCredit(tx, benefit, matchedChargeIds, ownership = null) {
   if (tx.accountId !== benefit.accountId) return false;
-  if (tx.benefitId) return tx.benefitId === benefit.id;
-  if (tx.linkedChargeId && matchedChargeIds.has(tx.linkedChargeId)) return true;
+  if (ownership?.blockedCreditIds.has(tx.id)) return false;
+  const explicitOwner = ownership?.explicitCreditOwner.get(tx.id) ?? tx.benefitId;
+  if (explicitOwner && explicitOwner !== benefit.id) return false;
+  if (tx.linkedChargeId) {
+    if (ownership) {
+      const linked = ownership.postedById.get(tx.linkedChargeId);
+      if (!linked || linked.type !== 'charge' || linked.accountId !== tx.accountId) return false;
+      if (ownership.blockedChargeIds.has(linked.id)) return false;
+      const linkedOwner = ownership.explicitChargeOwner.get(linked.id) ?? linked.benefitId;
+      if (linkedOwner && linkedOwner !== benefit.id) return false;
+    }
+    return matchedChargeIds.has(tx.linkedChargeId);
+  }
+  if (explicitOwner) return true;
   return (
     matchesMerchant(tx.descriptor, benefit.creditDescriptors) ||
     matchesMerchant(tx.merchant, benefit.creditDescriptors) ||
@@ -705,7 +824,8 @@ export function createBenefitsReconciliationEngine(config = {}) {
         });
       }
 
-      const rawNow = input.asOf !== undefined ? input.asOf : now();
+      const rawAsOfInput = input.asOf;
+      const rawNow = rawAsOfInput !== undefined ? rawAsOfInput : now();
       const asOfMs = parseTimestamp(rawNow);
       if (asOfMs === null) {
         return deepFreeze({
@@ -718,7 +838,8 @@ export function createBenefitsReconciliationEngine(config = {}) {
         });
       }
 
-      const windowRefMs = input.windowDate !== undefined ? parseTimestamp(input.windowDate) : asOfMs;
+      const rawWindowDate = input.windowDate;
+      const windowRefMs = rawWindowDate !== undefined ? parseTimestamp(rawWindowDate) : asOfMs;
       if (windowRefMs === null) {
         return deepFreeze({
           ok: false,
@@ -730,7 +851,8 @@ export function createBenefitsReconciliationEngine(config = {}) {
         });
       }
 
-      if (!Array.isArray(input.benefits) || input.benefits.length > DEFAULT_OPTIONS.maxBenefits) {
+      const rawBenefitsInput = input.benefits;
+      if (!Array.isArray(rawBenefitsInput) || rawBenefitsInput.length > DEFAULT_OPTIONS.maxBenefits) {
         return deepFreeze({
           ok: false,
           status: 'invalid_input',
@@ -741,20 +863,20 @@ export function createBenefitsReconciliationEngine(config = {}) {
         });
       }
 
-      const rawTransactions = input.transactions === undefined ? [] : input.transactions;
-      const rawReceipts = input.receipts === undefined ? [] : input.receipts;
-      const rawProviderStatuses = input.providerStatuses === undefined ? [] : input.providerStatuses;
-      const aliases = input.accountAliases === undefined ? {} : input.accountAliases;
-      const sourcesMeta = input.sources === undefined ? {} : input.sources;
+      const rawTransactionsInput = input.transactions === undefined ? [] : input.transactions;
+      const rawReceiptsInput = input.receipts === undefined ? [] : input.receipts;
+      const rawProviderStatusesInput = input.providerStatuses === undefined ? [] : input.providerStatuses;
+      const rawAliasesInput = input.accountAliases === undefined ? {} : input.accountAliases;
+      const rawSourcesInput = input.sources === undefined ? {} : input.sources;
 
       if (
-        !Array.isArray(rawTransactions) ||
-        rawTransactions.length > DEFAULT_OPTIONS.maxTransactions ||
-        !Array.isArray(rawReceipts) ||
-        rawReceipts.length > DEFAULT_OPTIONS.maxReceipts ||
-        !Array.isArray(rawProviderStatuses) ||
-        !isPlainObject(aliases) ||
-        !isPlainObject(sourcesMeta)
+        !Array.isArray(rawTransactionsInput) ||
+        rawTransactionsInput.length > DEFAULT_OPTIONS.maxTransactions ||
+        !Array.isArray(rawReceiptsInput) ||
+        rawReceiptsInput.length > DEFAULT_OPTIONS.maxReceipts ||
+        !Array.isArray(rawProviderStatusesInput) ||
+        !isPlainObject(rawAliasesInput) ||
+        !isPlainObject(rawSourcesInput)
       ) {
         return deepFreeze({
           ok: false,
@@ -765,6 +887,26 @@ export function createBenefitsReconciliationEngine(config = {}) {
           results: []
         });
       }
+
+      // Deep-snapshot nested payload and principal before authorization so caller mutations during await cannot bypass scope.
+      const snapshotBenefits = snapshotPlainValue(rawBenefitsInput);
+      const rawTransactions = snapshotPlainValue(rawTransactionsInput);
+      const rawReceipts = snapshotPlainValue(rawReceiptsInput);
+      const rawProviderStatuses = snapshotPlainValue(rawProviderStatusesInput);
+      const aliases = snapshotPlainValue(rawAliasesInput);
+      const sourcesMeta = snapshotPlainValue(rawSourcesInput);
+      const principal = snapshotPlainValue(context.principal ?? null);
+      input = Object.freeze({
+        asOf: asOfMs,
+        windowDate: windowRefMs,
+        benefits: snapshotBenefits,
+        transactions: rawTransactions,
+        receipts: rawReceipts,
+        providerStatuses: rawProviderStatuses,
+        accountAliases: aliases,
+        sources: sourcesMeta
+      });
+      context = Object.freeze({ principal });
 
       // Extract non-sensitive account IDs for least-privilege authorization check.
       const accountIdSet = new Set();
@@ -779,7 +921,7 @@ export function createBenefitsReconciliationEngine(config = {}) {
       let primaryAllowed = false;
       try {
         primaryAllowed = checkAuthorizationResult(
-          await authorize(context.principal ?? null, Object.freeze({ action: 'benefits:reconcile', accountIds: requestedAccountIds }))
+          await authorize(context.principal, Object.freeze({ action: 'benefits:reconcile', accountIds: requestedAccountIds }))
         );
       } catch {
         return deepFreeze({
@@ -807,16 +949,17 @@ export function createBenefitsReconciliationEngine(config = {}) {
       if (hasReceiptSourceOrData) {
         try {
           emailReceiptsAuthorized = checkAuthorizationResult(
-            await authorize(context.principal ?? null, Object.freeze({ action: 'email_receipts:read', accountIds: requestedAccountIds }))
+            await authorize(context.principal, Object.freeze({ action: 'email_receipts:read', accountIds: requestedAccountIds }))
           );
         } catch {
           emailReceiptsAuthorized = false;
         }
       }
 
-      const dedupedTx = deduplicateTransactions(rawTransactions, aliases, pendingSettlementDays);
+      const maxRecordTimestampMs = asOfMs + maxFutureSkewMs;
+      const dedupedTx = deduplicateTransactions(rawTransactions, aliases, pendingSettlementDays, maxRecordTimestampMs);
       const receiptsResult = emailReceiptsAuthorized
-        ? normalizeReceipts(rawReceipts, aliases)
+        ? normalizeReceipts(rawReceipts, aliases, maxRecordTimestampMs)
         : { valid: [], rejected: [] };
       const providerResult = normalizeProviderStatuses(rawProviderStatuses, aliases, asOfMs, staleAfterMs, maxFutureSkewMs);
 
@@ -830,8 +973,17 @@ export function createBenefitsReconciliationEngine(config = {}) {
       const usedRefundIds = new Set();
       for (const refund of postedRefunds) {
         let target = null;
-        if (refund.linkedChargeId && chargeNetCents.has(refund.linkedChargeId)) {
-          target = postedById.get(refund.linkedChargeId);
+        if (refund.linkedChargeId) {
+          if (chargeNetCents.has(refund.linkedChargeId)) {
+            const candidate = postedById.get(refund.linkedChargeId);
+            if (
+              candidate &&
+              candidate.accountId === refund.accountId &&
+              refund.occurredAtMs >= candidate.occurredAtMs
+            ) {
+              target = candidate;
+            }
+          }
         } else {
           target = postedCharges.find(
             c =>
@@ -854,18 +1006,15 @@ export function createBenefitsReconciliationEngine(config = {}) {
       const claimedChargeIds = new Set();
       const claimedReceiptIds = new Set();
 
-      // Validate and deterministically order benefits: explicit benefitId targets first, then by ID.
+      // Validate benefits and separate unique valid entitlements from invalid/duplicate definitions.
       const validated = input.benefits.map((raw, index) => ({
         index,
         parsed: validateBenefit(raw, aliases, windowRefMs, creditGraceDays)
       }));
 
-      const validEntries = validated
-        .filter(v => v.parsed.ok)
-        .sort((a, b) => a.parsed.benefit.id.localeCompare(b.parsed.benefit.id));
-
       const seenBenefitIds = new Set();
       const resultByIndex = new Map();
+      const uniqueValidEntries = [];
 
       for (const entry of validated) {
         if (!entry.parsed.ok) {
@@ -890,10 +1039,8 @@ export function createBenefitsReconciliationEngine(config = {}) {
             },
             freshness: null
           });
+          continue;
         }
-      }
-
-      for (const entry of validEntries) {
         const benefit = entry.parsed.benefit;
         if (seenBenefitIds.has(benefit.id)) {
           resultByIndex.set(entry.index, {
@@ -922,7 +1069,203 @@ export function createBenefitsReconciliationEngine(config = {}) {
           continue;
         }
         seenBenefitIds.add(benefit.id);
+        uniqueValidEntries.push(entry);
+      }
 
+      // Precompute explicit charge/credit ownership and detect contradictory or unresolved linkedChargeId references.
+      const explicitChargeOwner = new Map();
+      const explicitCreditOwner = new Map();
+      const blockedChargeIds = new Set();
+      const blockedCreditIds = new Set();
+      const creditsByLinkedChargeId = new Map();
+
+      for (const c of postedCharges) {
+        if (c.benefitId) {
+          explicitChargeOwner.set(c.id, c.benefitId);
+        }
+      }
+
+      for (const cr of postedCredits) {
+        if (cr.benefitId) {
+          explicitCreditOwner.set(cr.id, cr.benefitId);
+        }
+        if (!cr.linkedChargeId) continue;
+
+        const linked = postedById.get(cr.linkedChargeId);
+        if (!linked || linked.type !== 'charge' || linked.accountId !== cr.accountId) {
+          blockedCreditIds.add(cr.id);
+          explicitCreditOwner.delete(cr.id);
+          continue;
+        }
+
+        let linkedCredits = creditsByLinkedChargeId.get(linked.id);
+        if (!linkedCredits) {
+          linkedCredits = [];
+          creditsByLinkedChargeId.set(linked.id, linkedCredits);
+        }
+        linkedCredits.push(cr);
+
+        if (cr.benefitId) {
+          const existingChargeOwner = explicitChargeOwner.get(linked.id);
+          if (blockedChargeIds.has(linked.id) || (existingChargeOwner && existingChargeOwner !== cr.benefitId)) {
+            blockedChargeIds.add(linked.id);
+            explicitChargeOwner.delete(linked.id);
+            for (const otherCr of linkedCredits) {
+              blockedCreditIds.add(otherCr.id);
+              explicitCreditOwner.delete(otherCr.id);
+            }
+          } else {
+            explicitChargeOwner.set(linked.id, cr.benefitId);
+          }
+        }
+      }
+
+      for (const cr of postedCredits) {
+        if (!cr.linkedChargeId || blockedCreditIds.has(cr.id)) continue;
+        if (blockedChargeIds.has(cr.linkedChargeId)) {
+          blockedCreditIds.add(cr.id);
+          explicitCreditOwner.delete(cr.id);
+          continue;
+        }
+        if (!explicitCreditOwner.has(cr.id) && explicitChargeOwner.has(cr.linkedChargeId)) {
+          explicitCreditOwner.set(cr.id, explicitChargeOwner.get(cr.linkedChargeId));
+        }
+      }
+
+      const ownership = {
+        explicitChargeOwner,
+        explicitCreditOwner,
+        blockedChargeIds,
+        blockedCreditIds,
+        postedById
+      };
+
+      const unresolvedLinkedActivityBenefits = new Set();
+      for (const c of postedCharges) {
+        if (!blockedChargeIds.has(c.id) || chargeNetCents.get(c.id) <= 0) continue;
+        for (const { parsed: { benefit } } of uniqueValidEntries) {
+          if (
+            c.accountId === benefit.accountId &&
+            c.occurredAtMs >= benefit.window.startMs &&
+            c.occurredAtMs < benefit.window.endMs &&
+            (c.benefitId === benefit.id ||
+              (!c.benefitId && (matchesMerchant(c.merchant, benefit.merchants) || matchesMerchant(c.descriptor, benefit.merchants))))
+          ) {
+            unresolvedLinkedActivityBenefits.add(benefit.id);
+          }
+        }
+      }
+      for (const cr of postedCredits) {
+        if (!blockedCreditIds.has(cr.id)) continue;
+        for (const { parsed: { benefit } } of uniqueValidEntries) {
+          const graceMs = benefit.creditGraceDays * DAY_MS;
+          if (
+            cr.accountId === benefit.accountId &&
+            cr.occurredAtMs >= benefit.window.startMs &&
+            cr.occurredAtMs <= benefit.window.endMs + graceMs &&
+            (cr.benefitId === benefit.id ||
+              (!cr.benefitId &&
+                (matchesMerchant(cr.descriptor, benefit.creditDescriptors) ||
+                  matchesMerchant(cr.merchant, benefit.creditDescriptors) ||
+                  matchesMerchant(cr.merchant, benefit.merchants))))
+          ) {
+            unresolvedLinkedActivityBenefits.add(benefit.id);
+          }
+        }
+      }
+
+      // Prioritize benefits with explicit targets before generic merchant fallback, then sort deterministically by ID.
+      const explicitTargetBenefitIds = new Set();
+      for (const { parsed: { benefit } } of uniqueValidEntries) {
+        const graceMs = benefit.creditGraceDays * DAY_MS;
+        const hasExplicitCharge = postedCharges.some(
+          c =>
+            c.accountId === benefit.accountId &&
+            !blockedChargeIds.has(c.id) &&
+            explicitChargeOwner.get(c.id) === benefit.id &&
+            chargeNetCents.get(c.id) > 0 &&
+            c.occurredAtMs >= benefit.window.startMs &&
+            c.occurredAtMs < benefit.window.endMs
+        );
+        const hasExplicitCredit = postedCredits.some(
+          cr =>
+            cr.accountId === benefit.accountId &&
+            !blockedCreditIds.has(cr.id) &&
+            explicitCreditOwner.get(cr.id) === benefit.id &&
+            cr.occurredAtMs >= benefit.window.startMs &&
+            cr.occurredAtMs <= benefit.window.endMs + graceMs
+        );
+        const hasExplicitReceipt = receiptsResult.valid.some(
+          r => r.benefitId === benefit.id && receiptMatchesBenefit(r, benefit)
+        );
+        if (hasExplicitCharge || hasExplicitCredit || hasExplicitReceipt) {
+          explicitTargetBenefitIds.add(benefit.id);
+        }
+      }
+
+      const validEntries = [...uniqueValidEntries].sort((a, b) => {
+        const aExplicit = explicitTargetBenefitIds.has(a.parsed.benefit.id) ? 0 : 1;
+        const bExplicit = explicitTargetBenefitIds.has(b.parsed.benefit.id) ? 0 : 1;
+        if (aExplicit !== bExplicit) return aExplicit - bExplicit;
+        return a.parsed.benefit.id.localeCompare(b.parsed.benefit.id);
+      });
+
+      // Separate activity detection from monetary allocation for overlapping same-account entitlements.
+      const ambiguousSharedChargeBenefits = new Set();
+      for (const c of postedCharges) {
+        if (explicitChargeOwner.has(c.id) || blockedChargeIds.has(c.id) || chargeNetCents.get(c.id) <= 0) continue;
+        const matching = uniqueValidEntries.filter(
+          ({ parsed: { benefit } }) =>
+            c.occurredAtMs >= benefit.window.startMs &&
+            c.occurredAtMs < benefit.window.endMs &&
+            txMatchesBenefitCharge(c, benefit, ownership)
+        );
+        if (matching.length > 1) {
+          for (const m of matching) ambiguousSharedChargeBenefits.add(m.parsed.benefit.id);
+        }
+      }
+
+      const ambiguousSharedCreditBenefits = new Set();
+      for (const cr of postedCredits) {
+        if (explicitCreditOwner.has(cr.id) || blockedCreditIds.has(cr.id) || cr.linkedChargeId) continue;
+        const matching = uniqueValidEntries.filter(({ parsed: { benefit } }) => {
+          const graceMs = benefit.creditGraceDays * DAY_MS;
+          return (
+            cr.occurredAtMs >= benefit.window.startMs &&
+            cr.occurredAtMs <= benefit.window.endMs + graceMs &&
+            txMatchesBenefitCredit(cr, benefit, new Set(), ownership)
+          );
+        });
+        if (matching.length > 1) {
+          for (const m of matching) ambiguousSharedCreditBenefits.add(m.parsed.benefit.id);
+        }
+      }
+
+      const ambiguousSharedPendingBenefits = new Set();
+      for (const p of dedupedTx.pending) {
+        if (p.benefitId || p.linkedChargeId) continue;
+        const matching = uniqueValidEntries.filter(({ parsed: { benefit } }) => {
+          if (p.occurredAtMs < benefit.window.startMs || p.occurredAtMs >= benefit.window.endMs) return false;
+          return p.type === 'credit'
+            ? txMatchesBenefitCredit(p, benefit, new Set(), ownership)
+            : txMatchesBenefitCharge(p, benefit, ownership);
+        });
+        if (matching.length > 1) {
+          for (const m of matching) ambiguousSharedPendingBenefits.add(m.parsed.benefit.id);
+        }
+      }
+
+      const ambiguousSharedReceiptBenefits = new Set();
+      for (const r of receiptsResult.valid) {
+        if (r.benefitId) continue;
+        const matching = uniqueValidEntries.filter(({ parsed: { benefit } }) => receiptMatchesBenefit(r, benefit));
+        if (matching.length > 1) {
+          for (const m of matching) ambiguousSharedReceiptBenefits.add(m.parsed.benefit.id);
+        }
+      }
+
+      for (const entry of validEntries) {
+        const benefit = entry.parsed.benefit;
         const graceMs = benefit.creditGraceDays * DAY_MS;
         const txFreshness = evaluateSourceFreshness(sourcesMeta.transactions, {
           asOfMs,
@@ -941,13 +1284,15 @@ export function createBenefitsReconciliationEngine(config = {}) {
           windowStartMs: benefit.window.startMs
         });
 
-        const providerRecord = providerResult.byBenefitId.get(benefit.id) ?? null;
+        const providerRecords = providerResult.byBenefitId.get(benefit.id) ?? [];
         const applicableProvider =
-          providerRecord &&
-          providerRecord.accountId === benefit.accountId &&
-          (!providerRecord.windowKey || providerRecord.windowKey === benefit.window.key)
-            ? providerRecord
-            : null;
+          providerRecords.find(
+            record =>
+              record.accountId === benefit.accountId &&
+              (record.windowKey !== null
+                ? record.windowKey === benefit.window.key
+                : record.observedAtMs >= benefit.window.startMs && record.observedAtMs < benefit.window.endMs)
+          ) ?? null;
         const providerFreshness = applicableProvider
           ? Object.freeze({
               status: applicableProvider.freshness,
@@ -964,13 +1309,13 @@ export function createBenefitsReconciliationEngine(config = {}) {
               windowStartMs: benefit.window.startMs
             });
 
-        // 1. Identify in-window qualifying posted charges (excluding fully refunded charges) and prior-window charges.
+        // 1. Identify qualifying posted charges across current, prior, and next windows (excluding fully refunded charges).
         const inWindowCharges = postedCharges.filter(
           c =>
             !claimedChargeIds.has(c.id) &&
             c.occurredAtMs >= benefit.window.startMs &&
             c.occurredAtMs < benefit.window.endMs &&
-            txMatchesBenefitCharge(c, benefit)
+            txMatchesBenefitCharge(c, benefit, ownership)
         );
         const activeInWindowCharges = inWindowCharges.filter(c => chargeNetCents.get(c.id) > 0);
         const activeChargeIds = new Set(activeInWindowCharges.map(c => c.id));
@@ -980,42 +1325,65 @@ export function createBenefitsReconciliationEngine(config = {}) {
             c.occurredAtMs >= benefit.window.startMs - graceMs &&
             c.occurredAtMs < benefit.window.startMs &&
             chargeNetCents.get(c.id) > 0 &&
-            txMatchesBenefitCharge(c, benefit)
+            txMatchesBenefitCharge(c, benefit, ownership)
+        );
+        const nextWindowCharges = postedCharges.filter(
+          c =>
+            c.occurredAtMs >= benefit.window.endMs &&
+            c.occurredAtMs <= benefit.window.endMs + graceMs &&
+            chargeNetCents.get(c.id) > 0 &&
+            txMatchesBenefitCharge(c, benefit, ownership)
         );
 
-        // 2. Identify eligible posted statement credits (in-window excluding prior-window settlements, plus delayed post-window credits for in-window charges).
+        // 2. Attribute posted statement credits consistently across window boundaries before allocation.
         const matchedCredits = [];
+        const matchedCreditTimes = new Map();
         let creditAllocatedTotal = 0;
+        let hasAmbiguousCrossBoundaryCredit = false;
 
         for (const cr of postedCredits) {
           const availableCents = remainingCreditCents.get(cr.id);
           if (!availableCents || availableCents <= 0) continue;
-          if (!txMatchesBenefitCredit(cr, benefit, activeChargeIds)) continue;
+          if (!txMatchesBenefitCredit(cr, benefit, activeChargeIds, ownership)) continue;
 
           const inWindow = cr.occurredAtMs >= benefit.window.startMs && cr.occurredAtMs < benefit.window.endMs;
           const inPostWindowGrace = cr.occurredAtMs >= benefit.window.endMs && cr.occurredAtMs <= benefit.window.endMs + graceMs;
           if (!inWindow && !inPostWindowGrace) continue;
 
-          if (inWindow) {
-            // Do not count a credit in this window if it settles a charge from a prior window.
-            if (cr.linkedChargeId) {
-              const linked = postedById.get(cr.linkedChargeId);
-              if (linked && linked.occurredAtMs < benefit.window.startMs) continue;
-            } else if (activeInWindowCharges.length === 0 && priorWindowCharges.length > 0) {
-              const settlesPrior = priorWindowCharges.some(
-                pc => cr.occurredAtMs >= pc.occurredAtMs && cr.occurredAtMs - pc.occurredAtMs <= graceMs && cr.amountCents <= pc.amountCents
-              );
-              if (settlesPrior) continue;
+          if (cr.linkedChargeId) {
+            const linked = postedById.get(cr.linkedChargeId);
+            const linkedInWindow =
+              linked !== undefined &&
+              linked.occurredAtMs >= benefit.window.startMs &&
+              linked.occurredAtMs < benefit.window.endMs &&
+              activeChargeIds.has(linked.id);
+            if (
+              !linkedInWindow ||
+              cr.occurredAtMs < linked.occurredAtMs ||
+              cr.occurredAtMs > Math.max(benefit.window.endMs + graceMs, linked.occurredAtMs + graceMs)
+            ) {
+              continue;
             }
           } else {
-            // Post-window delayed credit must correspond to a qualifying charge inside this window.
-            const linkedCharge = activeInWindowCharges.find(
-              c =>
-                cr.occurredAtMs >= c.occurredAtMs &&
-                cr.occurredAtMs - c.occurredAtMs <= graceMs &&
-                (cr.linkedChargeId === c.id || (!cr.linkedChargeId && cr.amountCents <= chargeNetCents.get(c.id)))
-            );
-            if (!linkedCharge) continue;
+            const isEligibleCharge = c =>
+              c.occurredAtMs <= cr.occurredAtMs &&
+              cr.occurredAtMs - c.occurredAtMs <= graceMs &&
+              cr.amountCents <= chargeNetCents.get(c.id);
+
+            const hasPriorEligible = priorWindowCharges.some(isEligibleCharge);
+            const hasCurrentEligible = activeInWindowCharges.some(isEligibleCharge);
+            const hasNextEligible = nextWindowCharges.some(isEligibleCharge);
+
+            if (hasCurrentEligible && (hasPriorEligible || hasNextEligible)) {
+              hasAmbiguousCrossBoundaryCredit = true;
+              continue;
+            }
+            if (!hasCurrentEligible && (hasPriorEligible || hasNextEligible)) {
+              continue;
+            }
+            if (!hasCurrentEligible && !inWindow) {
+              continue;
+            }
           }
 
           const needed = Math.max(0, benefit.entitlementCents - creditAllocatedTotal);
@@ -1023,6 +1391,7 @@ export function createBenefitsReconciliationEngine(config = {}) {
           const allocate = Math.min(availableCents, needed);
           remainingCreditCents.set(cr.id, availableCents - allocate);
           creditAllocatedTotal += allocate;
+          matchedCreditTimes.set(cr.id, cr.occurredAtMs);
           matchedCredits.push({
             id: cr.id,
             allocatedCents: allocate,
@@ -1042,7 +1411,9 @@ export function createBenefitsReconciliationEngine(config = {}) {
           p =>
             p.occurredAtMs >= benefit.window.startMs &&
             p.occurredAtMs < benefit.window.endMs &&
-            (txMatchesBenefitCharge(p, benefit) || txMatchesBenefitCredit(p, benefit, activeChargeIds))
+            (p.type === 'credit'
+              ? txMatchesBenefitCredit(p, benefit, activeChargeIds, ownership)
+              : txMatchesBenefitCharge(p, benefit, ownership))
         );
 
         // 4. Match authorized supplementary email receipts.
@@ -1092,111 +1463,210 @@ export function createBenefitsReconciliationEngine(config = {}) {
           }
         }
 
+        const providerIsAuthoritativeFresh =
+          applicableProvider !== null &&
+          applicableProvider.authoritative === true &&
+          applicableProvider.freshness === SOURCE_FRESHNESS.FRESH;
+
+        const providerRedeemedCents =
+          providerIsAuthoritativeFresh && (applicableProvider.state === 'redeemed' || applicableProvider.state === 'partial')
+            ? applicableProvider.state === 'redeemed' && applicableProvider.redeemedCents === 0
+              ? benefit.entitlementCents
+              : Math.min(benefit.entitlementCents, applicableProvider.redeemedCents)
+            : 0;
+
+        const effectiveRedeemedCents = Math.min(
+          benefit.entitlementCents,
+          Math.max(creditAllocatedTotal, providerRedeemedCents)
+        );
+        const providerResolvesRemainder =
+          providerIsAuthoritativeFresh &&
+          (applicableProvider.state === 'redeemed' ||
+            (applicableProvider.state === 'partial' && providerRedeemedCents >= creditAllocatedTotal));
+
         const totalChargeNetCents = activeInWindowCharges.reduce((sum, c) => sum + chargeNetCents.get(c.id), 0);
         const expectedCreditFromCharges = Math.min(totalChargeNetCents, benefit.entitlementCents);
-        const unreimbursedChargeCents = Math.max(0, expectedCreditFromCharges - creditAllocatedTotal);
+        const unreimbursedChargeCents = Math.max(0, expectedCreditFromCharges - effectiveRedeemedCents);
         const supplementaryWalletCents = Math.min(
           benefit.entitlementCents,
           walletReceipts.reduce((sum, r) => sum + r.walletFundedCents, 0)
         );
 
-        // Determine if any qualifying charge has missed its statement credit grace window.
+        // Allocate matched credits per charge (linked first, then FIFO) so grace checks inspect only uncovered charges.
+        const chargeUncoveredCents = new Map(activeInWindowCharges.map(c => [c.id, chargeNetCents.get(c.id)]));
+        for (const mc of matchedCredits) {
+          if (mc.linkedChargeId && chargeUncoveredCents.has(mc.linkedChargeId)) {
+            const uncovered = chargeUncoveredCents.get(mc.linkedChargeId);
+            const applied = Math.min(uncovered, mc.allocatedCents);
+            chargeUncoveredCents.set(mc.linkedChargeId, uncovered - applied);
+          }
+        }
+        for (const mc of matchedCredits) {
+          if (mc.linkedChargeId && chargeUncoveredCents.has(mc.linkedChargeId)) continue;
+          let remainingToApply = mc.allocatedCents;
+          const crTime = matchedCreditTimes.get(mc.id);
+          for (const c of activeInWindowCharges) {
+            if (remainingToApply === 0) break;
+            if (c.occurredAtMs > crTime) continue;
+            const uncovered = chargeUncoveredCents.get(c.id);
+            if (uncovered <= 0) continue;
+            const applied = Math.min(uncovered, remainingToApply);
+            chargeUncoveredCents.set(c.id, uncovered - applied);
+            remainingToApply -= applied;
+          }
+          for (const c of activeInWindowCharges) {
+            if (remainingToApply === 0) break;
+            const uncovered = chargeUncoveredCents.get(c.id);
+            if (uncovered <= 0) continue;
+            const applied = Math.min(uncovered, remainingToApply);
+            chargeUncoveredCents.set(c.id, uncovered - applied);
+            remainingToApply -= applied;
+          }
+        }
+        let extraProviderCovered = Math.max(0, providerRedeemedCents - creditAllocatedTotal);
+        for (const c of activeInWindowCharges) {
+          if (extraProviderCovered === 0) break;
+          const uncovered = chargeUncoveredCents.get(c.id);
+          if (uncovered <= 0) continue;
+          const applied = Math.min(uncovered, extraProviderCovered);
+          chargeUncoveredCents.set(c.id, uncovered - applied);
+          extraProviderCovered -= applied;
+        }
+
+        // Determine if any qualifying charge with remaining uncovered amount has missed its statement credit grace window.
         let hasPastGraceCharge = false;
         if (unreimbursedChargeCents > 0) {
           for (const c of activeInWindowCharges) {
-            if (asOfMs - c.occurredAtMs > graceMs) {
+            if (chargeUncoveredCents.get(c.id) > 0 && asOfMs - c.occurredAtMs > graceMs) {
               hasPastGraceCharge = true;
               break;
             }
           }
         }
 
-        const providerIsAuthoritativeFresh =
-          applicableProvider !== null &&
-          applicableProvider.authoritative === true &&
-          applicableProvider.freshness === SOURCE_FRESHNESS.FRESH;
+        const hasAmbiguousSharedActivity =
+          ambiguousSharedChargeBenefits.has(benefit.id) ||
+          ambiguousSharedCreditBenefits.has(benefit.id) ||
+          ambiguousSharedPendingBenefits.has(benefit.id) ||
+          ambiguousSharedReceiptBenefits.has(benefit.id);
+        const hasUnresolvedLinkedActivity = unresolvedLinkedActivityBenefits.has(benefit.id);
+        const hasUnmatchedCorroboratingReceipt = corroboratingReceipts.some(r => r.linkedChargeId === null);
 
         // 5. Compute final canonical 4-state reconciliation status.
-        let status = RECONCILIATION_STATUS.UNVERIFIED;
-        let confidence = CONFIDENCE_LEVEL.LOW;
-        let reason = 'missing_transactions_insufficient_for_unused';
-        let manualFallbackRequired = true;
-        let verifiedRedeemedCents = creditAllocatedTotal;
+        let status;
+        let confidence;
+        let reason;
+        let manualFallbackRequired;
+        const verifiedRedeemedCents = effectiveRedeemedCents;
         let remainingCents = null;
         let redemptionProgress = 'none';
 
-        if (creditAllocatedTotal > 0) {
-          if (creditAllocatedTotal >= benefit.entitlementCents) {
-            status = RECONCILIATION_STATUS.VERIFIED_REDEEMED;
-            confidence = CONFIDENCE_LEVEL.HIGH;
-            reason = matchedCredits.some(c => c.crossBoundary)
-              ? 'posted_credit_reimbursed_cross_boundary'
-              : 'posted_credit_reimbursed';
-            manualFallbackRequired = false;
-            verifiedRedeemedCents = benefit.entitlementCents;
-            remainingCents = 0;
-            redemptionProgress = 'full';
+        if (effectiveRedeemedCents >= benefit.entitlementCents) {
+          status = RECONCILIATION_STATUS.VERIFIED_REDEEMED;
+          confidence = CONFIDENCE_LEVEL.HIGH;
+          reason =
+            creditAllocatedTotal >= benefit.entitlementCents
+              ? matchedCredits.some(c => c.crossBoundary)
+                ? 'posted_credit_reimbursed_cross_boundary'
+                : 'posted_credit_reimbursed'
+              : 'authoritative_provider_redeemed';
+          manualFallbackRequired = false;
+          remainingCents = 0;
+          redemptionProgress = 'full';
+        } else if (effectiveRedeemedCents > 0) {
+          redemptionProgress = 'partial';
+          if (hasAmbiguousCrossBoundaryCredit) {
+            status = RECONCILIATION_STATUS.UNVERIFIED;
+            confidence = CONFIDENCE_LEVEL.LOW;
+            reason = 'ambiguous_cross_boundary_credit';
+            manualFallbackRequired = true;
+          } else if (hasUnresolvedLinkedActivity) {
+            status = RECONCILIATION_STATUS.UNVERIFIED;
+            confidence = CONFIDENCE_LEVEL.LOW;
+            reason = 'conflicting_evidence';
+            manualFallbackRequired = true;
+          } else if (hasAmbiguousSharedActivity) {
+            status = RECONCILIATION_STATUS.UNVERIFIED;
+            confidence = CONFIDENCE_LEVEL.LOW;
+            reason = 'ambiguous_shared_merchant_activity';
+            manualFallbackRequired = true;
           } else if (unreimbursedChargeCents > 0) {
             status = RECONCILIATION_STATUS.UNVERIFIED;
             confidence = CONFIDENCE_LEVEL.LOW;
             reason = hasPastGraceCharge ? 'partial_credit_with_missing_credit' : 'partial_credit_pending_window';
             manualFallbackRequired = true;
-            remainingCents = null;
-            redemptionProgress = 'partial';
           } else if (matchedPending.length > 0) {
             status = RECONCILIATION_STATUS.UNVERIFIED;
             confidence = CONFIDENCE_LEVEL.LOW;
             reason = 'partial_credit_with_pending_transaction';
             manualFallbackRequired = true;
-            remainingCents = null;
-            redemptionProgress = 'partial';
+          } else if (walletReceipts.length > 0) {
+            status = RECONCILIATION_STATUS.UNVERIFIED;
+            confidence = CONFIDENCE_LEVEL.MEDIUM;
+            reason = 'partial_credit_with_wallet_receipt';
+            manualFallbackRequired = true;
+          } else if (hasUnmatchedCorroboratingReceipt) {
+            status = RECONCILIATION_STATUS.UNVERIFIED;
+            confidence = CONFIDENCE_LEVEL.LOW;
+            reason = 'partial_credit_with_unmatched_receipt';
+            manualFallbackRequired = true;
+          } else if (!providerResolvesRemainder && txFreshness.status !== SOURCE_FRESHNESS.FRESH) {
+            status = RECONCILIATION_STATUS.UNVERIFIED;
+            confidence = CONFIDENCE_LEVEL.LOW;
+            reason =
+              txFreshness.status === SOURCE_FRESHNESS.UNAVAILABLE
+                ? 'partial_credit_source_unavailable'
+                : 'partial_credit_stale_source_data';
+            manualFallbackRequired = true;
+          } else if (!providerResolvesRemainder && benefit.allowsWalletFunding) {
+            status = RECONCILIATION_STATUS.UNVERIFIED;
+            confidence = CONFIDENCE_LEVEL.LOW;
+            reason = 'partial_credit_wallet_channel_unverified';
+            manualFallbackRequired = true;
           } else {
             status = RECONCILIATION_STATUS.VERIFIED_REDEEMED;
             confidence = CONFIDENCE_LEVEL.HIGH;
-            reason = 'posted_partial_credit';
+            reason = providerRedeemedCents > creditAllocatedTotal ? 'authoritative_provider_redeemed' : 'posted_partial_credit';
             manualFallbackRequired = false;
-            remainingCents = benefit.entitlementCents - creditAllocatedTotal;
-            redemptionProgress = 'partial';
+            remainingCents = benefit.entitlementCents - effectiveRedeemedCents;
           }
-        } else if (providerIsAuthoritativeFresh && (applicableProvider.state === 'redeemed' || applicableProvider.state === 'partial')) {
-          verifiedRedeemedCents = Math.min(
-            benefit.entitlementCents,
-            applicableProvider.state === 'redeemed' && applicableProvider.redeemedCents === 0
-              ? benefit.entitlementCents
-              : applicableProvider.redeemedCents
-          );
-          status = RECONCILIATION_STATUS.VERIFIED_REDEEMED;
-          confidence = CONFIDENCE_LEVEL.HIGH;
-          reason = 'authoritative_provider_redeemed';
-          manualFallbackRequired = false;
-          remainingCents = Math.max(0, benefit.entitlementCents - verifiedRedeemedCents);
-          redemptionProgress = remainingCents === 0 ? 'full' : 'partial';
+        } else if (hasAmbiguousCrossBoundaryCredit) {
+          status = RECONCILIATION_STATUS.UNVERIFIED;
+          confidence = CONFIDENCE_LEVEL.LOW;
+          reason = 'ambiguous_cross_boundary_credit';
+          manualFallbackRequired = true;
+        } else if (hasUnresolvedLinkedActivity) {
+          status = RECONCILIATION_STATUS.UNVERIFIED;
+          confidence = CONFIDENCE_LEVEL.LOW;
+          reason = 'conflicting_evidence';
+          manualFallbackRequired = true;
         } else if (unreimbursedChargeCents > 0) {
           status = RECONCILIATION_STATUS.UNVERIFIED;
           confidence = CONFIDENCE_LEVEL.LOW;
           reason = hasPastGraceCharge ? 'missing_statement_credit' : 'credit_pending_window';
-          manualFallbackRequired = hasPastGraceCharge;
-          remainingCents = null;
+          manualFallbackRequired = hasPastGraceCharge || hasAmbiguousSharedActivity;
         } else if (matchedPending.length > 0) {
           status = RECONCILIATION_STATUS.UNVERIFIED;
           confidence = CONFIDENCE_LEVEL.LOW;
           reason = 'pending_transaction_present';
-          manualFallbackRequired = false;
-          remainingCents = null;
+          manualFallbackRequired = hasAmbiguousSharedActivity;
         } else if (walletReceipts.length > 0) {
           // Secondary email receipt indicates wallet-funded spend without a card charge: never claim unused.
           status = RECONCILIATION_STATUS.UNVERIFIED;
           confidence = CONFIDENCE_LEVEL.MEDIUM;
           reason = 'wallet_funded_receipt_only';
           manualFallbackRequired = true;
-          remainingCents = null;
         } else if (corroboratingReceipts.length > 0) {
           // Receipt exists for this benefit without a matching posted card transaction yet.
           status = RECONCILIATION_STATUS.UNVERIFIED;
           confidence = CONFIDENCE_LEVEL.LOW;
           reason = 'receipt_without_posted_transaction';
           manualFallbackRequired = true;
-          remainingCents = null;
+        } else if (hasAmbiguousSharedActivity) {
+          status = RECONCILIATION_STATUS.UNVERIFIED;
+          confidence = CONFIDENCE_LEVEL.LOW;
+          reason = 'ambiguous_shared_merchant_activity';
+          manualFallbackRequired = true;
         } else if (providerIsAuthoritativeFresh && applicableProvider.state === 'unused') {
           status = RECONCILIATION_STATUS.VERIFIED_UNUSED;
           confidence = CONFIDENCE_LEVEL.HIGH;
@@ -1233,7 +1703,14 @@ export function createBenefitsReconciliationEngine(config = {}) {
         if (
           providerIsAuthoritativeFresh &&
           applicableProvider.state === 'unused' &&
-          (creditAllocatedTotal > 0 || activeInWindowCharges.length > 0 || matchedPending.length > 0 || walletReceipts.length > 0 || corroboratingReceipts.length > 0)
+          (creditAllocatedTotal > 0 ||
+            activeInWindowCharges.length > 0 ||
+            matchedPending.length > 0 ||
+            walletReceipts.length > 0 ||
+            corroboratingReceipts.length > 0 ||
+            hasAmbiguousSharedActivity ||
+            hasAmbiguousCrossBoundaryCredit ||
+            hasUnresolvedLinkedActivity)
         ) {
           status = RECONCILIATION_STATUS.UNVERIFIED;
           confidence = CONFIDENCE_LEVEL.LOW;
