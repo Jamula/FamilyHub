@@ -36,6 +36,7 @@ const VALID_ROOMS = new Set(AMCREST_ROOMS);
 const VALID_ROLES = new Set(['owner', 'parent', 'child']);
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const EVENT_TYPE_PATTERN = /^[a-z][a-z0-9_-]{0,47}$/;
+const LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _()'-]{0,99}$/;
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$/;
 const FIRMWARE_PATTERN = /^(?=.{1,64}$)[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$/;
 const ZONE_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
@@ -147,7 +148,7 @@ function normalizeDevice(raw) {
  if (typeof raw.id !== 'string' || !ID_PATTERN.test(raw.id)) {
   throw Error('Invalid Amcrest device id');
  }
- if (typeof raw.label !== 'string' || raw.label.trim().length === 0 || raw.label.trim().length > 100) {
+ if (!isSafeMetadata(raw.label, LABEL_PATTERN)) {
   throw Error(`Invalid Amcrest device label for ${raw.id}`);
  }
  if (!VALID_ROOMS.has(raw.room)) {
@@ -586,7 +587,7 @@ export function createAmcrestLocalHub({
   if (!entry) {
    const controller = new AbortController();
    const waiters = new Set();
-   const created = { controller, waiters, promise: null };
+   const created = { controller, waiters, coalesced: false, promise: null };
    created.promise = Promise.resolve()
     .then(() => work(controller.signal, () => waiters.values().next().value?.session, () => controller.signal.aborted))
     .then(result => {
@@ -601,12 +602,19 @@ export function createAmcrestLocalHub({
     });
    inFlightRequests.set(cacheKey, created);
    entry = created;
+  } else {
+   entry.coalesced = true;
   }
   const waiter = { session };
   entry.waiters.add(waiter);
+  async function deliverShared(outcome) {
+   if (!outcome.result.ok || !entry.coalesced) return outcome;
+   const waiterAuth = await checkAuthorized(opMeta.action, session, opMeta.device.id, opMeta.capability, opMeta.requestId, opMeta.member.id);
+   return waiterAuth.ok ? outcome : { result: waiterAuth.response, deduplicated: false };
+  }
   if (!signal) {
    try {
-    return { result: await entry.promise, deduplicated };
+    return await deliverShared({ result: await entry.promise, deduplicated });
    } finally {
     entry.waiters.delete(waiter);
    }
@@ -624,10 +632,11 @@ export function createAmcrestLocalHub({
    signal.addEventListener('abort', onAbort, { once: true });
   });
   try {
-   return await Promise.race([
+   const outcome = await Promise.race([
     entry.promise.then(result => ({ result, deduplicated })),
     abortPromise
    ]);
+   return await deliverShared(outcome);
   } finally {
    signal.removeEventListener('abort', onAbort);
    entry.waiters.delete(waiter);
@@ -698,7 +707,7 @@ export function createAmcrestLocalHub({
       {
        allowRetry: true,
        signal: workSignal,
-       reauthorize: () => checkAuthorized('device.status', getSession(), device.id, AMCREST_CAPABILITIES.STATUS, reqId)
+       reauthorize: () => checkAuthorized('device.status', getSession(), device.id, AMCREST_CAPABILITIES.STATUS, reqId, member.id)
       }
      );
      if (denied) return denied;
@@ -776,7 +785,7 @@ export function createAmcrestLocalHub({
       {
        allowRetry: true,
        signal: workSignal,
-       reauthorize: () => checkAuthorized('device.events', getSession(), device.id, AMCREST_CAPABILITIES.EVENTS, reqId)
+       reauthorize: () => checkAuthorized('device.events', getSession(), device.id, AMCREST_CAPABILITIES.EVENTS, reqId, member.id)
       }
      );
      if (denied) return denied;
@@ -897,7 +906,7 @@ export function createAmcrestLocalHub({
       {
        allowRetry: true,
        signal: workSignal,
-       reauthorize: () => checkAuthorized('device.snapshot', getSession(), device.id, AMCREST_CAPABILITIES.SNAPSHOT, reqId)
+       reauthorize: () => checkAuthorized('device.snapshot', getSession(), device.id, AMCREST_CAPABILITIES.SNAPSHOT, reqId, member.id)
       }
      );
      if (denied) return denied;

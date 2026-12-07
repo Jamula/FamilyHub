@@ -191,6 +191,10 @@ test('default-off hub makes no resolver, transport, or audit calls and rejects i
   null,
   { ...baseDevices()[0], id: 'bad id!' },
   { ...baseDevices()[0], label: '   ' },
+  { ...baseDevices()[0], label: 'rtsp://admin:secret@192.168.1.40/cam' },
+  { ...baseDevices()[0], label: '192.168.1.40' },
+  { ...baseDevices()[0], label: 'homeassistant.local' },
+  { ...baseDevices()[0], label: 'localhost' },
   { ...baseDevices()[0], room: 'public' },
   { ...baseDevices()[0], transport: 'cloud-relay' },
   { ...baseDevices()[0], endpoint: 'https://cloud.amcrest.example/cam' },
@@ -1791,4 +1795,104 @@ test('getEvents drops IPv6 addresses and localhost in event type before construc
  for (const forbidden of ['fd00:1234::10', '::1', 'localhost']) {
   assert.equal(serialized.includes(forbidden), false, `events leaked ${forbidden}`);
  }
+});
+
+test('retry backoff rejects changed member identity across status, events, and snapshot reads', async () => {
+ for (const [name, invoke] of [
+  ['status', hub => hub.getDeviceStatus('owner-sess', 'front-porch')],
+  ['events', hub => hub.getEvents('owner-sess', 'front-porch')],
+  ['snapshot', hub => hub.captureSnapshot('owner-sess', 'front-porch')]
+ ]) {
+  let calls = 0;
+  let currentMember = { id: 'owner-1', role: 'owner' };
+  const f = createFixture({
+   maxRetries: 1,
+   retryDelayMs: 1,
+   resolveMember: async () => currentMember,
+   authorizeAccess: async () => true,
+   verifyDeviceApproval: async () => true,
+   sleep: async () => { currentMember = { id: 'owner-2', role: 'owner' }; },
+   transport: {
+    async getStatus() { calls++; throw Object.assign(Error('reset'), { code: 'ECONNRESET' }); },
+    async getEvents() { calls++; throw Object.assign(Error('reset'), { code: 'ECONNRESET' }); },
+    async captureSnapshot() { calls++; throw Object.assign(Error('reset'), { code: 'ECONNRESET' }); }
+   }
+  });
+  const res = await invoke(f.hub);
+  assert.equal(res.ok, false, `expected ${name} retry to deny changed member`);
+  assert.equal(res.code, 'unauthorized_member', `wrong code for ${name}`);
+  assert.equal(calls, 1, `expected ${name} to stop before retrying under changed member`);
+ }
+});
+
+test('coalesced waiters reauthorize each session and member identity independently before receiving shared success', async () => {
+ // Two sessions for owner-1 coalesce on the same requestId; revoking session B during backoff
+ // still lets session A succeed while session B is independently denied.
+ let snapAttempts = 0;
+ let sessBState = { id: 'owner-1', role: 'owner' };
+ let releaseRetry;
+ const retryGate = new Promise(resolve => { releaseRetry = resolve; });
+ const f = createFixture({
+  maxRetries: 1,
+  retryDelayMs: 1,
+  resolveMember: async session => {
+   if (session === 'owner-sess-a') return { id: 'owner-1', role: 'owner' };
+   if (session === 'owner-sess-b') return sessBState;
+   return null;
+  },
+  authorizeAccess: async () => true,
+  verifyDeviceApproval: async () => true,
+  sleep: async () => {
+   sessBState = null;
+   await retryGate;
+  },
+  transport: {
+   async captureSnapshot() {
+    snapAttempts++;
+    if (snapAttempts === 1) throw Object.assign(Error('reset'), { code: 'ECONNRESET' });
+    return { mediaId: 'snap-shared', contentType: 'image/jpeg', byteLength: 2048, capturedAt: BASE_TIME };
+   }
+  }
+ });
+
+ const pA = f.hub.captureSnapshot('owner-sess-a', 'front-porch', { requestId: 'shared-snap-1' });
+ const pB = f.hub.captureSnapshot('owner-sess-b', 'front-porch', { requestId: 'shared-snap-1' });
+ releaseRetry();
+ const [resA, resB] = await Promise.all([pA, pB]);
+ assert.equal(snapAttempts, 2);
+ assert.equal(resA.ok, true);
+ assert.equal(resA.mediaId, 'snap-shared');
+ assert.equal(resB.ok, false);
+ assert.equal(resB.code, 'unauthorized_member');
+
+ // Also verify changed member identity on coalesced second session with AbortSignal is denied independently.
+ let sessDState = { id: 'owner-1', role: 'owner' };
+ let resolvePending;
+ const f2 = createFixture({
+  resolveMember: async session => {
+   if (session === 'owner-sess-c') return { id: 'owner-1', role: 'owner' };
+   if (session === 'owner-sess-d') return sessDState;
+   return null;
+  },
+  authorizeAccess: async () => true,
+  verifyDeviceApproval: async () => true,
+  transport: {
+   getEvents() {
+    return new Promise(resolve => {
+     resolvePending = () => resolve([{ eventId: 'evt-shared', type: 'motion_detected', occurredAt: BASE_TIME - 1000 }]);
+    });
+   }
+  }
+ });
+ const acC = new AbortController();
+ const acD = new AbortController();
+ const pC = f2.hub.getEvents('owner-sess-c', 'front-porch', { requestId: 'shared-evt-1', signal: acC.signal });
+ const pD = f2.hub.getEvents('owner-sess-d', 'front-porch', { requestId: 'shared-evt-1', signal: acD.signal });
+ await new Promise(resolve => setTimeout(resolve, 5));
+ sessDState = { id: 'owner-2', role: 'owner' };
+ resolvePending();
+ const [resC, resD] = await Promise.all([pC, pD]);
+ assert.equal(resC.ok, true);
+ assert.equal(resD.ok, false);
+ assert.equal(resD.code, 'unauthorized_member');
 });
