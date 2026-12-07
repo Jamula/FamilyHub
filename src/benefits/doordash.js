@@ -271,7 +271,25 @@ function mergeRedemptions(records) {
   );
 }
 
-function allocateRedemptionsToEntitlements(entitlements, redemptions) {
+function canAcceptUntaggedOrder(bucket, entitlement, activeAttestation, order) {
+  if (bucket.length >= entitlement.maxRedemptions) return false;
+  if (!activeAttestation) return true;
+  if (order.redeemedAt > activeAttestation.attestedAt) {
+    const afterCount = bucket.filter(item => item.redeemedAt > activeAttestation.attestedAt).length;
+    return afterCount < activeAttestation.remainingCount;
+  }
+  const beforeCount = bucket.filter(item => item.redeemedAt <= activeAttestation.attestedAt).length;
+  return beforeCount < entitlement.maxRedemptions - activeAttestation.remainingCount;
+}
+
+function allocateRedemptionsToEntitlements({
+  entitlements,
+  redemptions,
+  manualAttestations,
+  directAccountStates,
+  currentTime,
+  freshnessWindowMs
+}) {
   const allocated = new Map(entitlements.map(e => [e.id, []]));
   const consumedOrders = new Set();
 
@@ -290,18 +308,34 @@ function allocateRedemptionsToEntitlements(entitlements, redemptions) {
   }
 
   // Allocate remaining untagged redemptions to earliest-expiring eligible entitlements
-  // first so a single order is never double-counted across overlapping promotions.
+  // first, honoring non-superseded manual remainingCount capacity so one promo's
+  // attested usage does not starve overlapping promotions.
   const orderedEntitlements = [...entitlements].sort(
     (a, b) => a.expiresAt - b.expiresAt || a.id.localeCompare(b.id)
   );
   for (const entitlement of orderedEntitlements) {
     const bucket = allocated.get(entitlement.id);
+    const directCandidate = buildDirectCandidate(
+      entitlement,
+      directAccountStates.get(entitlement.accountId) || null,
+      currentTime,
+      freshnessWindowMs
+    );
+    const windowManualAttestations = findWindowManualAttestations(entitlement, manualAttestations, currentTime);
+    const latestCountedAttestation = windowManualAttestations.find(entry => entry.remainingCount !== null) || null;
+    const activeAttestation =
+      latestCountedAttestation &&
+      latestCountedAttestation.remainingCount <= entitlement.maxRedemptions &&
+      !(directCandidate && directCandidate.verifiesUnused && directCandidate.checkedAt >= latestCountedAttestation.attestedAt)
+        ? latestCountedAttestation
+        : null;
+
     for (const order of redemptions) {
       const orderKey = makeOrderKey(order.accountId, order.orderId);
       if (consumedOrders.has(orderKey) || order.entitlementId !== null) continue;
       if (order.accountId !== entitlement.accountId || order.category !== entitlement.category) continue;
       if (order.redeemedAt < entitlement.startsAt || order.redeemedAt >= entitlement.expiresAt) continue;
-      if (bucket.length < entitlement.maxRedemptions) {
+      if (canAcceptUntaggedOrder(bucket, entitlement, activeAttestation, order)) {
         bucket.push(order);
         consumedOrders.add(orderKey);
       }
@@ -323,6 +357,10 @@ function allocateRedemptionsToEntitlements(entitlements, redemptions) {
       allocated.get(match.id).push(order);
       consumedOrders.add(orderKey);
     }
+  }
+
+  for (const bucket of allocated.values()) {
+    bucket.sort((a, b) => a.redeemedAt - b.redeemedAt || a.orderId.localeCompare(b.orderId));
   }
 
   return allocated;
@@ -497,6 +535,41 @@ function selectUnusedConfirmation(directCandidate, manualCandidate) {
   return manualCandidate.checkedAt > directCandidate.checkedAt ? manualCandidate : directCandidate;
 }
 
+function getWindowState(entitlement, currentTime) {
+  return currentTime < entitlement.startsAt
+    ? 'upcoming'
+    : currentTime >= entitlement.expiresAt
+      ? 'expired'
+      : 'active';
+}
+
+function buildDirectCandidate(entitlement, directState, currentTime, freshnessWindowMs) {
+  if (!directState || !directState.ok || !isConfirmationInWindow(directState.fetchedAt, entitlement.startsAt, currentTime)) {
+    return null;
+  }
+  return buildConfirmationCandidate({
+    checkedAt: directState.fetchedAt,
+    currentTime,
+    freshnessWindowMs,
+    source: EVIDENCE_SOURCES.DIRECT_API,
+    windowState: getWindowState(entitlement, currentTime),
+    expiresAt: entitlement.expiresAt,
+    verifiedReason: 'Supported direct account snapshot confirmed remaining entitlement',
+    staleReason: 'Direct account snapshot is stale or predates window expiry'
+  });
+}
+
+function findWindowManualAttestations(entitlement, manualAttestations, currentTime) {
+  return manualAttestations
+    .filter(entry =>
+      entry.entitlementId === entitlement.id &&
+      entry.accountId === entitlement.accountId &&
+      entry.category === entitlement.category &&
+      isConfirmationInWindow(entry.attestedAt, entitlement.startsAt, currentTime)
+    )
+    .sort((a, b) => b.attestedAt - a.attestedAt);
+}
+
 function resolveEntitlementSummary({
   entitlement,
   matchingOrders,
@@ -507,15 +580,14 @@ function resolveEntitlementSummary({
   currentTime,
   freshnessWindowMs
 }) {
-  const windowState = currentTime < entitlement.startsAt
-    ? 'upcoming'
-    : currentTime >= entitlement.expiresAt
-      ? 'expired'
-      : 'active';
+  const windowState = getWindowState(entitlement, currentTime);
 
   // DoorDash enforces one DashPass promo per order and caps discount at both
   // perOrderLimitCents and order subtotal (excluding taxes, fees, and tip).
-  const appliedOrders = matchingOrders.map(order => {
+  const orderedMatches = [...matchingOrders].sort(
+    (a, b) => a.redeemedAt - b.redeemedAt || a.orderId.localeCompare(b.orderId)
+  );
+  const appliedOrders = orderedMatches.map(order => {
     const appliedValueCents = Math.min(order.promoAppliedCents, entitlement.perOrderLimitCents, order.subtotalCents);
     const cappedByPerOrderLimit = order.promoAppliedCents > entitlement.perOrderLimitCents;
     const cappedBySubtotal = order.promoAppliedCents > order.subtotalCents;
@@ -548,30 +620,8 @@ function resolveEntitlementSummary({
     ? countedRedemptions[countedRedemptions.length - 1].redeemedAt
     : null;
 
-  const directCandidate =
-    directState &&
-    directState.ok &&
-    isConfirmationInWindow(directState.fetchedAt, entitlement.startsAt, currentTime)
-      ? buildConfirmationCandidate({
-          checkedAt: directState.fetchedAt,
-          currentTime,
-          freshnessWindowMs,
-          source: EVIDENCE_SOURCES.DIRECT_API,
-          windowState,
-          expiresAt: entitlement.expiresAt,
-          verifiedReason: 'Supported direct account snapshot confirmed remaining entitlement',
-          staleReason: 'Direct account snapshot is stale or predates window expiry'
-        })
-      : null;
-
-  const windowManualAttestations = manualAttestations
-    .filter(entry =>
-      entry.entitlementId === entitlement.id &&
-      entry.accountId === entitlement.accountId &&
-      entry.category === entitlement.category &&
-      isConfirmationInWindow(entry.attestedAt, entitlement.startsAt, currentTime)
-    )
-    .sort((a, b) => b.attestedAt - a.attestedAt);
+  const directCandidate = buildDirectCandidate(entitlement, directState, currentTime, freshnessWindowMs);
+  const windowManualAttestations = findWindowManualAttestations(entitlement, manualAttestations, currentTime);
 
   const latestCountedAttestation = windowManualAttestations.find(entry => entry.remainingCount !== null) || null;
   const directSupersedesCountedAttestation = Boolean(
@@ -623,17 +673,7 @@ function resolveEntitlementSummary({
   let freshness;
   let reason;
 
-  if (redemptionsRemaining === 0) {
-    status = BENEFIT_EVIDENCE_STATUS.VERIFIED_REDEEMED;
-    const authoritativeOrder = countedRedemptions.reduce((best, cur) =>
-      (SOURCE_PRIORITY[cur.source] || 0) > (SOURCE_PRIORITY[best.source] || 0) ? cur : best
-    );
-    evidenceSource = authoritativeOrder.source;
-    freshness = evaluateFreshness(latestRedemptionAt, currentTime, freshnessWindowMs, evidenceSource);
-    reason = fullyDiscountedOrderCount > 0
-      ? 'Redemption verified including fully discounted ($0 card charge) order'
-      : 'All per-window redemptions verified';
-  } else if (manualAttestationConflict) {
+  if (manualAttestationConflict) {
     status = BENEFIT_EVIDENCE_STATUS.UNVERIFIED;
     evidenceSource = EVIDENCE_SOURCES.MANUAL;
     freshness = evaluateFreshness(
@@ -643,6 +683,16 @@ function resolveEntitlementSummary({
       evidenceSource
     );
     reason = 'Manual unused attestation conflicts with entitlement limit or recorded redemptions';
+  } else if (redemptionsRemaining === 0) {
+    status = BENEFIT_EVIDENCE_STATUS.VERIFIED_REDEEMED;
+    const authoritativeOrder = countedRedemptions.reduce((best, cur) =>
+      (SOURCE_PRIORITY[cur.source] || 0) > (SOURCE_PRIORITY[best.source] || 0) ? cur : best
+    );
+    evidenceSource = authoritativeOrder.source;
+    freshness = evaluateFreshness(latestRedemptionAt, currentTime, freshnessWindowMs, evidenceSource);
+    reason = fullyDiscountedOrderCount > 0
+      ? 'Redemption verified including fully discounted ($0 card charge) order'
+      : 'All per-window redemptions verified';
   } else {
     const chosenConfirmation = selectUnusedConfirmation(directCandidate, manualCandidate);
     if (chosenConfirmation) {
@@ -858,6 +908,11 @@ export function createDoorDashBenefitsAdapter({
         seenIds.add(entitlement.id);
       }
       cardTransactions = (input.cardTransactions || []).map(normalizeCardTransaction);
+      const seenTxIds = new Set();
+      for (const tx of cardTransactions) {
+        if (seenTxIds.has(tx.id)) throw new Error('Duplicate card transaction id');
+        seenTxIds.add(tx.id);
+      }
     } catch (error) {
       return Object.freeze({ ok: false, status: 400, error: error.message });
     }
@@ -869,7 +924,11 @@ export function createDoorDashBenefitsAdapter({
 
     let manualEntries;
     try {
-      manualEntries = await activeStore.listManualEntries(accountIds);
+      const rawManualEntries = await activeStore.listManualEntries(accountIds);
+      if (!Array.isArray(rawManualEntries)) {
+        throw new Error('Malformed store response');
+      }
+      manualEntries = rawManualEntries.map(normalizeManualEntry);
     } catch {
       return Object.freeze({ ok: false, status: 503, error: 'Benefits store unavailable' });
     }
@@ -963,7 +1022,14 @@ export function createDoorDashBenefitsAdapter({
       [...manualRedemptions, ...receiptRedemptions, ...directRedemptions]
         .filter(order => order.redeemedAt <= currentTime)
     );
-    const allocatedByEntitlement = allocateRedemptionsToEntitlements(entitlements, mergedRedemptions);
+    const allocatedByEntitlement = allocateRedemptionsToEntitlements({
+      entitlements,
+      redemptions: mergedRedemptions,
+      manualAttestations,
+      directAccountStates,
+      currentTime,
+      freshnessWindowMs
+    });
     const { orderReconciliation, unmatchedTransactions } = reconcileCards(mergedRedemptions, cardTransactions);
 
     const summaries = entitlements.map(entitlement => resolveEntitlementSummary({
