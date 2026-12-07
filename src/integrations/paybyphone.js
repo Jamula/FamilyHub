@@ -30,7 +30,7 @@ const IDEMPOTENCY_PATTERN=/^[A-Za-z0-9_-]{8,128}$/;
 const ZONE_PATTERN=/^[A-Za-z0-9-]{2,16}$/;
 const CURRENCY_PATTERN=/^[A-Z]{3}$/;
 const SENSITIVE_KEY_PATTERN=/(?:card|cvv|cvc|pass(?:word)?|secret|token|auth(?:orization)?|cookie|iban|routing|accountnumber|apikey|billing|expiry|expmonth|expyear|primaryaccountnumber|(?:^|[_-])(?:pan|pin)(?:$|[_-])|accountpin|userpin)/i;
-const CARD_DIGITS_PATTERN=/(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)/g;
+const CARD_DIGITS_PATTERN=/(?<!\d)\d(?:[\s-]?\d){12,18}(?!\d)/g;
 const BEARER_PATTERN=/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const EARTH_RADIUS_METERS=6371000;
 const TIMESTAMP_KEYS=new Set(['timestamp','parkedAt','startedAt','expiresAt','receivedAt']);
@@ -254,7 +254,8 @@ export function createPayByPhoneAssistant({
  now=()=>Date.now(),
  confirmationTtlMs=5*60*1000,
  maxTeslaLocationAgeMs=10*60*1000,
- maxZoneSuggestionDistanceMeters=150
+ maxZoneSuggestionDistanceMeters=150,
+ providerTimeoutMs=15000
 }={}){
  if(typeof enabled!=='boolean'||typeof resolveMember!=='function'||typeof now!=='function'||
     (onAudit!==null&&typeof onAudit!=='function')||
@@ -262,6 +263,7 @@ export function createPayByPhoneAssistant({
     !Array.isArray(zones)||!Array.isArray(vehicles)||
     !Number.isSafeInteger(confirmationTtlMs)||confirmationTtlMs<10000||confirmationTtlMs>15*60*1000||
     !Number.isSafeInteger(maxTeslaLocationAgeMs)||maxTeslaLocationAgeMs<10000||maxTeslaLocationAgeMs>60*60*1000||
+    !Number.isSafeInteger(providerTimeoutMs)||providerTimeoutMs<10||providerTimeoutMs>120000||
     !Number.isFinite(maxZoneSuggestionDistanceMeters)||maxZoneSuggestionDistanceMeters<=0||maxZoneSuggestionDistanceMeters>500)throw Error('Invalid PayByPhone assistant configuration');
  if(provider!==null){
   if(!isPlainObject(provider)||typeof provider.supportsDirectPayment!=='boolean'||
@@ -288,7 +290,40 @@ export function createPayByPhoneAssistant({
  const sessions=new Map();
  const sessionReminderIds=new Map();
  const inFlightSessionExtensions=new Set();
+ const uncertainStarts=new Set();
  const auditLog=[];
+
+ function startScopeKey(memberId,vehicleId,zoneCode){
+  return `${memberId}:${vehicleId}:${zoneCode}`;
+ }
+
+ function invalidateStartConfirmations(memberId,vehicleId,zoneCode){
+  for(const conf of confirmations.values()){
+   if(!conf.used&&conf.payload.operation==='start'&&conf.payload.memberId===memberId&&conf.payload.vehicleId===vehicleId&&conf.payload.zoneCode===zoneCode){
+    conf.used=true;
+   }
+  }
+ }
+
+ function runBoundedProviderCall(callFn){
+  const controller=new AbortController();
+  let timer;
+  const timeoutPromise=new Promise((_,reject)=>{
+   timer=setTimeout(()=>{
+    controller.abort(Error('provider_timeout'));
+    const err=Error('PayByPhone provider request timed out');
+    err.code='provider_timeout';
+    err.uncertain=true;
+    reject(err);
+   },providerTimeoutMs);
+  });
+  return Promise.race([
+   Promise.resolve().then(()=>callFn(controller.signal)),
+   timeoutPromise
+  ]).finally(()=>{
+   clearTimeout(timer);
+  });
+ }
 
  function recordSessionReminders(session,reminders){
   let set=sessionReminderIds.get(session.sessionId);
@@ -466,6 +501,12 @@ export function createPayByPhoneAssistant({
    const currentTime=now();
    let sessionId=null;
    let existingSession=null;
+   if(request.operation==='start'){
+    if(uncertainStarts.has(startScopeKey(auth.member.id,vehicle.id,zone.code))){
+     await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,zoneCode:zone.code,vehicleId:vehicle.id,outcome:'rejected',reason:'reconciliation_required'});
+     return {ok:false,code:'reconciliation_required',error:'Previous start attempt for this vehicle and zone is uncertain; reconcile directly in PayByPhone before starting again.'};
+    }
+   }
    if(request.operation==='extend'){
     if(!zone.allowExtend){
      await emitAudit({action:'prepare_confirmation',memberId:auth.member.id,zoneCode:zone.code,outcome:'rejected',reason:'extension_not_allowed'});
@@ -663,6 +704,12 @@ export function createPayByPhoneAssistant({
    const zone=zoneMap.get(pending.payload.zoneCode);
    const vehicle=vehicleMap.get(pending.payload.vehicleId);
    let targetSession=null;
+   if(pending.payload.operation==='start'){
+    if(uncertainStarts.has(startScopeKey(auth.member.id,vehicle.id,zone.code))){
+     await emitAudit({action:'execute_parking',memberId:auth.member.id,zoneCode:zone.code,vehicleId:vehicle.id,outcome:'rejected',reason:'reconciliation_required'});
+     return {ok:false,code:'reconciliation_required',error:'Previous start attempt for this vehicle and zone is uncertain; reconcile directly in PayByPhone before starting again.'};
+    }
+   }
    if(pending.payload.operation==='extend'){
     targetSession=sessions.get(pending.payload.sessionId);
     if(targetSession?.reconciliationRequired){
@@ -730,17 +777,18 @@ export function createPayByPhoneAssistant({
    try{
     let providerResponse;
     if(pending.payload.operation==='start'){
-     providerResponse=await provider.startSession({
+     providerResponse=await runBoundedProviderCall(signal=>provider.startSession({
       idempotencyKey:key,
       memberId:auth.member.id,
       vehicleId:vehicle.id,
       zoneCode:zone.code,
       durationMinutes:pending.payload.durationMinutes,
       totalCostCents:pending.payload.totalCostCents,
-      currency:pending.payload.currency
-     });
+      currency:pending.payload.currency,
+      signal
+     }));
     }else{
-     providerResponse=await provider.extendSession({
+     providerResponse=await runBoundedProviderCall(signal=>provider.extendSession({
       idempotencyKey:key,
       memberId:auth.member.id,
       sessionId:targetSession.sessionId,
@@ -749,8 +797,9 @@ export function createPayByPhoneAssistant({
       zoneCode:zone.code,
       durationMinutes:pending.payload.durationMinutes,
       totalCostCents:pending.payload.totalCostCents,
-      currency:pending.payload.currency
-     });
+      currency:pending.payload.currency,
+      signal
+     }));
     }
     const afterTime=now();
     const minExpectedExpiry=pending.payload.operation==='extend'?Math.max(afterTime,targetSession.expiresAt):afterTime;
@@ -855,9 +904,14 @@ export function createPayByPhoneAssistant({
      handoff
     });
     idempotencyStore.set(key,{status,memberId:auth.member.id,digest:pending.digest,result:failureResult});
-    if(status==='uncertain'&&targetSession){
-     sessions.set(targetSession.sessionId,{...targetSession,reconciliationRequired:true});
-     invalidateSessionExtensionConfirmations(targetSession.sessionId);
+    if(status==='uncertain'){
+     if(targetSession){
+      sessions.set(targetSession.sessionId,{...targetSession,reconciliationRequired:true});
+      invalidateSessionExtensionConfirmations(targetSession.sessionId);
+     }else if(pending.payload.operation==='start'){
+      uncertainStarts.add(startScopeKey(auth.member.id,vehicle.id,zone.code));
+      invalidateStartConfirmations(auth.member.id,vehicle.id,zone.code);
+     }
     }
     await emitAudit({
      action:'execute_parking',
@@ -950,6 +1004,7 @@ export function createPayByPhoneAssistant({
     source:existing?existing.source:'manual_handoff'
    };
    sessions.set(sessionId,record);
+   uncertainStarts.delete(startScopeKey(auth.member.id,vehicle.id,zone.code));
    const reminders=buildExpirationReminders(record,{now:currentTime});
    recordSessionReminders(record,reminders);
    await emitAudit({action:'record_manual_session',memberId:auth.member.id,sessionId,zoneCode:zone.code,vehicleId:vehicle.id,totalCostCents,currency,outcome:existing?'reconciled':'recorded'});

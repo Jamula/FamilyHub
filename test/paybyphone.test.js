@@ -540,8 +540,12 @@ test('prevents duplicate payments under sequential replay, concurrent race, and 
  assert.equal(uncertainReplay.duplicate,true);
  assert.equal(startCalls,3);
 
- // 4. Malformed provider response -> treated as uncertain
- const badPrep=await prepareAndConfirmStart(f.assistant);
+ // 4. Uncertain start locks competing starts on the same vehicle/zone until reconciled; malformed provider response on another zone -> uncertain
+ assert.equal((await f.assistant.prepareConfirmation('owner-1',{
+  operation:'start',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:60,
+  zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ })).code,'reconciliation_required');
+ const badPrep=await prepareAndConfirmStart(f.assistant,'owner-1',{zoneCode:'50124'});
  const badResp=await f.assistant.executeParkingAction('owner-1',badPrep.confirmPayload('idem-badresp-1'));
  assert.equal(badResp.code,'payment_uncertain');
  assert.equal(startCalls,4);
@@ -985,4 +989,72 @@ test('review regressions: tariff cost cap, provider sensitivity & duration check
   subject:'Parking Receipt',
   text:'Location: Downtown Library Lot\nTotal paid: $4.35 USD'
  })).code,'unparseable_receipt');
+
+ // 8. Round-4 regressions: whitespace/NBSP/newline PAN detection, uncertain start invalidating pre-prepared competing start, and stalled extendSession timeout releasing lock for reconciliation.
+ assert.throws(()=>createPayByPhoneAssistant({
+  enabled:true,
+  resolveMember:async id=>({id,role:'owner',active:true}),
+  zones:[{code:'50123',label:'Lot',region:'US',lat:47.61,lon:-122.2,maxStayMinutes:180,allowExtend:true,ratePerHourCents:400,currency:'USD'}],
+  vehicles:[{id:'v-nbsp',label:'4111\u00A01111\n1111\t1111',plateHint:'EV1'}]
+ }),/Invalid PayByPhone vehicle configuration/);
+ const nbspAudit=sanitizeAuditEntry({action:'test',message:'PAN 4111\u00A01111\n1111\u00A01111 here'});
+ assert.equal(nbspAudit.message,'PAN [REDACTED_CARD] here');
+
+ // Pre-prepared second start confirmation is invalidated when first start becomes payment_uncertain; recordManualSession clears lock.
+ let startAttempts=0;
+ const uncStartFix=makeFixture({
+  provider:{
+   supportsDirectPayment:true,
+   async startSession(){startAttempts++;throw Error('timeout after charge');},
+   async extendSession(){return {};}
+  }
+ });
+ const sp1=await prepareAndConfirmStart(uncStartFix.assistant,'owner-1',{durationMinutes:60});
+ const sp2=await prepareAndConfirmStart(uncStartFix.assistant,'owner-1',{durationMinutes:60});
+ assert.equal((await uncStartFix.assistant.executeParkingAction('owner-1',sp1.confirmPayload('idem-us-1'))).code,'payment_uncertain');
+ assert.equal((await uncStartFix.assistant.executeParkingAction('owner-1',sp2.confirmPayload('idem-us-2'))).ok,false);
+ assert.equal(startAttempts,1);
+ assert.equal((await uncStartFix.assistant.recordManualSession('owner-1',{
+  zoneCode:'50123',vehicleId:'tesla-y',expiresAt:BASE_TIME+60*60000
+ })).ok,true);
+ assert.equal((await uncStartFix.assistant.prepareConfirmation('owner-1',{
+  operation:'start',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:30,
+  zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ })).ok,true);
+
+ // Stalled extendSession that never settles times out into payment_uncertain, releases lock, and allows manual reconciliation without late overwrite.
+ let resolveLateExt;
+ const stallExtAssistant=createPayByPhoneAssistant({
+  enabled:true,
+  resolveMember:async id=>({id,role:'owner',active:true}),
+  zones:[{code:'50123',label:'Lot',region:'US',lat:47.61,lon:-122.2,maxStayMinutes:180,allowExtend:true,ratePerHourCents:400,currency:'USD'}],
+  vehicles:[{id:'tesla-y',label:'Family EV',plateHint:'EV123'}],
+  providerTimeoutMs:25,
+  now:()=>BASE_TIME,
+  provider:{
+   supportsDirectPayment:true,
+   async startSession(req){return {providerSessionId:'pbp-st',startedAt:BASE_TIME,expiresAt:BASE_TIME+req.durationMinutes*60000};},
+   extendSession(){return new Promise(resolve=>{resolveLateExt=resolve;});}
+  }
+ });
+ const stStartPrep=await prepareAndConfirmStart(stallExtAssistant,'owner-1',{durationMinutes:60});
+ const stStart=await stallExtAssistant.executeParkingAction('owner-1',stStartPrep.confirmPayload('idem-st-1'));
+ const stExtPrep=await stallExtAssistant.prepareConfirmation('owner-1',{
+  operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:30,
+  sessionId:stStart.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ });
+ const stExt=await stallExtAssistant.executeParkingAction('owner-1',{
+  idempotencyKey:'idem-st-ext-1',confirmationId:stExtPrep.confirmationId,confirmationDigest:stExtPrep.confirmationDigest,
+  confirmExactCharge:true,confirmedDetails:{vehicleId:'tesla-y',zoneCode:'50123',durationMinutes:30,totalCostCents:stExtPrep.summary.totalCostCents,currency:'USD',sessionId:stStart.session.sessionId}
+ });
+ assert.equal(stExt.code,'payment_uncertain');
+ // Lock was released so owner can reconcile directly to verified 120m expiry
+ const recAfterTimeout=await stallExtAssistant.recordManualSession('owner-1',{
+  sessionId:stStart.session.sessionId,zoneCode:'50123',vehicleId:'tesla-y',expiresAt:BASE_TIME+120*60000,totalCostCents:800,currency:'USD'
+ });
+ assert.equal(recAfterTimeout.ok,true);
+ // Late resolution of the abandoned promise does not overwrite reconciled state
+ resolveLateExt({providerSessionId:'pbp-late',expiresAt:BASE_TIME+90*60000});
+ await new Promise(r=>setTimeout(r,10));
+ assert.equal((await stallExtAssistant.getSession('owner-1',stStart.session.sessionId)).session.expiresAt,BASE_TIME+120*60000);
 });
