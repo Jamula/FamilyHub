@@ -378,6 +378,20 @@ test('direct provider start, extend, quote override, expired session rejection, 
  assert.equal(noAdvExec.ok,false);
  assert.equal(noAdvExec.code,'payment_uncertain');
  assert.equal((await f.assistant.getSession('owner-1',started.session.sessionId)).session.totalMinutes,60);
+ assert.equal((await f.assistant.getSession('owner-1',started.session.sessionId)).session.reconciliationRequired,true);
+ // Further extensions are blocked until the uncertain session is explicitly reconciled
+ assert.equal((await f.assistant.prepareConfirmation('owner-1',{
+  operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:60,
+  sessionId:started.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ })).code,'reconciliation_required');
+ // Reconcile session back to verified original expiry via recordManualSession
+ const reconciled=await f.assistant.recordManualSession('owner-1',{
+  sessionId:started.session.sessionId,zoneCode:'50123',vehicleId:'tesla-y',
+  startedAt:started.session.startedAt,expiresAt:started.session.expiresAt,
+  totalCostCents:started.session.totalCostCents,currency:'USD'
+ });
+ assert.equal(reconciled.ok,true);
+ assert.equal(reconciled.session.reconciliationRequired,false);
 
  // Valid extend after 30 minutes produces revisioned reminder IDs and returns superseded reminder IDs
  const extPrep=await f.assistant.prepareConfirmation('owner-1',{
@@ -739,4 +753,153 @@ test('rejects card details and account secrets everywhere and keeps audit logs r
  assert.equal(cleaned.ok,true);
  assert.deepEqual(sanitizeAuditEntry(null),{});
  assert.ok(auditSink.length>0);
+});
+
+test('review regressions: tariff cost cap, provider sensitivity & duration check, uncertain extension lockout, late-extend reminder cancellation, manual session update, and receipt edge cases',async()=>{
+ // 1. Computed tariff exceeding MAX_PARKING_COST_CENTS is rejected in prepareConfirmation even without provider.quote.
+ const priceyAssistant=createPayByPhoneAssistant({
+  enabled:true,
+  resolveMember:async id=>({id,role:'owner',active:true}),
+  zones:[{code:'99999',label:'Expensive Lot',region:'US',lat:47.61,lon:-122.2,maxStayMinutes:240,allowExtend:true,ratePerHourCents:1000000,serviceFeeCents:0,currency:'USD'}],
+  vehicles:[{id:'tesla-y',label:'Family EV',plateHint:'EV123'}],
+  now:()=>BASE_TIME
+ });
+ assert.equal((await priceyAssistant.prepareConfirmation('owner-1',{
+  operation:'start',zoneCode:'99999',vehicleId:'tesla-y',durationMinutes:120,
+  zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ })).code,'invalid_amount');
+
+ // 2. Provider response with card-like providerSessionId, card-like startedAt, or short coverage window is treated as payment_uncertain and never cached.
+ for(const badResp of [
+  {providerSessionId:'4111111111111111',startedAt:BASE_TIME,expiresAt:BASE_TIME+3600000},
+  {providerSessionId:'pbp-card-ts',startedAt:4111111111111111,expiresAt:BASE_TIME+3600000},
+  {providerSessionId:'pbp-short-1m',startedAt:BASE_TIME,expiresAt:BASE_TIME+60000}
+ ]){
+  const badProvFix=makeFixture({
+   provider:{
+    supportsDirectPayment:true,
+    async startSession(){return badResp;},
+    async extendSession(){return badResp;}
+   }
+  });
+  const prep=await prepareAndConfirmStart(badProvFix.assistant,'owner-1',{durationMinutes:60});
+  const exec=await badProvFix.assistant.executeParkingAction('owner-1',prep.confirmPayload('idem-bad-prov-1'));
+  assert.equal(exec.ok,false);
+  assert.equal(exec.code,'payment_uncertain');
+  assert.equal((await badProvFix.assistant.listExpirationReminders('owner-1')).reminders.length,0);
+ }
+
+ // 3. Uncertain extension invalidates other outstanding extension confirmations and blocks further extensions until reconciled.
+ let extAttempt=0;
+ const uncFix=makeFixture({
+  provider:{
+   supportsDirectPayment:true,
+   async startSession(req){return {providerSessionId:'pbp-s1',startedAt:uncFix.now(),expiresAt:uncFix.now()+req.durationMinutes*60000};},
+   async extendSession(req){
+    extAttempt++;
+    if(extAttempt===1)throw Error('network timeout');
+    return {providerSessionId:'pbp-s1-ext',expiresAt:uncFix.now()+120*60000};
+   }
+  }
+ });
+ const sPrep=await prepareAndConfirmStart(uncFix.assistant,'owner-1',{durationMinutes:60});
+ const sExec=await uncFix.assistant.executeParkingAction('owner-1',sPrep.confirmPayload('idem-s-unc-1'));
+ const ePrep1=await uncFix.assistant.prepareConfirmation('owner-1',{
+  operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:30,
+  sessionId:sExec.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ });
+ const ePrep2=await uncFix.assistant.prepareConfirmation('owner-1',{
+  operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:30,
+  sessionId:sExec.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ });
+ const eExec1=await uncFix.assistant.executeParkingAction('owner-1',{
+  idempotencyKey:'idem-ext-unc-1',confirmationId:ePrep1.confirmationId,confirmationDigest:ePrep1.confirmationDigest,
+  confirmExactCharge:true,confirmedDetails:{vehicleId:'tesla-y',zoneCode:'50123',durationMinutes:30,totalCostCents:ePrep1.summary.totalCostCents,currency:'USD',sessionId:sExec.session.sessionId}
+ });
+ assert.equal(eExec1.code,'payment_uncertain');
+ // Second pre-prepared confirmation is invalidated (cannot bypass uncertain lock with a new idempotency key)
+ const eExec2=await uncFix.assistant.executeParkingAction('owner-1',{
+  idempotencyKey:'idem-ext-unc-2',confirmationId:ePrep2.confirmationId,confirmationDigest:ePrep2.confirmationDigest,
+  confirmExactCharge:true,confirmedDetails:{vehicleId:'tesla-y',zoneCode:'50123',durationMinutes:30,totalCostCents:ePrep2.summary.totalCostCents,currency:'USD',sessionId:sExec.session.sessionId}
+ });
+ assert.equal(eExec2.ok,false);
+ assert.equal(extAttempt,1);
+
+ // 4. Extending at minute 56 (past both default 15m and 5m reminder due times) + custom lead time still cancels ALL prior revision reminder IDs.
+ const lateRemFix=makeFixture({
+  provider:{
+   supportsDirectPayment:true,
+   async startSession(req){return {providerSessionId:'pbp-r1',startedAt:lateRemFix.now(),expiresAt:lateRemFix.now()+req.durationMinutes*60000};},
+   async extendSession(req){return {providerSessionId:'pbp-r1-ext',expiresAt:BASE_TIME+120*60000};}
+  }
+ });
+ const lrStartPrep=await prepareAndConfirmStart(lateRemFix.assistant,'owner-1',{durationMinutes:60});
+ const lrStart=await lateRemFix.assistant.executeParkingAction('owner-1',lrStartPrep.confirmPayload('idem-lr-start-1'));
+ const customList=await lateRemFix.assistant.listExpirationReminders('owner-1',{leadMinutes:[30,10],room:'family'});
+ assert.equal(customList.reminders.length,2);
+ lateRemFix.advance(56*60*1000);
+ const lrExtPrep=await lateRemFix.assistant.prepareConfirmation('owner-1',{
+  operation:'extend',zoneCode:'50123',vehicleId:'tesla-y',durationMinutes:60,
+  sessionId:lrStart.session.sessionId,zoneVerifiedByUser:true,vehicleVerifiedByUser:true
+ });
+ const lrExt=await lateRemFix.assistant.executeParkingAction('owner-1',{
+  idempotencyKey:'idem-lr-ext-1',confirmationId:lrExtPrep.confirmationId,confirmationDigest:lrExtPrep.confirmationDigest,
+  confirmExactCharge:true,confirmedDetails:{vehicleId:'tesla-y',zoneCode:'50123',durationMinutes:60,totalCostCents:lrExtPrep.summary.totalCostCents,currency:'USD',sessionId:lrStart.session.sessionId}
+ });
+ assert.equal(lrExt.ok,true);
+ for(const oldId of [...lrStart.reminders.map(r=>r.id),...customList.reminders.map(r=>r.id)]){
+  assert.ok(lrExt.cancelledReminderIds.includes(oldId),`expected ${oldId} in cancelledReminderIds`);
+ }
+
+ // 5. recordManualSession supports updating an existing verified manual session and cancels superseded reminders.
+ const manFix=makeFixture();
+ const man1=await manFix.assistant.recordManualSession('owner-1',{
+  zoneCode:'50123',vehicleId:'tesla-y',expiresAt:BASE_TIME+60*60000,totalCostCents:435,currency:'USD'
+ });
+ assert.equal(man1.ok,true);
+ const manExt=await manFix.assistant.recordManualSession('owner-1',{
+  sessionId:man1.session.sessionId,zoneCode:'50123',vehicleId:'tesla-y',expiresAt:BASE_TIME+120*60000,totalCostCents:835,currency:'USD'
+ });
+ assert.equal(manExt.ok,true);
+ assert.equal(manExt.session.sessionId,man1.session.sessionId);
+ assert.equal(manExt.session.totalMinutes,120);
+ assert.deepEqual(manExt.cancelledReminderIds,man1.reminders.map(r=>r.id));
+ // Another member cannot overwrite owner's manual session
+ assert.equal((await manFix.assistant.recordManualSession('parent-1',{
+  sessionId:man1.session.sessionId,zoneCode:'50123',vehicleId:'tesla-y',expiresAt:BASE_TIME+150*60000,totalCostCents:1000,currency:'USD'
+ })).code,'forbidden');
+
+ // 6. parseReceiptEmail: rejects card-like receivedAt, non-string verifiedDomain, ambiguous $ without currency context, and parses fractional/compound durations accurately.
+ const rcptFix=makeFixture();
+ const vAuth={dkimAligned:true,dmarcPass:true};
+ assert.equal((await rcptFix.assistant.parseReceiptEmail('owner-1',{
+  from:'receipts@paybyphone.com',emailVerification:vAuth,subject:'Zone 50123',text:'Total paid: $5.00 USD',receivedAt:4111111111111111
+ })).code,'sensitive_data_rejected');
+ assert.equal((await rcptFix.assistant.parseReceiptEmail('owner-1',{
+  from:'receipts@paybyphone.com',emailVerification:{dkimAligned:true,dmarcPass:true,verifiedDomain:null},subject:'Zone 50123',text:'Total paid: $5.00 USD'
+ })).code,'unverified_sender');
+ assert.equal((await rcptFix.assistant.parseReceiptEmail('owner-1',{
+  from:'receipts@paybyphone.com',emailVerification:{dkimAligned:true,dmarcPass:true,verifiedDomain:12345},subject:'Zone 50123',text:'Total paid: $5.00 USD'
+ })).code,'unverified_sender');
+ // Ambiguous $ for unknown zone without region/ISO fails closed; region:'CA' resolves CAD cleanly.
+ assert.equal((await rcptFix.assistant.parseReceiptEmail('owner-1',{
+  from:'receipts@paybyphone.com',emailVerification:vAuth,subject:'Zone 88888',text:'Total paid: $6.25'
+ })).code,'unparseable_receipt');
+ const caRegion=await rcptFix.assistant.parseReceiptEmail('owner-1',{
+  from:'receipts@paybyphone.com',emailVerification:vAuth,region:'CA',subject:'Zone 88888',text:'Total paid: $6.25 for 1.5 hours'
+ });
+ assert.equal(caRegion.ok,true);
+ assert.equal(caRegion.expense.currency,'CAD');
+ assert.equal(caRegion.expense.durationMinutes,90);
+ // Compound duration 1 hour 30 minutes -> 90 minutes (not 60); unsupported decimal minutes -> null.
+ const compound=await rcptFix.assistant.parseReceiptEmail('owner-1',{
+  from:'receipts@paybyphone.com',emailVerification:vAuth,subject:'Zone 50123',text:'Duration: 1 hour 30 minutes\nTotal paid: $6.00 USD'
+ });
+ assert.equal(compound.ok,true);
+ assert.equal(compound.expense.durationMinutes,90);
+ const unsupportedDur=await rcptFix.assistant.parseReceiptEmail('owner-1',{
+  from:'receipts@paybyphone.com',emailVerification:vAuth,subject:'Zone 50123',text:'Duration: 1.5 minutes\nTotal paid: $1.00 USD'
+ });
+ assert.equal(unsupportedDur.ok,true);
+ assert.equal(unsupportedDur.expense.durationMinutes,null);
 });
