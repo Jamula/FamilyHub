@@ -256,9 +256,14 @@ export function normalizeNestDevice(raw) {
   if (!isObject(raw) || !isSafeId(raw.id) || !ROOMS.has(raw.room)) {
     throw Error('Invalid device record');
   }
-  const provider = raw.provider === PROVIDERS.HOME_ASSISTANT_ALEXA
-    ? PROVIDERS.HOME_ASSISTANT_ALEXA
-    : PROVIDERS.NEST_SDM;
+  let provider;
+  if (raw.provider === undefined || raw.provider === PROVIDERS.NEST_SDM) {
+    provider = PROVIDERS.NEST_SDM;
+  } else if (raw.provider === PROVIDERS.HOME_ASSISTANT_ALEXA) {
+    provider = PROVIDERS.HOME_ASSISTANT_ALEXA;
+  } else {
+    throw Error('Invalid device record');
+  }
   const traits = {};
   const supported = new Set();
   if (isObject(raw.traits)) {
@@ -1053,7 +1058,10 @@ export function createHomeHubNestAdapter({
         await emitAudit({ operation: 'camera_media', outcome: 'denied', code: 'bridge_disabled', member, deviceId, room: device.room, requestId, provider: device.provider });
         return Object.freeze({ ok: false, code: 'bridge_disabled', error: 'Alexa bridge is disabled' });
       }
-      if (!(await isAllowed(member, device, 'media_read', { trait: requiredTrait, mediaKind, purpose }))) {
+      // AI actors cannot downgrade purpose to bypass authorization or per-use consent.
+      const aiAccess = member.isAi === true || purpose === 'ai_analysis';
+      const effectivePurpose = aiAccess ? 'ai_analysis' : 'member_view';
+      if (!(await isAllowed(member, device, 'media_read', { trait: requiredTrait, mediaKind, purpose: effectivePurpose }))) {
         await emitAudit({ operation: 'camera_media', outcome: 'denied', code: 'forbidden', member, deviceId, room: device.room, requestId, provider: device.provider });
         return Object.freeze({ ok: false, code: 'forbidden', error: 'Camera media access denied' });
       }
@@ -1062,8 +1070,6 @@ export function createHomeHubNestAdapter({
         return Object.freeze({ ok: false, code: 'unsupported_trait', error: 'Device does not support requested camera media trait' });
       }
 
-      // AI actors cannot downgrade purpose to bypass per-use consent.
-      const aiAccess = member.isAi === true || purpose === 'ai_analysis';
       if (aiAccess) {
         const currentTime = now();
         const validShape =
@@ -1154,22 +1160,25 @@ export function createHomeHubNestAdapter({
       if (!isObject(event) || !isSafeId(event.eventId) || !isSafeId(event.deviceId) || typeof event.trait !== 'string') {
         return Object.freeze({ ok: false, code: 'invalid_event', error: 'Invalid event payload' });
       }
+      const eventId = event.eventId;
+      const deviceId = event.deviceId;
       const normalizedTrait = resolveTrait(event.trait);
       if (!normalizedTrait) {
-        await emitAudit({ operation: 'ingest_event', outcome: 'denied', code: 'unsupported_trait', deviceId: event.deviceId, requestId: event.eventId });
+        await emitAudit({ operation: 'ingest_event', outcome: 'denied', code: 'unsupported_trait', deviceId, requestId: eventId });
         return Object.freeze({ ok: false, code: 'unsupported_trait', error: 'Event trait is not supported' });
       }
       const ts = parseTimestamp(event.timestamp);
       const currentTime = now();
       if (ts === null || ts < currentTime - maxEventAgeMs || ts > currentTime + maxFutureSkewMs) {
-        await emitAudit({ operation: 'ingest_event', outcome: 'denied', code: 'stale_event', deviceId: event.deviceId, requestId: event.eventId });
+        await emitAudit({ operation: 'ingest_event', outcome: 'denied', code: 'stale_event', deviceId, requestId: eventId });
         return Object.freeze({ ok: false, code: 'stale_event', error: 'Event timestamp is stale or out of range' });
       }
-      const watermarkKey = `${event.deviceId}:${normalizedTrait}`;
+      const sanitizedData = sanitizeEventPayload(normalizedTrait, event.data);
+      const watermarkKey = `${deviceId}:${normalizedTrait}`;
       let outcome;
       try {
         outcome = await runAtomicEventAccept({
-          eventId: event.eventId,
+          eventId,
           watermarkKey,
           timestamp: ts,
           minTimestamp: currentTime - maxEventAgeMs
@@ -1178,29 +1187,29 @@ export function createHomeHubNestAdapter({
         outcome = null;
       }
       if (outcome?.status === 'duplicate') {
-        await emitAudit({ operation: 'ingest_event', outcome: 'ignored', code: 'duplicate_event', deviceId: event.deviceId, requestId: event.eventId, replayed: true });
+        await emitAudit({ operation: 'ingest_event', outcome: 'ignored', code: 'duplicate_event', deviceId, requestId: eventId, replayed: true });
         return Object.freeze({ ok: false, code: 'duplicate_event', error: 'Duplicate event ignored' });
       }
       if (outcome?.status === 'stale') {
-        await emitAudit({ operation: 'ingest_event', outcome: 'denied', code: 'stale_event', deviceId: event.deviceId, requestId: event.eventId });
+        await emitAudit({ operation: 'ingest_event', outcome: 'denied', code: 'stale_event', deviceId, requestId: eventId });
         return Object.freeze({ ok: false, code: 'stale_event', error: 'Out-of-order stale event rejected' });
       }
       if (outcome?.status !== 'accepted') {
-        await emitAudit({ operation: 'ingest_event', outcome: 'error', code: 'storage_unavailable', deviceId: event.deviceId, requestId: event.eventId });
+        await emitAudit({ operation: 'ingest_event', outcome: 'error', code: 'storage_unavailable', deviceId, requestId: eventId });
         return Object.freeze({ ok: false, code: 'storage_unavailable', error: 'Event store unavailable' });
       }
 
       const isCameraEvent = CAMERA_EVENT_TRAITS.has(normalizedTrait);
       const sanitized = Object.freeze({
-        eventId: event.eventId,
-        deviceId: event.deviceId,
+        eventId,
+        deviceId,
         trait: normalizedTrait,
         timestamp: ts,
         hasMedia: isCameraEvent,
         mediaExposed: false,
-        data: sanitizeEventPayload(normalizedTrait, event.data)
+        data: sanitizedData
       });
-      await emitAudit({ operation: 'ingest_event', outcome: 'allowed', code: 'ok', deviceId: event.deviceId, requestId: event.eventId });
+      await emitAudit({ operation: 'ingest_event', outcome: 'allowed', code: 'ok', deviceId, requestId: eventId });
       return Object.freeze({ ok: true, accepted: true, event: sanitized });
     }
   });

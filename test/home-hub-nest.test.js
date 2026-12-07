@@ -354,6 +354,8 @@ test('normalizeNestDevice strips secrets, stream URLs, tokens, and unknown trait
   assert.throws(() => normalizeNestDevice(null), /Invalid device record/);
   assert.throws(() => normalizeNestDevice({ id: 'bad/id', room: 'family' }), /Invalid device record/);
   assert.throws(() => normalizeNestDevice({ id: 'ok-1', room: 'garage' }), /Invalid device record/);
+  assert.throws(() => normalizeNestDevice({ id: 'ok-1', room: 'family', provider: 'nest-sdm-v2' }), /Invalid device record/);
+  assert.throws(() => normalizeNestDevice({ id: 'ok-1', room: 'family', provider: '' }), /Invalid device record/);
 });
 
 test('authentication, room isolation, and default-deny authorization protect reads and controls', async () => {
@@ -1742,6 +1744,35 @@ test('camera media blocks unconsented AI access, enforces single-use consent, an
   assert.equal(replayOriginal.ok, false);
   assert.equal(replayOriginal.code, 'media_consent_required');
   assert.equal(hMutate.calls.media, 1);
+
+  // AI actor supplying purpose:'member_view' still passes effective purpose:'ai_analysis' to authorizeDevice
+  const seenPurposes = [];
+  const hPolicyAi = createHarness({
+    options: {
+      authorizeDevice: async ({ purpose }) => {
+        seenPurposes.push(purpose);
+        return purpose === 'member_view';
+      }
+    }
+  });
+  const aiDeniedByPolicy = await hPolicyAi.adapter.requestCameraMedia('sess-ai', {
+    deviceId: 'nest-cam-porch',
+    mediaKind: 'snapshot',
+    purpose: 'member_view',
+    requestId: 'm-ai-policy-purpose',
+    consent: {
+      consentId: 'cons-ai-policy',
+      deviceId: 'nest-cam-porch',
+      mediaKind: 'snapshot',
+      purpose: 'ai_analysis',
+      expiresAt: BASE_TIME + 60_000,
+      ownerApproved: true
+    }
+  });
+  assert.equal(aiDeniedByPolicy.ok, false);
+  assert.equal(aiDeniedByPolicy.code, 'forbidden');
+  assert.deepEqual(seenPurposes, ['ai_analysis']);
+  assert.equal(hPolicyAi.calls.media, 0);
 });
 
 test('camera media consent rechecks expiry across async hooks and retains unexpired IDs at capacity', async () => {
@@ -2065,6 +2096,26 @@ test('ingestEvent rejects stale, future-skewed, out-of-order, duplicate, and uns
   ]);
   assert.equal(concurrentDupResults.filter(r => r.ok === true).length, 1);
   assert.equal(concurrentDupResults.filter(r => r.code === 'duplicate_event').length, 1);
+
+  // Mutating event immediately after calling ingestEvent cannot leak unvalidated IDs or URLs
+  const mutableEvt = {
+    eventId: 'evt-mut-orig',
+    deviceId: 'nest-cam-porch',
+    trait: 'camera_motion',
+    timestamp: BASE_TIME - 500,
+    data: { eventSessionId: 'sess-orig', active: true }
+  };
+  const mutPromise = h.adapter.ingestEvent(mutableEvt);
+  mutableEvt.eventId = 'rtsps://private.example/mutated-id';
+  mutableEvt.deviceId = 'rtsps://private.example/mutated-dev';
+  mutableEvt.data = { eventSessionId: 'rtsps://private.example/stream?token=secret', active: false };
+  const mutRes = await mutPromise;
+  assert.equal(mutRes.ok, true);
+  assert.equal(mutRes.event.eventId, 'evt-mut-orig');
+  assert.equal(mutRes.event.deviceId, 'nest-cam-porch');
+  assert.deepEqual(mutRes.event.data, { eventSessionId: 'sess-orig', active: true });
+  assert.doesNotMatch(JSON.stringify(mutRes), /rtsps:\/\/|mutated|token=secret/);
+  assert.doesNotMatch(JSON.stringify(h.auditLogs.at(-1)), /rtsps:\/\/|mutated/);
 
   // Concurrent out-of-order deliveries never regress the watermark
   const [concNewer, concOlder] = await Promise.all([
