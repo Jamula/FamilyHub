@@ -102,6 +102,8 @@ async function sha256Hex(value) {
  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+const PAYMENT_CARD_PATTERN = /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/;
+
 export function redactSensitiveText(text, extraSecrets = []) {
  if (typeof text !== 'string') return '';
  let out = text;
@@ -119,7 +121,7 @@ export function redactSensitiveText(text, extraSecrets = []) {
   }
  }
  // Payment card-like numbers (13-19 digits with optional spaces or hyphens).
- out = out.replace(/(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/g, '[REDACTED_PAYMENT]');
+ out = out.replace(new RegExp(PAYMENT_CARD_PATTERN.source, 'g'), '[REDACTED_PAYMENT]');
  // Labeled sensitive identifiers containing digits (membership, serial, card, account, routing, CVV, SSN, PIN).
  out = out.replace(
   /\b(membership(?:\s*(?:id|number|no|#))?|member(?:\s*(?:id|number|no|#))?|serial(?:\s*(?:number|no|#))?|s\/n|card(?:\s*(?:number|no|#))?|account(?:\s*(?:number|no|#))?|routing(?:\s*(?:number|no|#))?)\s*[:=#-]?\s*(?=[A-Za-z0-9-]*\d)[A-Za-z0-9][A-Za-z0-9-]{2,}/gi,
@@ -670,7 +672,15 @@ export function createOutboundCallWorkflow({
       error: `Sensitive verification values must be strings of at least ${MIN_SENSITIVE_VALUE_LENGTH} characters.`
      };
     }
-    normalizedSensitiveEntries.push([field, value.trim()]);
+    const trimmedValue = value.trim();
+    if (PAYMENT_CARD_PATTERN.test(trimmedValue)) {
+     return {
+      ok: false,
+      code: 'payment_disclosure_blocked',
+      error: 'Payment and financial credentials cannot be disclosed in an outbound call.'
+     };
+    }
+    normalizedSensitiveEntries.push([field, trimmedValue]);
    }
 
    let normalizedHours = null;
@@ -891,6 +901,8 @@ export function createOutboundCallWorkflow({
    try {
     const providerResult = await provider.dispatch(
      Object.freeze({
+      ownerId: actor.id,
+      ownerScopedCallId: receiptKey,
       requestId,
       approvalId,
       approvedScope: approval.scopeSummary,
@@ -1273,6 +1285,9 @@ export function createOutboundCallWorkflow({
    try {
     const providerResult = await provider.commit(
      Object.freeze({
+      ownerId: actor.id,
+      ownerScopedCommitmentId: commitKey,
+      ownerScopedSourceCallId: sourceKey,
       requestId,
       commitmentApprovalId,
       sourceCallRequestId,

@@ -1368,9 +1368,20 @@ test('isolates cached call and commitment receipts across verified owners and ha
  assert.equal(owner2Audit.ok, true);
  assert.deepEqual(owner2Audit.entries, []);
 
- // Owner-2 audit entries remain isolated to Owner-2.
+ // Owner-2 audit entries remain isolated to Owner-2; two owners reusing the same requestId get distinct owner-scoped provider IDs.
  assert.equal(
-  (await f.approveScope({ approvalId: 'appr-owner2-only' }, 'owner-2-session')).ok,
+  (
+   await f.approveScope(
+    {
+     approvalId: 'appr-owner2-only',
+     destinationName: 'Synthetic Other Store',
+     destinationNumber: '+12065550199',
+     scopeSummary: 'Verify second owner inquiry.',
+     allowedSensitiveFields: ['serial_number']
+    },
+    'owner-2-session'
+   )
+  ).ok,
   true
  );
  const owner2AuditAfter = await f.workflow.getAuditLog('owner-2-session');
@@ -1379,6 +1390,21 @@ test('isolates cached call and commitment receipts across verified owners and ha
  assert.equal(owner2AuditAfter.entries[0].approvalId, 'appr-owner2-only');
  const owner1AuditAfter = await f.workflow.getAuditLog('owner-session');
  assert.ok(owner1AuditAfter.entries.every(entry => entry.ownerId === 'owner-1'));
+
+ // Payment-card-like value disguised under an approved serial_number field is still blocked.
+ const disguisedCard = await f.workflow.executeCall('owner-2-session', {
+  requestId: 'req-disguised-card',
+  approvalId: 'appr-owner2-only',
+  destinationName: 'Synthetic Other Store',
+  destinationNumber: '+12065550199',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: 'Verify second owner inquiry.',
+  discloseAiIdentity: true,
+  sensitiveValues: { serial_number: '4111-1111-1111-1111' }
+ });
+ assert.equal(disguisedCard.ok, false);
+ assert.equal(disguisedCard.code, 'payment_disclosure_blocked');
 
  // Owner-1 reusing same requestId with different sensitive value, shortcutName or businessHours conflicts.
  const diffSecret = await f.workflow.executeCall('owner-session', {
@@ -1440,11 +1466,56 @@ test('isolates cached call and commitment receipts across verified owners and ha
  assert.equal(commitRes.ok, true);
  assert.equal(commitRes.commitment.confirmationRef, 'CONF-[REDACTED]');
  assert.ok(!JSON.stringify(commitRes.commitment).includes('9912345'));
+ assert.equal(f.committed[0].ownerScopedSourceCallId, 'owner-1:shared-req-1');
+ assert.equal(f.committed[0].ownerScopedCommitmentId, 'owner-1:shared-commit-1');
 
  // Owner-2 submitting identical commitment request must NOT receive Owner-1 cached commitment.
  const owner2Commit = await f.workflow.executeCommitment('owner-2-session', commitReq);
  assert.equal(owner2Commit.ok, false);
  assert.equal(owner2Commit.code, 'commitment_approval_missing');
+
+ // Owner-2 can independently reuse requestId 'shared-req-1' and 'shared-commit-1' with distinct owner-scoped provider IDs.
+ const owner2OwnCall = await f.workflow.executeCall('owner-2-session', {
+  requestId: 'shared-req-1',
+  approvalId: 'appr-owner2-only',
+  destinationName: 'Synthetic Other Store',
+  destinationNumber: '+12065550199',
+  useCase: USE_CASES.PICKUP_ORDER_INQUIRY,
+  mode: CALL_MODES.DIAL_HANDOFF,
+  brief: 'Verify second owner inquiry.',
+  discloseAiIdentity: true,
+  sensitiveValues: { serial_number: 'SYN-O2-1234' }
+ });
+ assert.equal(owner2OwnCall.ok, true);
+ assert.equal(f.dispatched[0].ownerScopedCallId, 'owner-1:shared-req-1');
+ assert.equal(f.dispatched[1].ownerScopedCallId, 'owner-2:shared-req-1');
+
+ assert.equal(
+  (
+   await f.approveCommit(
+    {
+     commitmentApprovalId: 'commit-owner2-own',
+     sourceCallRequestId: 'shared-req-1',
+     summary: 'Confirm owner-2 pickup',
+     terms: 'Owner-2 pickup terms'
+    },
+    'owner-2-session',
+    ['SYN-O2-1234']
+   )
+  ).ok,
+  true
+ );
+ const owner2OwnCommit = await f.workflow.executeCommitment('owner-2-session', {
+  requestId: 'shared-commit-1',
+  commitmentApprovalId: 'commit-owner2-own',
+  sourceCallRequestId: 'shared-req-1',
+  commitmentType: COMMITMENT_TYPES.PURCHASE_ORDER,
+  amountCents: 2850,
+  terms: 'Owner-2 pickup terms'
+ });
+ assert.equal(owner2OwnCommit.ok, true);
+ assert.equal(f.committed[1].ownerScopedSourceCallId, 'owner-2:shared-req-1');
+ assert.equal(f.committed[1].ownerScopedCommitmentId, 'owner-2:shared-commit-1');
 
  // Failed call callId is also redacted.
  const failFixture = createFixture({
