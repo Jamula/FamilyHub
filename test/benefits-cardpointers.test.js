@@ -1842,4 +1842,96 @@ test('review regressions round 3: numeric PANs, future freshness/tx, partial car
   fetchImpl: async () => { throw Error('should not fetch'); }
  });
  assert.equal((await rejectTokAdapter.discoverCapabilities()).reason, 'missing_credentials');
+
+ // 6. Round-5 regressions: canonical expiry boundaries, shared provider ID promoting fallback to acct:, alias collision disambiguation by profile, added_date != periodStart, word-boundary merchant match (Gap vs Singapore), exact-ref contradictory timestamp, conflicting posted credit amounts, charge dedupe/supersession, and receiptId PAN screening.
+ const kDateOnly = normalizePromotionKey({ merchant: 'M', title: 'T', periodKey: '2026-12', expiration: '2026-12-31', valueCents: 1000 });
+ const kIsoEnd = normalizePromotionKey({ merchant: 'M', title: 'T', periodKey: '2026-12', expiration: '2026-12-31T23:59:59Z', valueCents: 1000 });
+ assert.equal(kDateOnly, kIsoEnd);
+
+ // Shared provider ID merges fallback card: with explicit acct: (promoting to acct:).
+ const promotedCards = deduplicateCards([
+  { id: 'prov-merge', bank: 'SyntheticBank', card: 'Plat', profile: 'p1', last4: '5555' },
+  { id: 'prov-merge', accountId: 'acct-promoted', bank: 'SyntheticBank', card: 'Plat', profile: 'p1', last4: '5555' }
+ ]);
+ assert.equal(promotedCards.cards.length, 1);
+ assert.equal(promotedCards.cards[0].stableAccountId, 'acct:acct-promoted');
+
+ // Shared cardId alias across two distinct accounts: profile disambiguates, ambiguous offer without profile is dropped.
+ const aliasCards = deduplicateCards([
+  { id: 'shared-alias', accountId: 'acct-p1', bank: 'SyntheticBank', card: 'Card', profile: 'p1' },
+  { id: 'shared-alias', accountId: 'acct-p2', bank: 'SyntheticBank', card: 'Card', profile: 'p2' }
+ ]).cards;
+ const aliasOffers = deduplicateOffers([
+  { id: 'ao-p2', cardId: 'shared-alias', profile: 'p2', merchant: 'SyntheticShop', title: 'Offer', valueCents: 500 },
+  { id: 'ao-ambig', cardId: 'shared-alias', merchant: 'SyntheticShop', title: 'Offer 2', valueCents: 500 }
+ ], aliasCards);
+ assert.equal(aliasOffers.entitlements.length, 1);
+ assert.equal(aliasOffers.entitlements[0].stableAccountId, 'acct:acct-p2');
+ assert.equal(aliasOffers.droppedInvalidCount, 1);
+
+ // added_date does NOT restrict earlier Dec 3 credit; Gap does NOT match Singapore Airlines; Nov 15 exact-ref credit rejected for Dec; conflicting posted credit amounts -> UNVERIFIED; duplicate/superseded charges deduplicated.
+ const r5Ents = deduplicateOffers([
+  { id: 'o-gap', cardId: 'wc', merchant: 'Gap', title: 'Gap $10', cadence: 'monthly', periodKey: '2026-12', added_date: '2026-12-05', expiration: '2026-12-31', valueCents: 1000, status: 'active' },
+  { id: 'o-added', cardId: 'wc', merchant: 'SyntheticAdded', title: 'Added Dec 5', cadence: 'monthly', periodKey: '2026-12', added_date: '2026-12-05', expiration: '2026-12-31', valueCents: 1000, status: 'active' },
+  { id: 'o-conf', cardId: 'wc', merchant: 'SyntheticConf', title: 'Conflicting Credit', cadence: 'monthly', periodKey: '2026-12', valueCents: 1500, status: 'active' },
+  { id: 'o-chg', cardId: 'wc', merchant: 'SyntheticChgDup', title: 'Charge Dedupe', cadence: 'monthly', periodKey: '2026-12', valueCents: 1500, status: 'active' }
+ ], walletCards).entitlements;
+ const gapEnt = r5Ents.find(e => e.merchant === 'Gap');
+ const addedEnt = r5Ents.find(e => e.merchant === 'SyntheticAdded');
+ const confEnt = r5Ents.find(e => e.merchant === 'SyntheticConf');
+ const chgEnt = r5Ents.find(e => e.merchant === 'SyntheticChgDup');
+
+ const r5Rec = reconcileEntitlements({
+  entitlements: [gapEnt, addedEnt, confEnt, chgEnt],
+  cards: walletCards,
+  cardPointersFreshness: cpFresh,
+  financialFreshness: finFresh,
+  now: fixedNow,
+  financialEvidence: [
+   // Singapore Airlines must NOT match Gap; Nov 15 credit with exact entitlementId must NOT match Dec Gap.
+   { id: 'tx-sg', accountId: 'acct-c', merchant: 'Singapore Airlines', type: 'statement_credit', status: 'posted', amountCents: 1000, postedAt: '2026-12-03T10:00:00Z' },
+   { id: 'tx-nov-ref', entitlementId: gapEnt.entitlementId, accountId: 'acct-c', type: 'statement_credit', status: 'posted', amountCents: 1000, postedAt: '2026-11-15T10:00:00Z' },
+   // Dec 3 credit matches Dec offer added Dec 5.
+   { id: 'tx-dec3', accountId: 'acct-c', merchant: 'SyntheticAdded', type: 'statement_credit', status: 'posted', amountCents: 1000, postedAt: '2026-12-03T10:00:00Z' },
+   // Conflicting posted copies (600c vs 1500c) for same tx ID -> UNVERIFIED regardless of order.
+   { id: 'tx-conflict-id', accountId: 'acct-c', merchant: 'SyntheticConf', type: 'statement_credit', status: 'posted', amountCents: 600, postedAt: '2026-12-03T10:00:00Z' },
+   { id: 'tx-conflict-id', accountId: 'acct-c', merchant: 'SyntheticConf', type: 'statement_credit', status: 'posted', amountCents: 1500, postedAt: '2026-12-03T10:00:00Z' },
+   // Duplicate posted charge + superseded pending charge + matching $6 credit -> VERIFIED_UNUSED with $9 remaining!
+   { id: 'chg-dup', accountId: 'acct-c', merchant: 'SyntheticChgDup', type: 'charge', status: 'pending', amountCents: 600, postedAt: '2026-12-02T10:00:00Z' },
+   { id: 'chg-dup', accountId: 'acct-c', merchant: 'SyntheticChgDup', type: 'charge', status: 'posted', amountCents: 600, postedAt: '2026-12-03T10:00:00Z' },
+   { id: 'chg-dup', accountId: 'acct-c', merchant: 'SyntheticChgDup', type: 'charge', status: 'posted', amountCents: 600, postedAt: '2026-12-03T10:00:00Z' },
+   { id: 'cr-chg-6', accountId: 'acct-c', merchant: 'SyntheticChgDup', type: 'statement_credit', status: 'posted', amountCents: 600, postedAt: '2026-12-04T10:00:00Z' }
+  ]
+ });
+ assert.equal(r5Rec.entitlements.find(e => e.merchant === 'Gap').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(r5Rec.entitlements.find(e => e.merchant === 'SyntheticAdded').status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+ assert.equal(r5Rec.entitlements.find(e => e.merchant === 'SyntheticConf').status, RECONCILIATION_STATUS.UNVERIFIED);
+ assert.equal(r5Rec.entitlements.find(e => e.merchant === 'SyntheticConf').redeemedAmountCents, 0);
+ assert.equal(r5Rec.entitlements.find(e => e.merchant === 'SyntheticChgDup').status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+ assert.equal(r5Rec.entitlements.find(e => e.merchant === 'SyntheticChgDup').remainingAmountCents, 900);
+
+ // MCP updateRedemption screens PAN-like receiptId and falls back to idempotencyKey.
+ const panReceiptMock = makeMockMcpFetch({
+  tools: [...OFFICIAL_READ_TOOLS.map(name => ({ name })), { name: 'update_offer_redemption' }],
+  writeHandler: async (_args, payload) => mcpJsonResponse({
+   jsonrpc: '2.0',
+   id: payload.id,
+   result: { structuredContent: { ok: true, receiptId: '4111111111111111' } }
+  })
+ });
+ const panReceiptAdapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'tok-ok',
+  fetchImpl: panReceiptMock.fetchImpl,
+  writeToolName: 'update_offer_redemption',
+  now: fixedNow
+ });
+ const panRecWrite = await panReceiptAdapter.updateRedemption({
+  entitlementId: gapEnt.entitlementId,
+  offerId: 'o-gap',
+  stableAccountId: gapEnt.stableAccountId,
+  targetStatus: 'redeemed',
+  idempotencyKey: 'safe-idem-receipt'
+ });
+ assert.equal(panRecWrite.ok, true);
+ assert.equal(panRecWrite.providerReceipt, 'safe-idem-receipt');
 });
