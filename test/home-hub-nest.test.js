@@ -429,6 +429,59 @@ test('authentication, room isolation, and default-deny authorization protect rea
   assert.equal(childControl.ok, false);
   assert.equal(childControl.code, 'forbidden');
   assert.equal(h.calls.execute, 0);
+
+  // Trait selection is snapshotted before async authorization and filters nested device.traits (online & offline)
+  const mutableTraits = ['temperature'];
+  let releaseTraitAuthz;
+  const traitAuthzPending = new Promise(resolve => {
+    releaseTraitAuthz = resolve;
+  });
+  let markTraitAuthzEntered;
+  const traitAuthzEntered = new Promise(resolve => {
+    markTraitAuthzEntered = resolve;
+  });
+  const hTraitScoped = createHarness({
+    options: {
+      authorizeDevice: async ({ traits }) => {
+        markTraitAuthzEntered();
+        await traitAuthzPending;
+        return Array.isArray(traits) && traits.length === 1 && traits[0] === 'temperature';
+      }
+    }
+  });
+  const scopedStatusPromise = hTraitScoped.adapter.getDeviceStatus('sess-owner', {
+    deviceId: 'nest-thermostat-living',
+    traits: mutableTraits
+  });
+  await traitAuthzEntered;
+  // Mutating caller array mid-authorization must not expose unapproved 'info' trait
+  mutableTraits[0] = 'info';
+  releaseTraitAuthz();
+  const scopedOnline = await scopedStatusPromise;
+  assert.equal(scopedOnline.ok, true);
+  assert.deepEqual(Object.keys(scopedOnline.traits), ['temperature']);
+  assert.deepEqual(Object.keys(scopedOnline.device.traits), ['temperature']);
+  assert.equal('info' in scopedOnline.device.traits, false);
+
+  // Offline status response also filters nested device.traits to the authorized selection
+  const hTraitOffline = createHarness({
+    options: {
+      authorizeDevice: async ({ traits }) => Array.isArray(traits) && traits.length === 1 && traits[0] === 'temperature'
+    }
+  });
+  hTraitOffline.devices.set(
+    'nest-thermostat-living',
+    thermostatFixture({ online: false })
+  );
+  const scopedOffline = await hTraitOffline.adapter.getDeviceStatus('sess-owner', {
+    deviceId: 'nest-thermostat-living',
+    traits: ['temperature']
+  });
+  assert.equal(scopedOffline.ok, true);
+  assert.equal(scopedOffline.status, 'offline');
+  assert.deepEqual(Object.keys(scopedOffline.traits), ['temperature']);
+  assert.deepEqual(Object.keys(scopedOffline.device.traits), ['temperature']);
+  assert.equal('info' in scopedOffline.device.traits, false);
 });
 
 test('unsupported traits, unsupported commands, invalid params, and Alexa bridge gating fail closed', async () => {
@@ -1388,6 +1441,44 @@ test('cancellation via AbortSignal and default sleep backoff behave cleanly', as
   // Late provider rejection after cancellation must not surface as an unhandled rejection
   rejectIgnoredMedia(Error('late provider failure'));
   await new Promise(resolve => setImmediate(resolve));
+
+  // Cancellation between scheduling runWithTimeout microtask and invoking executeCommand does not dispatch and releases claim
+  const microAbort = new AbortController();
+  let releasedMicroClaim = 0;
+  let microClaimed = false;
+  const hMicroAbort = createHarness({
+    options: {
+      store: {
+        claimControl: async () => {
+          microClaimed = true;
+          // Schedule abort two microtasks out: after executeControl resumes into runWithTimeout
+          // (which queues providerPromise's .then) and before that queued callback runs.
+          Promise.resolve().then(() => Promise.resolve().then(() => microAbort.abort()));
+          return { status: 'claimed' };
+        },
+        setControl: async () => {},
+        releaseControl: async () => {
+          releasedMicroClaim++;
+          microClaimed = false;
+        },
+        consumeConsent: async () => true,
+        acceptEvent: async () => ({ status: 'accepted' })
+      }
+    }
+  });
+  const microCancelled = await hMicroAbort.adapter.executeControl('sess-owner', {
+    deviceId: 'nest-thermostat-living',
+    command: 'thermostat.set_eco',
+    params: { mode: 'OFF' },
+    requestId: 'req-micro-abort',
+    approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_eco', requestId: 'req-micro-abort' },
+    signal: microAbort.signal
+  });
+  assert.equal(microCancelled.ok, false);
+  assert.equal(microCancelled.code, 'cancelled');
+  assert.equal(hMicroAbort.calls.execute, 0);
+  assert.equal(releasedMicroClaim, 1);
+  assert.equal(microClaimed, false);
 
   // Already-dispatched executeControl whose provider ignores signal settles immediately as uncertain_outcome
   const execAbort = new AbortController();

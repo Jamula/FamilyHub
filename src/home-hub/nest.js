@@ -593,6 +593,7 @@ export function createHomeHubNestAdapter({
     let timedOut = false;
     let onParentAbort;
     let timer;
+    let dispatched = false;
     const timeoutPromise = new Promise((_, reject) => {
       timer = setTimeout(() => {
         timedOut = true;
@@ -600,7 +601,13 @@ export function createHomeHubNestAdapter({
         reject(Object.assign(Error('Provider timeout'), { code: 'timeout' }));
       }, timeoutMs);
     });
-    const providerPromise = Promise.resolve().then(() => fn({ signal: controller.signal }));
+    const providerPromise = Promise.resolve().then(() => {
+      if (signal?.aborted || controller.signal.aborted) {
+        throw Object.assign(Error('Cancelled'), { code: 'cancelled', preDispatch: true });
+      }
+      dispatched = true;
+      return fn({ signal: controller.signal });
+    });
     providerPromise.catch(() => {});
     const racers = [providerPromise, timeoutPromise];
     if (signal) {
@@ -608,7 +615,12 @@ export function createHomeHubNestAdapter({
         new Promise((_, reject) => {
           onParentAbort = () => {
             controller.abort();
-            reject(Object.assign(Error('Cancelled'), { code: 'cancelled' }));
+            reject(
+              Object.assign(Error('Cancelled'), {
+                code: 'cancelled',
+                ...(!dispatched ? { preDispatch: true } : {})
+              })
+            );
           };
           signal.addEventListener('abort', onParentAbort, { once: true });
         })
@@ -618,7 +630,12 @@ export function createHomeHubNestAdapter({
       return await Promise.race(racers);
     } catch (err) {
       if (timedOut) throw Object.assign(Error('Provider timeout'), { code: 'timeout' });
-      if (signal?.aborted) throw Object.assign(Error('Cancelled'), { code: 'cancelled' });
+      if (signal?.aborted) {
+        throw Object.assign(Error('Cancelled'), {
+          code: 'cancelled',
+          ...(!dispatched ? { preDispatch: true } : {})
+        });
+      }
       throw err;
     } finally {
       clearTimeout(timer);
@@ -732,6 +749,7 @@ export function createHomeHubNestAdapter({
       if (!isSafeId(deviceId) || (traits !== undefined && (!Array.isArray(traits) || !traits.length || traits.some(t => typeof t !== 'string')))) {
         return Object.freeze({ ok: false, code: 'invalid_request', error: 'Invalid status request' });
       }
+      const requestedTraits = traits === undefined ? undefined : Object.freeze([...traits]);
       const member = await resolveMember(session);
       if (!member) {
         await emitAudit({ operation: 'get_status', outcome: 'denied', code: 'unauthenticated', deviceId });
@@ -755,12 +773,12 @@ export function createHomeHubNestAdapter({
         await emitAudit({ operation: 'get_status', outcome: 'denied', code: 'bridge_disabled', member, deviceId, room: device.room, provider: device.provider });
         return Object.freeze({ ok: false, code: 'bridge_disabled', error: 'Alexa bridge is disabled' });
       }
-      if (!(await isAllowed(member, device, 'read', { traits }))) {
+      if (!(await isAllowed(member, device, 'read', { traits: requestedTraits }))) {
         await emitAudit({ operation: 'get_status', outcome: 'denied', code: 'forbidden', member, deviceId, room: device.room, provider: device.provider });
         return Object.freeze({ ok: false, code: 'forbidden', error: 'Device access denied' });
       }
-      if (traits !== undefined) {
-        const unsupported = traits.filter(t => !SUPPORTED_TRAIT_SET.has(t) || !device.supportedTraits.includes(t));
+      if (requestedTraits !== undefined) {
+        const unsupported = requestedTraits.filter(t => !SUPPORTED_TRAIT_SET.has(t) || !device.supportedTraits.includes(t));
         if (unsupported.length) {
           await emitAudit({ operation: 'get_status', outcome: 'denied', code: 'unsupported_trait', member, deviceId, room: device.room, provider: device.provider });
           return Object.freeze({
@@ -771,9 +789,12 @@ export function createHomeHubNestAdapter({
           });
         }
       }
-      const selectedTraits = traits
-        ? Object.freeze(Object.fromEntries(traits.map(t => [t, device.traits[t] ?? Object.freeze({})])))
+      const selectedTraits = requestedTraits
+        ? Object.freeze(Object.fromEntries(requestedTraits.map(t => [t, device.traits[t] ?? Object.freeze({})])))
         : device.traits;
+      const responseDevice = requestedTraits
+        ? Object.freeze({ ...device, traits: selectedTraits })
+        : device;
       if (!device.online) {
         await emitAudit({ operation: 'get_status', outcome: 'degraded', code: 'device_offline', member, deviceId, room: device.room, provider: device.provider });
         return Object.freeze({
@@ -781,7 +802,7 @@ export function createHomeHubNestAdapter({
           status: 'offline',
           online: false,
           stale: true,
-          device,
+          device: responseDevice,
           traits: selectedTraits,
           recovery: offlineRecovery(device)
         });
@@ -792,7 +813,7 @@ export function createHomeHubNestAdapter({
         status: 'online',
         online: true,
         stale: false,
-        device,
+        device: responseDevice,
         traits: selectedTraits
       });
     },
