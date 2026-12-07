@@ -7,7 +7,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_NOTE_LENGTH = 300;
 const MAX_ID_LENGTH = 160;
 const MAX_TEXT_LENGTH = 200;
-const RAW_CARD_NUMBER_PATTERN = /\b(?:\d[ -]?){12,18}\d\b/;
+const RAW_CARD_NUMBER_PATTERN = /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const PROHIBITED_PURCHASE_ACTIONS = new Set(['purchase', 'order', 'checkout', 'auto_purchase', 'spend']);
 
@@ -69,7 +69,8 @@ export const WRITE_ACTIONS = Object.freeze({
  SYNC_REDEMPTION_STATUS: 'sync_redemption_status',
  MARK_REDEEMED: 'mark_redeemed',
  MARK_UNUSED: 'mark_unused',
- MANUAL_CONFIRMATION: 'manual_confirmation'
+ MANUAL_CONFIRMATION: 'manual_confirmation',
+ DISPATCH_REMINDERS: 'dispatch_reminders'
 });
 
 export const REMINDER_DEFAULTS = Object.freeze({
@@ -160,6 +161,18 @@ function deepFreeze(value) {
  return Object.freeze(value);
 }
 
+function compactHash128(text) {
+ const MASK = (1n << 64n) - 1n;
+ let h1 = 0xcbf29ce484222325n;
+ let h2 = 0x84222325cbf29ce4n;
+ for (let i = 0; i < text.length; i++) {
+  const c = BigInt(text.charCodeAt(i));
+  h1 = ((h1 ^ c) * 0x100000001b3n) & MASK;
+  h2 = ((h2 ^ (c + BigInt(i))) * 0x100000001b3n) & MASK;
+ }
+ return h1.toString(16).padStart(16, '0') + h2.toString(16).padStart(16, '0');
+}
+
 export function computeBenefitDedupeKey(record) {
  if (!isPlainObject(record)) throw Error('Invalid benefit record');
  if (record.dedupeKey !== undefined) {
@@ -173,7 +186,9 @@ export function computeBenefitDedupeKey(record) {
  const termsKey = normalizeToken(record.promotionTermsKey ?? record.title, 'promotionTermsKey');
  const cycleStart = parseIsoTimestamp(record.cycleStart, 'cycleStart').iso.toLowerCase();
  const cycleEnd = parseIsoTimestamp(record.cycleEnd, 'cycleEnd').iso.toLowerCase();
- return `${ownerId}|${accountIdentity}|${merchant}|${entitlementType}|${termsKey}|${cycleStart}|${cycleEnd}`;
+ const rawKey = `${ownerId}|${accountIdentity}|${merchant}|${entitlementType}|${termsKey}|${cycleStart}|${cycleEnd}`;
+ if (rawKey.length <= 240) return rawKey;
+ return `${rawKey.slice(0, 200)}#h:${compactHash128(rawKey)}`;
 }
 
 function normalizeEvidenceList(items, defaultSource) {
@@ -610,6 +625,7 @@ function aggregateReconciliations(recs, totalValueCents, sourcesMap) {
  let anyFreshLikelyUnused = false;
  let latestVerifiedRedeemedAtMs = 0;
  let latestAuthoritativeRedeemedAtMs = 0;
+ let latestAuthoritativeFreshUnusedAtMs = 0;
  const evidence = [];
  const sourceIds = new Set();
 
@@ -623,6 +639,7 @@ function aggregateReconciliations(recs, totalValueCents, sourcesMap) {
   }
   if (rec.authoritative && rec.status === BENEFIT_STATUSES.VERIFIED_UNUSED && sourceFresh && !rec.missingCardCharge) {
    anyAuthoritativeFreshUnused = true;
+   if (rec.reconciledAtMs > latestAuthoritativeFreshUnusedAtMs) latestAuthoritativeFreshUnusedAtMs = rec.reconciledAtMs;
   }
   if (rec.status === BENEFIT_STATUSES.LIKELY_UNUSED && sourceFresh) {
    anyFreshLikelyUnused = true;
@@ -633,20 +650,26 @@ function aggregateReconciliations(recs, totalValueCents, sourcesMap) {
   if (rec.redemptionEvents.length > 0) {
    for (const ev of rec.redemptionEvents) {
     if (!ev.pending) recPostedAmount += ev.amountCents;
+    const enrichedEv = { ...ev, authoritative: rec.authoritative, sourceFresh };
     const prevEv = eventMap.get(ev.referenceId);
-    if (!prevEv || shouldReplaceEvent(prevEv, ev)) {
-     eventMap.set(ev.referenceId, ev);
+    if (!prevEv || shouldReplaceEvent(prevEv, enrichedEv) || (prevEv.pending === enrichedEv.pending && !prevEv.authoritative && enrichedEv.authoritative)) {
+     eventMap.set(ev.referenceId, enrichedEv);
     }
    }
   } else if (rec.referenceId) {
    recPostedAmount = Math.max(rec.redeemedCents, rec.walletFundedCents);
    const prev = refSummaryMap.get(rec.referenceId);
-   if (!prev || rec.reconciledAtMs >= prev.reconciledAtMs) {
+   const prevPosted = prev ? Math.max(prev.redeemedCents, prev.walletFundedCents) : 0;
+   const upgradePendingToPosted = prev && prevPosted === 0 && recPostedAmount > 0;
+   const keepExistingPosted = prev && prevPosted > 0 && recPostedAmount === 0;
+   if (!prev || upgradePendingToPosted || (!keepExistingPosted && rec.reconciledAtMs >= prev.reconciledAtMs)) {
     refSummaryMap.set(rec.referenceId, {
      redeemedCents: rec.redeemedCents,
      pendingCents: rec.pendingCents,
      walletFundedCents: rec.walletFundedCents,
-     reconciledAtMs: rec.reconciledAtMs
+     reconciledAtMs: rec.reconciledAtMs,
+     authoritative: rec.authoritative,
+     sourceFresh
     });
    }
   } else {
@@ -657,7 +680,9 @@ function aggregateReconciliations(recs, totalValueCents, sourcesMap) {
      redeemedCents: rec.redeemedCents,
      pendingCents: rec.pendingCents,
      walletFundedCents: rec.walletFundedCents,
-     reconciledAtMs: rec.reconciledAtMs
+     reconciledAtMs: rec.reconciledAtMs,
+     authoritative: rec.authoritative,
+     sourceFresh
     });
    }
   }
@@ -667,55 +692,108 @@ function aggregateReconciliations(recs, totalValueCents, sourcesMap) {
  }
 
  let eventRedeemedCents = 0;
+ let authEventRedeemedCents = 0;
  let eventPendingCents = 0;
+ let freshEventPendingCents = 0;
  let eventWalletCents = 0;
- for (const ev of eventMap.values()) {
-  if (ev.pending) eventPendingCents += ev.amountCents;
-  else {
-   eventRedeemedCents += ev.amountCents;
-   if (ev.kind.includes('wallet')) eventWalletCents += ev.amountCents;
-  }
- }
+ let authEventWalletCents = 0;
 
+ // Reconcile reference summaries with events sharing the same referenceId:
+ // a posted reference summary supersedes a pending event with the same referenceId.
+ const supersededPendingEventRefs = new Set();
  let distinctRefRedeemedCents = 0;
+ let authDistinctRefRedeemedCents = 0;
  let distinctRefPendingCents = 0;
+ let freshDistinctRefPendingCents = 0;
  let distinctRefWalletCents = 0;
+ let authDistinctRefWalletCents = 0;
+
  for (const [refId, entry] of refSummaryMap.entries()) {
-  if (eventMap.has(refId)) continue;
-  distinctRefRedeemedCents += Math.max(entry.redeemedCents, entry.walletFundedCents);
+  const refPosted = Math.max(entry.redeemedCents, entry.walletFundedCents);
+  const existingEv = eventMap.get(refId);
+  if (existingEv) {
+   if (existingEv.pending && refPosted > 0) {
+    supersededPendingEventRefs.add(refId);
+   } else {
+    continue;
+   }
+  }
+  distinctRefRedeemedCents += refPosted;
+  if (entry.authoritative) {
+   authDistinctRefRedeemedCents += refPosted;
+   authDistinctRefWalletCents += entry.walletFundedCents;
+  }
   distinctRefPendingCents += entry.pendingCents;
+  if (entry.sourceFresh) freshDistinctRefPendingCents += entry.pendingCents;
   distinctRefWalletCents += entry.walletFundedCents;
  }
 
+ for (const [refId, ev] of eventMap.entries()) {
+  if (supersededPendingEventRefs.has(refId)) continue;
+  if (ev.pending) {
+   eventPendingCents += ev.amountCents;
+   if (ev.sourceFresh) freshEventPendingCents += ev.amountCents;
+  } else {
+   eventRedeemedCents += ev.amountCents;
+   if (ev.authoritative) authEventRedeemedCents += ev.amountCents;
+   if (ev.kind.includes('wallet')) {
+    eventWalletCents += ev.amountCents;
+    if (ev.authoritative) authEventWalletCents += ev.amountCents;
+   }
+  }
+ }
+
  let maxCumulativeRedeemedCents = 0;
+ let maxAuthCumulativeRedeemedCents = 0;
  let maxCumulativePendingCents = 0;
+ let maxFreshCumulativePendingCents = 0;
  let maxCumulativeWalletCents = 0;
+ let maxAuthCumulativeWalletCents = 0;
  for (const entry of cumulativeBySource.values()) {
-  maxCumulativeRedeemedCents = Math.max(maxCumulativeRedeemedCents, Math.max(entry.redeemedCents, entry.walletFundedCents));
+  const posted = Math.max(entry.redeemedCents, entry.walletFundedCents);
+  maxCumulativeRedeemedCents = Math.max(maxCumulativeRedeemedCents, posted);
   maxCumulativePendingCents = Math.max(maxCumulativePendingCents, entry.pendingCents);
+  if (entry.sourceFresh) maxFreshCumulativePendingCents = Math.max(maxFreshCumulativePendingCents, entry.pendingCents);
   maxCumulativeWalletCents = Math.max(maxCumulativeWalletCents, entry.walletFundedCents);
+  if (entry.authoritative) {
+   maxAuthCumulativeRedeemedCents = Math.max(maxAuthCumulativeRedeemedCents, posted);
+   maxAuthCumulativeWalletCents = Math.max(maxAuthCumulativeWalletCents, entry.walletFundedCents);
+  }
  }
 
  const redeemedValueCents = Math.min(
   totalValueCents,
   Math.max(eventRedeemedCents + distinctRefRedeemedCents, maxCumulativeRedeemedCents)
  );
+ const authoritativeRedeemedValueCents = Math.min(
+  totalValueCents,
+  Math.max(authEventRedeemedCents + authDistinctRefRedeemedCents, maxAuthCumulativeRedeemedCents)
+ );
  const pendingValueCents = Math.max(eventPendingCents + distinctRefPendingCents, maxCumulativePendingCents);
+ const freshPendingValueCents = Math.max(freshEventPendingCents + freshDistinctRefPendingCents, maxFreshCumulativePendingCents);
  const walletFundedValueCents = Math.min(
   totalValueCents,
   Math.max(eventWalletCents + distinctRefWalletCents, maxCumulativeWalletCents)
  );
+ const authoritativeWalletFundedValueCents = Math.min(
+  totalValueCents,
+  Math.max(authEventWalletCents + authDistinctRefWalletCents, maxAuthCumulativeWalletCents)
+ );
 
  return {
   redeemedValueCents,
+  authoritativeRedeemedValueCents,
   pendingValueCents,
+  freshPendingValueCents,
   walletFundedValueCents,
+  authoritativeWalletFundedValueCents,
   missingCardCharge,
   anyAuthoritativeVerifiedRedeemed,
   anyAuthoritativeFreshUnused,
   anyFreshLikelyUnused,
   latestVerifiedRedeemedAtMs,
   latestAuthoritativeRedeemedAtMs,
+  latestAuthoritativeFreshUnusedAtMs,
   evidence,
   sourceIds
  };
@@ -769,9 +847,9 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
   }
  }
 
- let redeemedValueCents = recSummary.redeemedValueCents;
- if (redeemedValueCents === 0 && freshTrackerRedeemedCents !== null) {
-  redeemedValueCents = Math.min(group.totalValueCents, freshTrackerRedeemedCents);
+ let redeemedValueCents = recSummary.authoritativeRedeemedValueCents;
+ if (freshTrackerRedeemedCents !== null) {
+  redeemedValueCents = Math.min(group.totalValueCents, Math.max(redeemedValueCents, freshTrackerRedeemedCents));
  }
 
  let status;
@@ -782,18 +860,30 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
 
  const manualConfirmedAtMs = manualConfirmation ? Date.parse(manualConfirmation.confirmedAt) : 0;
  const newerAuthoritativeRedemption = recSummary.anyAuthoritativeVerifiedRedeemed && recSummary.latestVerifiedRedeemedAtMs > manualConfirmedAtMs;
- const newerPartialAuthoritativeRedemption = recSummary.latestAuthoritativeRedeemedAtMs > manualConfirmedAtMs && recSummary.redeemedValueCents > 0;
- const fullReconciledRedemption = group.totalValueCents > 0 && redeemedValueCents >= group.totalValueCents &&
+ const newerPartialAuthoritativeRedemption = recSummary.latestAuthoritativeRedeemedAtMs > manualConfirmedAtMs && recSummary.authoritativeRedeemedValueCents > 0;
+ const authoritativeFullRedemption = group.totalValueCents > 0 && recSummary.authoritativeRedeemedValueCents >= group.totalValueCents;
+ const fullReconciledRedemption = authoritativeFullRedemption &&
   (recSummary.latestAuthoritativeRedeemedAtMs > manualConfirmedAtMs || !manualConfirmation);
+ const manualUnusedSupersededOrStale = Boolean(
+  manualConfirmation &&
+  manualConfirmation.status === BENEFIT_STATUSES.VERIFIED_UNUSED &&
+  (!freshness.manualFresh || (recSummary.anyAuthoritativeFreshUnused && recSummary.latestAuthoritativeFreshUnusedAtMs > manualConfirmedAtMs))
+ );
+ const useManualBranch = Boolean(
+  manualConfirmation &&
+  !newerAuthoritativeRedemption &&
+  !fullReconciledRedemption &&
+  !manualUnusedSupersededOrStale
+ );
 
- if (manualConfirmation && !newerAuthoritativeRedemption && !fullReconciledRedemption) {
+ if (useManualBranch) {
   if (manualConfirmation.status === BENEFIT_STATUSES.VERIFIED_REDEEMED) {
    status = BENEFIT_STATUSES.VERIFIED_REDEEMED;
    redeemedValueCents = group.totalValueCents;
    confidence = CONFIDENCE_LEVELS.HIGH;
    remainingValueConfidence = 'verified';
    statusReason = 'Confirmed redeemed by owner';
-  } else if (freshness.manualFresh) {
+  } else {
    status = BENEFIT_STATUSES.VERIFIED_UNUSED;
    if (newerPartialAuthoritativeRedemption) {
     redeemedValueCents = Math.min(group.totalValueCents, Math.max(manualConfirmation.redeemedValueCents ?? 0, redeemedValueCents));
@@ -805,23 +895,18 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
    statusReason = newerPartialAuthoritativeRedemption
     ? 'Confirmed unused by owner; updated with newer partial posted redemption'
     : 'Confirmed unused by owner';
-  } else {
-   status = BENEFIT_STATUSES.UNVERIFIED;
-   confidence = CONFIDENCE_LEVELS.LOW;
-   remainingValueConfidence = 'unverified';
-   manualFallbackRequired = true;
-   statusReason = 'Manual confirmation is stale; re-confirmation required';
   }
  } else if (
   recSummary.anyAuthoritativeVerifiedRedeemed ||
-  (group.totalValueCents > 0 && redeemedValueCents >= group.totalValueCents) ||
-  (hasFreshTrackerRedeemed && !recSummary.anyAuthoritativeFreshUnused)
+  authoritativeFullRedemption ||
+  ((hasFreshTrackerRedeemed || (group.totalValueCents > 0 && freshTrackerRedeemedCents !== null && freshTrackerRedeemedCents >= group.totalValueCents)) &&
+   !recSummary.anyAuthoritativeFreshUnused)
  ) {
   status = BENEFIT_STATUSES.VERIFIED_REDEEMED;
   redeemedValueCents = group.totalValueCents;
   confidence = CONFIDENCE_LEVELS.HIGH;
   remainingValueConfidence = 'verified';
-  statusReason = recSummary.walletFundedValueCents > 0
+  statusReason = recSummary.authoritativeWalletFundedValueCents > 0
    ? 'Verified redeemed via wallet/promotional balance'
    : 'Verified redeemed via posted transaction or authoritative source';
  } else if (recSummary.missingCardCharge && !recSummary.anyAuthoritativeFreshUnused) {
@@ -832,12 +917,16 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
   statusReason = 'Absent card charge does not prove unused; wallet or promo funding may apply';
  } else if (!hasAutomatedFreshSource) {
   status = BENEFIT_STATUSES.UNVERIFIED;
-  confidence = freshness.state === FRESHNESS_STATES.STALE ? CONFIDENCE_LEVELS.LOW : CONFIDENCE_LEVELS.NONE;
+  confidence = (freshness.state === FRESHNESS_STATES.STALE || (manualConfirmation && !freshness.manualFresh))
+   ? CONFIDENCE_LEVELS.LOW
+   : CONFIDENCE_LEVELS.NONE;
   remainingValueConfidence = 'unverified';
   manualFallbackRequired = true;
-  statusReason = freshness.state === FRESHNESS_STATES.STALE
-   ? 'Connected source is stale; manual check required'
-   : 'Source unavailable or manual-only; manual confirmation required';
+  statusReason = (manualConfirmation && !freshness.manualFresh)
+   ? 'Manual confirmation is stale; re-confirmation required'
+   : freshness.state === FRESHNESS_STATES.STALE
+    ? 'Connected source is stale; manual check required'
+    : 'Source unavailable or manual-only; manual confirmation required';
  } else if (
   recSummary.anyAuthoritativeFreshUnused ||
   (hasFreshTrackerUnused && !recSummary.anyFreshLikelyUnused && !recSummary.missingCardCharge && recSummary.pendingValueCents === 0)
@@ -846,11 +935,11 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
   confidence = CONFIDENCE_LEVELS.HIGH;
   remainingValueConfidence = 'verified';
   statusReason = 'Verified unused by fresh authoritative source';
- } else if (recSummary.anyFreshLikelyUnused || hasFreshTrackerLikelyUnused || recSummary.pendingValueCents > 0) {
+ } else if (recSummary.anyFreshLikelyUnused || hasFreshTrackerLikelyUnused || recSummary.freshPendingValueCents > 0) {
   status = BENEFIT_STATUSES.LIKELY_UNUSED;
   confidence = CONFIDENCE_LEVELS.MEDIUM;
   remainingValueConfidence = 'estimated';
-  statusReason = recSummary.pendingValueCents > 0
+  statusReason = recSummary.freshPendingValueCents > 0
    ? 'Pending charge/credit observed; awaiting posted settlement'
    : 'Fresh source shows no redemption yet';
  } else {
@@ -858,7 +947,9 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
   confidence = CONFIDENCE_LEVELS.LOW;
   remainingValueConfidence = 'unverified';
   manualFallbackRequired = true;
-  statusReason = 'Insufficient evidence to confirm redemption status';
+  statusReason = (manualConfirmation && !freshness.manualFresh)
+   ? 'Manual confirmation is stale; re-confirmation required'
+   : 'Insufficient evidence to confirm redemption status';
  }
 
  const remainingValueCents = status === BENEFIT_STATUSES.VERIFIED_REDEEMED
@@ -868,12 +959,20 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
  const syncDrift = (status === BENEFIT_STATUSES.VERIFIED_REDEEMED && trackerReportedUnused) ||
   (status === BENEFIT_STATUSES.VERIFIED_UNUSED && trackerReportedRedeemed);
 
- let effectiveWriteCapability = group.writeCapability;
+ const providerWriteCapabilities = new Map(group.providerWriteCapabilities);
  for (const sid of allSourceIds) {
   const src = sourcesMap.get(sid);
-  if (src && CAPABILITY_RANK[src.capabilities.write] > CAPABILITY_RANK[effectiveWriteCapability]) {
-   effectiveWriteCapability = src.capabilities.write;
+  if (!src) continue;
+  const srcProvider = src.provider ?? sid;
+  const prevCap = providerWriteCapabilities.get(srcProvider);
+  if (prevCap !== undefined && CAPABILITY_RANK[src.capabilities.write] > CAPABILITY_RANK[prevCap]) {
+   providerWriteCapabilities.set(srcProvider, src.capabilities.write);
   }
+ }
+ const effectiveWriteCapability = providerWriteCapabilities.get(group.provider) ?? group.writeCapability;
+ const sortedProviderCaps = {};
+ for (const key of [...providerWriteCapabilities.keys()].sort()) {
+  sortedProviderCaps[key] = providerWriteCapabilities.get(key);
  }
 
  return {
@@ -910,6 +1009,7 @@ function resolveBenefitState(group, recs, sourcesMap, manualConfirmation, nowMs,
   syncDrift,
   valueDiscrepancy: group.valueDiscrepancy,
   writeCapability: effectiveWriteCapability,
+  providerWriteCapabilities: sortedProviderCaps,
   freshness,
   evidence: combinedEvidence
  };
@@ -1006,6 +1106,8 @@ export function createBenefitsDashboard(options = {}) {
   reminderSink,
   writeStore,
   writeProvider,
+  providerWriteCapabilities,
+  resolveWriteCapability,
   verifyConsent,
   now = () => Date.now(),
   defaultFreshnessMaxAgeMs = DEFAULT_FRESHNESS_MAX_AGE_MS,
@@ -1035,6 +1137,16 @@ export function createBenefitsDashboard(options = {}) {
  if (loadSnapshot !== undefined && typeof loadSnapshot !== 'function') throw Error('Invalid loadSnapshot');
  if (reminderSink !== undefined && typeof reminderSink !== 'function') throw Error('Invalid reminderSink');
  if (writeProvider !== undefined && typeof writeProvider !== 'function') throw Error('Invalid writeProvider');
+ if (resolveWriteCapability !== undefined && typeof resolveWriteCapability !== 'function') throw Error('Invalid resolveWriteCapability');
+ const configuredProviderCaps = new Map();
+ if (providerWriteCapabilities !== undefined) {
+  if (!isPlainObject(providerWriteCapabilities)) throw Error('Invalid providerWriteCapabilities');
+  for (const [prov, cap] of Object.entries(providerWriteCapabilities)) {
+   const normProv = normalizeToken(prov, 'providerWriteCapabilities key');
+   if (!VALID_CAPABILITIES.has(cap)) throw Error('Invalid providerWriteCapabilities value');
+   configuredProviderCaps.set(normProv, cap);
+  }
+ }
  if (verifyConsent !== undefined && typeof verifyConsent !== 'function') throw Error('Invalid verifyConsent');
  if (typeof now !== 'function') throw Error('Invalid now clock');
  assertNonNegativeCents(defaultFreshnessMaxAgeMs, 'defaultFreshnessMaxAgeMs');
@@ -1198,6 +1310,7 @@ export function createBenefitsDashboard(options = {}) {
      expiresAtMs: b.expiresAtMs,
      reportedObservations: [observation],
      writeCapability: b.writeCapability,
+     providerWriteCapabilities: new Map([[b.provider, b.writeCapability]]),
      valueDiscrepancy: false,
      evidence: [...b.evidence]
     });
@@ -1210,7 +1323,12 @@ export function createBenefitsDashboard(options = {}) {
      existing.valueDiscrepancy = true;
      existing.totalValueCents = Math.max(existing.totalValueCents, b.totalValueCents);
     }
-    if (CAPABILITY_RANK[b.writeCapability] > CAPABILITY_RANK[existing.writeCapability]) {
+    existing.minimumSpendCents = Math.max(existing.minimumSpendCents, b.minimumSpendCents);
+    const prevProvCap = existing.providerWriteCapabilities.get(b.provider);
+    if (prevProvCap === undefined || CAPABILITY_RANK[b.writeCapability] > CAPABILITY_RANK[prevProvCap]) {
+     existing.providerWriteCapabilities.set(b.provider, b.writeCapability);
+    }
+    if (b.provider === existing.provider && CAPABILITY_RANK[b.writeCapability] > CAPABILITY_RANK[existing.writeCapability]) {
      existing.writeCapability = b.writeCapability;
     }
     if (b.expiresAtMs < existing.expiresAtMs) {
@@ -1232,7 +1350,16 @@ export function createBenefitsDashboard(options = {}) {
   }
 
   // Load latest stored manual confirmation per benefit for this owner.
-  const storedConfirmations = await confirmations.list(ownerId);
+  let storedConfirmations;
+  try {
+   storedConfirmations = await confirmations.list(ownerId);
+  } catch {
+   emitSafe(onEvent, { type: 'benefits.confirmation_store_error' });
+   const storeErr = Error('Confirmation store is temporarily unavailable');
+   storeErr.publicStatus = 503;
+   storeErr.publicCode = 'confirmation_store_unavailable';
+   throw storeErr;
+  }
   const manualByKey = new Map();
   for (const conf of storedConfirmations ?? []) {
    if (!conf || conf.ownerId !== ownerId) continue;
@@ -1453,6 +1580,7 @@ export function createBenefitsDashboard(options = {}) {
 
   async dispatchExpiryReminders(session, input = {}) {
    const targetOwnerId = isPlainObject(input) && typeof input.ownerId === 'string' ? input.ownerId : undefined;
+   const consentSnapshot = isPlainObject(input) && isPlainObject(input.consent) ? { ...input.consent } : null;
    const auth = await authenticate(session, { requireOwner: true, targetOwnerId });
    if (!auth.ok) return deepFreeze(auth);
    let plan, nowMs;
@@ -1471,6 +1599,18 @@ export function createBenefitsDashboard(options = {}) {
    if (!plan.enabled) {
     return deepFreeze({ ok: true, enabled: false, delivered: [], deduplicated: [], failed: [], totalPlanned: 0 });
    }
+   const consentCheck = await validateExplicitConsent(
+    auth.actor,
+    {
+     action: WRITE_ACTIONS.DISPATCH_REMINDERS,
+     benefitDedupeKey: 'expiry_reminders',
+     targetProvider: 'reminder_sink',
+     targetStatus: 'dispatch'
+    },
+    consentSnapshot,
+    nowMs
+   );
+   if (!consentCheck.ok) return deepFreeze(consentCheck);
    if (typeof reminderSink !== 'function') {
     emitSafe(onEvent, { type: 'benefits.reminders_sink_unavailable', planned: plan.reminders.length });
     return deepFreeze({
@@ -1495,7 +1635,9 @@ export function createBenefitsDashboard(options = {}) {
     if (inFlightReminders.has(key)) {
      const outcome = await inFlightReminders.get(key);
      if (outcome === 'failed') failed.push({ reminderKey: key, error: 'Reminder delivery failed' });
-     else if (outcome === 'ack_failed') {
+     else if (outcome === 'uncertain') {
+      failed.push({ reminderKey: key, code: 'delivery_outcome_uncertain', error: 'Reminder delivery outcome is uncertain; verify before retrying' });
+     } else if (outcome === 'ack_failed') {
       failed.push({ reminderKey: key, code: 'delivery_acknowledgment_failed', error: 'Reminder sent but delivery state could not be recorded; manual verification required' });
      } else deduplicated.push(key);
      continue;
@@ -1508,10 +1650,20 @@ export function createBenefitsDashboard(options = {}) {
      }
      try {
       await reminderSink(deepFreeze({ ...reminder }));
-     } catch {
-      await reminders.markFailed(key, 'Reminder sink delivery failed');
-      failed.push({ reminderKey: key, error: 'Reminder delivery failed' });
-      return 'failed';
+     } catch (err) {
+      if (err && err.definitelyNotSent === true) {
+       await reminders.markFailed(key, 'Reminder sink delivery failed');
+       failed.push({ reminderKey: key, error: 'Reminder delivery failed' });
+       return 'failed';
+      }
+      // Keep reservation non-retryable on unknown delivery outcome to preserve at-most-once guarantee.
+      emitSafe(onEvent, { type: 'benefits.reminder_outcome_uncertain' });
+      failed.push({
+       reminderKey: key,
+       code: 'delivery_outcome_uncertain',
+       error: 'Reminder delivery outcome is uncertain; verify before retrying'
+      });
+      return 'uncertain';
      }
      try {
       await reminders.markDelivered(key, { deliveredAt: new Date(nowMs).toISOString() });
@@ -1642,11 +1794,25 @@ export function createBenefitsDashboard(options = {}) {
    if (!isPlainObject(request)) {
     return deepFreeze({ ok: false, status: 400, code: 'invalid_write_request', error: 'Invalid write request' });
    }
-   const auth = await authenticate(session, { requireOwner: true, targetOwnerId: request.ownerId });
+   // Snapshot caller-owned request and consent fields synchronously before any await.
+   const reqSnap = Object.freeze({
+    ownerId: request.ownerId,
+    action: request.action,
+    benefitDedupeKey: request.benefitDedupeKey,
+    targetProvider: request.targetProvider,
+    targetStatus: request.targetStatus,
+    writeCapability: request.writeCapability,
+    benefitTitle: request.benefitTitle,
+    cardLabel: request.cardLabel,
+    cycleEnd: request.cycleEnd,
+    consent: isPlainObject(request.consent) ? Object.freeze({ ...request.consent }) : null
+   });
+
+   const auth = await authenticate(session, { requireOwner: true, targetOwnerId: reqSnap.ownerId });
    if (!auth.ok) return deepFreeze(auth);
    const nowMs = now();
 
-   if (typeof request.action === 'string' && PROHIBITED_PURCHASE_ACTIONS.has(request.action.trim().toLowerCase())) {
+   if (typeof reqSnap.action === 'string' && PROHIBITED_PURCHASE_ACTIONS.has(reqSnap.action.trim().toLowerCase())) {
     return deepFreeze({
      ok: false,
      status: 403,
@@ -1654,42 +1820,82 @@ export function createBenefitsDashboard(options = {}) {
      error: 'Automatic purchases and spending actions are prohibited'
     });
    }
-   if (!VALID_EXTERNAL_WRITE_ACTIONS.has(request.action)) {
+   if (!VALID_EXTERNAL_WRITE_ACTIONS.has(reqSnap.action)) {
     return deepFreeze({ ok: false, status: 400, code: 'unsupported_write_action', error: 'Unsupported write action' });
    }
 
-   let benefitDedupeKey, targetProvider, targetStatus;
+   let benefitDedupeKey, targetProvider, targetStatus, safeTitle, safeCardLabel, safeCycleEnd;
    try {
-    benefitDedupeKey = normalizeToken(request.benefitDedupeKey, 'benefitDedupeKey', 240);
-    targetProvider = normalizeToken(request.targetProvider, 'targetProvider');
-    targetStatus = request.targetStatus;
+    benefitDedupeKey = normalizeToken(reqSnap.benefitDedupeKey, 'benefitDedupeKey', 240);
+    targetProvider = normalizeToken(reqSnap.targetProvider, 'targetProvider');
+    targetStatus = reqSnap.targetStatus;
     if (!VALID_MANUAL_STATUSES.has(targetStatus)) throw Error('targetStatus must be verified_redeemed or verified_unused');
+    if (reqSnap.writeCapability !== undefined && !VALID_CAPABILITIES.has(reqSnap.writeCapability)) {
+     const capErr = Error('Invalid writeCapability');
+     capErr.publicCode = 'invalid_write_capability';
+     throw capErr;
+    }
+    safeTitle = reqSnap.benefitTitle !== undefined && reqSnap.benefitTitle !== null
+     ? assertSafeString(reqSnap.benefitTitle, 'benefitTitle', { maxLength: MAX_TEXT_LENGTH })
+     : benefitDedupeKey;
+    safeCardLabel = reqSnap.cardLabel !== undefined && reqSnap.cardLabel !== null
+     ? assertSafeString(reqSnap.cardLabel, 'cardLabel', { maxLength: MAX_TEXT_LENGTH })
+     : 'your card';
+    safeCycleEnd = reqSnap.cycleEnd !== undefined && reqSnap.cycleEnd !== null
+     ? assertSafeString(reqSnap.cycleEnd, 'cycleEnd', { maxLength: MAX_ID_LENGTH })
+     : 'current cycle';
    } catch (err) {
-    return deepFreeze({ ok: false, status: 400, code: 'invalid_write_request', error: err.message });
+    return deepFreeze({ ok: false, status: 400, code: err.publicCode ?? 'invalid_write_request', error: err.message });
    }
 
    const consentCheck = await validateExplicitConsent(
     auth.actor,
     {
-     action: request.action,
+     action: reqSnap.action,
      benefitDedupeKey,
      targetProvider,
      targetStatus
     },
-    request.consent,
+    reqSnap.consent,
     nowMs
    );
    if (!consentCheck.ok) return deepFreeze(consentCheck);
 
-   const capability = request.writeCapability ?? CAPABILITY_STATES.MANUAL_ONLY;
-   if (!VALID_CAPABILITIES.has(capability)) {
-    return deepFreeze({ ok: false, status: 400, code: 'invalid_write_capability', error: 'Invalid writeCapability' });
+   // Resolve write capability from trusted adapter/snapshot metadata rather than trusting caller-supplied request.writeCapability.
+   let trustedCapability = CAPABILITY_STATES.MANUAL_ONLY;
+   if (typeof resolveWriteCapability === 'function') {
+    try {
+     const resolved = await resolveWriteCapability(
+      Object.freeze({ ...auth.actor }),
+      Object.freeze({ ownerId: auth.ownerId, benefitDedupeKey, targetProvider })
+     );
+     if (VALID_CAPABILITIES.has(resolved)) trustedCapability = resolved;
+    } catch {
+     trustedCapability = CAPABILITY_STATES.MANUAL_ONLY;
+    }
+   } else if (configuredProviderCaps.has(targetProvider)) {
+    trustedCapability = configuredProviderCaps.get(targetProvider);
+   } else if (typeof loadSnapshot === 'function') {
+    try {
+     const built = await buildDashboardView(auth.actor, auth.ownerId, undefined);
+     const allBenefits = [...built.view.relevantBenefits, ...built.view.excludedBenefits];
+     const matched = allBenefits.find(b => b.dedupeKey === benefitDedupeKey);
+     if (matched && matched.providerWriteCapabilities && VALID_CAPABILITIES.has(matched.providerWriteCapabilities[targetProvider])) {
+      trustedCapability = matched.providerWriteCapabilities[targetProvider];
+     }
+    } catch {
+     trustedCapability = CAPABILITY_STATES.MANUAL_ONLY;
+    }
    }
+   const capability = reqSnap.writeCapability !== undefined && CAPABILITY_RANK[reqSnap.writeCapability] < CAPABILITY_RANK[trustedCapability]
+    ? reqSnap.writeCapability
+    : trustedCapability;
+
    if (capability !== CAPABILITY_STATES.SUPPORTED || typeof writeProvider !== 'function') {
     const fallbackBenefit = {
-     title: typeof request.benefitTitle === 'string' && request.benefitTitle.trim() ? request.benefitTitle.trim() : benefitDedupeKey,
-     cardLabel: typeof request.cardLabel === 'string' && request.cardLabel.trim() ? request.cardLabel.trim() : 'your card',
-     cycleEnd: typeof request.cycleEnd === 'string' && request.cycleEnd.trim() ? request.cycleEnd.trim() : 'current cycle'
+     title: safeTitle,
+     cardLabel: safeCardLabel,
+     cycleEnd: safeCycleEnd
     };
     return deepFreeze({
      ok: false,
@@ -1704,7 +1910,7 @@ export function createBenefitsDashboard(options = {}) {
    const writeKey = `${auth.ownerId}:${requestId}`;
    const fingerprint = JSON.stringify({
     ownerId: auth.ownerId,
-    action: request.action,
+    action: reqSnap.action,
     benefitDedupeKey,
     targetProvider,
     targetStatus
@@ -1737,7 +1943,7 @@ export function createBenefitsDashboard(options = {}) {
      providerResult = await writeProvider(deepFreeze({
       requestId,
       ownerId: auth.ownerId,
-      action: request.action,
+      action: reqSnap.action,
       benefitDedupeKey,
       targetProvider,
       targetStatus
@@ -1755,7 +1961,7 @@ export function createBenefitsDashboard(options = {}) {
     const record = {
      requestId,
      ownerId: auth.ownerId,
-     action: request.action,
+     action: reqSnap.action,
      benefitDedupeKey,
      targetProvider,
      targetStatus,
@@ -1763,7 +1969,7 @@ export function createBenefitsDashboard(options = {}) {
      completedAt: new Date(nowMs).toISOString()
     };
     await writes.complete(writeKey, { fingerprint, record });
-    emitSafe(onEvent, { type: 'benefits.write_succeeded', provider: targetProvider, action: request.action });
+    emitSafe(onEvent, { type: 'benefits.write_succeeded', provider: targetProvider, action: reqSnap.action });
     return { ok: true, status: 200, idempotentReplay: false, write: record };
    };
 

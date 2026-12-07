@@ -597,7 +597,9 @@ test('month-end and expiry reminders enforce configuration, deduplication, concu
    await new Promise(resolve => setTimeout(resolve, 10));
    if (failFirst) {
     failFirst = false;
-    throw Error('transient sink outage');
+    const preSendErr = Error('transient sink outage');
+    preSendErr.definitelyNotSent = true;
+    throw preSendErr;
    }
    deliveredMessages.push(reminder);
   }
@@ -656,9 +658,24 @@ test('month-end and expiry reminders enforce configuration, deduplication, concu
  assert.equal(disabledDispatch.ok, true);
  assert.equal(disabledDispatch.totalPlanned, 0);
 
- // First dispatch: first reminder fails transiently, second succeeds.
+ // Reminder dispatch without consent is rejected before reserving or invoking sink.
+ const noConsentDispatch = await dashboard.dispatchExpiryReminders('session-owner', { ...snapshot, reminderConfig: { daysBeforeExpiry: 2, monthEndLeadDays: 5, minRemainingValueCents: 100 } });
+ assert.equal(noConsentDispatch.ok, false);
+ assert.equal(noConsentDispatch.status, 403);
+ assert.equal(noConsentDispatch.code, 'explicit_consent_required');
+
+ const remConsent = (reqId = 'rem-consent-1') => makeConsent({
+  requestId: reqId,
+  action: WRITE_ACTIONS.DISPATCH_REMINDERS,
+  benefitDedupeKey: 'expiry_reminders',
+  targetProvider: 'reminder_sink',
+  targetStatus: 'dispatch',
+  expiresAt: '2026-03-28T00:00:00.000Z'
+ });
+
+ // First dispatch: first reminder fails transiently (definitelyNotSent), second succeeds.
  const cfg = { daysBeforeExpiry: 2, monthEndLeadDays: 5, minRemainingValueCents: 100 };
- const first = await dashboard.dispatchExpiryReminders('session-owner', { ...snapshot, reminderConfig: cfg });
+ const first = await dashboard.dispatchExpiryReminders('session-owner', { ...snapshot, reminderConfig: cfg, consent: remConsent('rem-1') });
  assert.equal(first.ok, false);
  assert.equal(first.status, 207);
  assert.equal(first.failed.length, 1);
@@ -666,8 +683,8 @@ test('month-end and expiry reminders enforce configuration, deduplication, concu
 
  // Retry concurrently: the previously failed reminder succeeds ONCE, the already-delivered one is deduplicated!
  const [retryA, retryB] = await Promise.all([
-  dashboard.dispatchExpiryReminders('session-owner', { ...snapshot, reminderConfig: cfg }),
-  dashboard.dispatchExpiryReminders('session-owner', { ...snapshot, reminderConfig: cfg })
+  dashboard.dispatchExpiryReminders('session-owner', { ...snapshot, reminderConfig: cfg, consent: remConsent('rem-2a') }),
+  dashboard.dispatchExpiryReminders('session-owner', { ...snapshot, reminderConfig: cfg, consent: remConsent('rem-2b') })
  ]);
  assert.equal(retryA.ok, true);
  assert.equal(retryB.ok, true);
@@ -676,16 +693,18 @@ test('month-end and expiry reminders enforce configuration, deduplication, concu
  assert.equal(sinkAttempts, 3); // 1 failed + 2 successful deliveries, never duplicated.
 
  // Subsequent run delivers zero new reminders.
- const repeat = await dashboard.dispatchExpiryReminders('session-owner', { ...snapshot, reminderConfig: cfg });
+ const repeat = await dashboard.dispatchExpiryReminders('session-owner', { ...snapshot, reminderConfig: cfg, consent: remConsent('rem-3') });
  assert.equal(repeat.ok, true);
  assert.equal(repeat.delivered.length, 0);
  assert.equal(repeat.deduplicated.length, 2);
 
- // Concurrent dispatch when sink fails reports failure to all waiters rather than false deduplication.
+ // Concurrent dispatch when sink fails pre-send reports failure to all waiters rather than false deduplication.
  const failDash = makeDashboard({
   reminderSink: async () => {
    await new Promise(resolve => setTimeout(resolve, 10));
-   throw Error('sink down');
+   const err = Error('sink down');
+   err.definitelyNotSent = true;
+   throw err;
   }
  });
  failDash.setNow('2026-03-27T12:00:00.000Z');
@@ -693,12 +712,14 @@ test('month-end and expiry reminders enforce configuration, deduplication, concu
   failDash.dashboard.dispatchExpiryReminders('session-owner', {
    benefits: [makeBenefit({ id: 'b-fail', merchant: 'uber', expiresAt: '2026-03-31T23:59:59.000Z' })],
    sources: [makeFreshSource('cardpointers')],
-   profile: { habitMerchants: ['uber'] }
+   profile: { habitMerchants: ['uber'] },
+   consent: remConsent('rem-fail-1')
   }),
   failDash.dashboard.dispatchExpiryReminders('session-owner', {
    benefits: [makeBenefit({ id: 'b-fail', merchant: 'uber', expiresAt: '2026-03-31T23:59:59.000Z' })],
    sources: [makeFreshSource('cardpointers')],
-   profile: { habitMerchants: ['uber'] }
+   profile: { habitMerchants: ['uber'] },
+   consent: remConsent('rem-fail-2')
   })
  ]);
  assert.equal(f1.ok, false);
@@ -844,6 +865,7 @@ test('write actions enforce explicit consent, prohibit automatic purchases, hand
  let providerCalls = 0;
  let providerMode = 'ok';
  const { dashboard } = makeDashboard({
+  providerWriteCapabilities: { cardpointers: CAPABILITY_STATES.SUPPORTED },
   verifyConsent: async (_actor, _action, _details, consent) => consent.signature === 'valid-sig',
   writeProvider: async cmd => {
    providerCalls++;
@@ -1349,6 +1371,7 @@ test('review regressions: newer partial redemption over manual confirmation, cro
  const mkInstance = (overrides = {}) => createBenefitsDashboard({
   enabled: true,
   resolveActor: async s => ACTORS[s] ?? null,
+  providerWriteCapabilities: { cardpointers: CAPABILITY_STATES.SUPPORTED },
   confirmationStore: sharedStores.confirmationStore,
   reminderStore: sharedStores.reminderStore,
   writeStore: sharedStores.writeStore,
@@ -1411,10 +1434,18 @@ test('review regressions: newer partial redemption over manual confirmation, cro
  assert.equal(writeCalls, 1);
 
  // 4. Missing reminderSink returns 503 without reserving or marking delivered; later sink delivers cleanly.
+ const remConsent2 = makeConsent({
+  requestId: 'cross-rem-1',
+  action: WRITE_ACTIONS.DISPATCH_REMINDERS,
+  benefitDedupeKey: 'expiry_reminders',
+  targetProvider: 'reminder_sink',
+  targetStatus: 'dispatch'
+ });
  const remSnap = {
   benefits: [makeBenefit({ id: 'b-nosink', merchant: 'uber', expiresAt: '2026-03-31T23:59:59.000Z' })],
   sources: [makeFreshSource('cardpointers')],
-  profile: { habitMerchants: ['uber'] }
+  profile: { habitMerchants: ['uber'] },
+  consent: remConsent2
  };
  const noSinkRes = await instA.dispatchExpiryReminders('session-owner', remSnap);
  assert.equal(noSinkRes.ok, false);
@@ -1455,4 +1486,223 @@ test('review regressions: newer partial redemption over manual confirmation, cro
  assert.equal(ackSecond.delivered.length, 0);
  assert.equal(ackSecond.deduplicated.length, 1);
  assert.equal(ackSinkCalls, 1);
+});
+
+test('review regressions round 3: digit-boundary PAN, compact dedupeKey, ref summary upgrade, tracker max merge, authoritative proof, stale manual fallthrough, stale pending, provider-scoped write caps, stricter minSpend, sanitized confirmation store, uncertain sink at-most-once, and request snapshotting', async () => {
+ // 1. Prefixed card number (card_4111111111111111) is rejected; long dedupeKey stays <= 240 chars and round-trips through confirmBenefit.
+ const { dashboard, setNow } = makeDashboard();
+ const badPrefix = await dashboard.confirmBenefit('session-owner', {
+  benefitDedupeKey: 'owner-1|acct|m|statement_credit|t|2026-03-01t00:00:00.000z|2026-03-31t23:59:59.000z',
+  status: BENEFIT_STATUSES.VERIFIED_UNUSED,
+  note: 'card_4111111111111111',
+  consent: makeConsent({ requestId: 'pan-prefix', benefitDedupeKey: 'owner-1|acct|m|statement_credit|t|2026-03-01t00:00:00.000z|2026-03-31t23:59:59.000z', targetStatus: BENEFIT_STATUSES.VERIFIED_UNUSED })
+ });
+ assert.equal(badPrefix.ok, false);
+ assert.equal(badPrefix.status, 400);
+
+ const longKey = computeBenefitDedupeKey({
+  ownerId: 'o'.repeat(120),
+  accountIdentity: 'a'.repeat(120),
+  merchant: 'm'.repeat(120),
+  promotionTermsKey: 't'.repeat(120),
+  cycleStart: CYCLE_START,
+  cycleEnd: CYCLE_END
+ });
+ assert.ok(longKey.length <= 240);
+ assert.equal(computeBenefitDedupeKey({ dedupeKey: longKey }), longKey);
+
+ // 2. Pending event superseded by posted ref summary + fresh tracker cumulative 1000c reconciled with 600c posted event -> 1000c redeemed / 500c remaining.
+ const b1 = makeBenefit({ id: 'b-ref', merchant: 'uber', totalValueCents: 1500, reportedRedeemedCents: 1000 });
+ const refAndTracker = await dashboard.getDashboard('session-owner', {
+  benefits: [b1],
+  reconciliations: [
+   {
+    benefitId: 'b-ref',
+    sourceId: 'transactions',
+    authoritative: true,
+    reconciledAt: '2026-03-27T10:00:00.000Z',
+    redemptionEvents: [{ referenceId: 'ref-600', amountCents: 600, pending: true, kind: 'statement_credit', postedAt: '2026-03-26T10:00:00.000Z' }]
+   },
+   {
+    benefitId: 'b-ref',
+    sourceId: 'transactions',
+    authoritative: true,
+    referenceId: 'ref-600',
+    redeemedCents: 600,
+    reconciledAt: '2026-03-27T11:00:00.000Z'
+   }
+  ],
+  sources: [makeFreshSource('cardpointers'), makeFreshSource('transactions')],
+  profile: { habitMerchants: ['uber'] }
+ });
+ assert.equal(refAndTracker.relevantBenefits[0].pendingValueCents, 0);
+ assert.equal(refAndTracker.relevantBenefits[0].redeemedValueCents, 1000);
+ assert.equal(refAndTracker.relevantBenefits[0].remainingValueCents, 500);
+
+ // 3. Non-authoritative unverified reconciliation with redeemedCents === total does NOT produce verified_redeemed or zero remaining.
+ const nonAuth = await dashboard.getDashboard('session-owner', {
+  benefits: [makeBenefit({ id: 'b-na', sourceId: 'unavail', provider: 'unavail', merchant: 'lyft', totalValueCents: 1500, reportedStatus: null })],
+  reconciliations: [
+   { benefitId: 'b-na', sourceId: 'unavail', status: BENEFIT_STATUSES.UNVERIFIED, authoritative: false, redeemedCents: 1500, reconciledAt: '2026-03-27T10:00:00.000Z' }
+  ],
+  sources: [{ sourceId: 'unavail', provider: 'unavail', state: SOURCE_STATES.UNAVAILABLE, lastSyncedAt: null }],
+  profile: { habitMerchants: ['lyft'] }
+ });
+ assert.equal(nonAuth.relevantBenefits[0].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.equal(nonAuth.relevantBenefits[0].remainingValueCents, 1500);
+
+ // 4. Stale manual verified_unused falls through to fresh authoritative unused proof.
+ setNow('2026-03-20T12:00:00.000Z');
+ const staleManualBenefit = makeBenefit({ id: 'b-sm', merchant: 'uber', totalValueCents: 1500 });
+ const smKey = computeBenefitDedupeKey({ ...staleManualBenefit, ownerId: 'owner-1' });
+ await dashboard.confirmBenefit('session-owner', {
+  benefitDedupeKey: smKey,
+  status: BENEFIT_STATUSES.VERIFIED_UNUSED,
+  consent: makeConsent({ requestId: 'sm-conf', benefitDedupeKey: smKey, targetStatus: BENEFIT_STATUSES.VERIFIED_UNUSED, expiresAt: '2026-03-25T00:00:00.000Z' })
+ });
+ setNow('2026-03-27T12:00:00.000Z');
+ const recovered = await dashboard.getDashboard('session-owner', {
+  benefits: [staleManualBenefit],
+  reconciliations: [
+   { benefitId: 'b-sm', sourceId: 'transactions', status: BENEFIT_STATUSES.VERIFIED_UNUSED, authoritative: true, reconciledAt: '2026-03-27T11:30:00.000Z' }
+  ],
+  sources: [makeFreshSource('cardpointers'), makeFreshSource('transactions')],
+  profile: { habitMerchants: ['uber'] }
+ });
+ assert.equal(recovered.relevantBenefits[0].status, BENEFIT_STATUSES.VERIFIED_UNUSED);
+
+ // 5. Stale pending event keeps pendingValueCents visible but stays UNVERIFIED (not LIKELY_UNUSED).
+ const stalePend = await dashboard.getDashboard('session-owner', {
+  benefits: [makeBenefit({ id: 'b-sp', merchant: 'lyft', totalValueCents: 1000, reportedStatus: null })],
+  reconciliations: [
+   {
+    benefitId: 'b-sp',
+    sourceId: 'stale-tx',
+    authoritative: false,
+    reconciledAt: '2026-03-20T10:00:00.000Z',
+    redemptionEvents: [{ referenceId: 'p-old', amountCents: 500, pending: true, kind: 'statement_credit', postedAt: '2026-03-20T10:00:00.000Z' }]
+   }
+  ],
+  sources: [
+   makeFreshSource('cardpointers'),
+   { sourceId: 'stale-tx', provider: 'stale-tx', state: SOURCE_STATES.AVAILABLE, lastSyncedAt: '2026-03-20T10:00:00.000Z' }
+  ],
+  profile: { habitMerchants: ['lyft'] }
+ });
+ assert.equal(stalePend.relevantBenefits[0].pendingValueCents, 500);
+ assert.equal(stalePend.relevantBenefits[0].status, BENEFIT_STATUSES.UNVERIFIED);
+ assert.equal(stalePend.relevantBenefits[0].manualFallbackRequired, true);
+
+ // 6. Provider-scoped writeCapability + stricter minimumSpendCents merged regardless of order.
+ const mergedCrossProv = await dashboard.getDashboard('session-owner', {
+  benefits: [
+   makeBenefit({ id: 'm-cp', sourceId: 'cardpointers', provider: 'cardpointers', merchant: 'uber', totalValueCents: 1000, minimumSpendCents: 0, writeCapability: CAPABILITY_STATES.MANUAL_ONLY }),
+   makeBenefit({ id: 'm-ub', sourceId: 'uber', provider: 'uber', merchant: 'uber', totalValueCents: 1000, minimumSpendCents: 10000, writeCapability: CAPABILITY_STATES.SUPPORTED })
+  ],
+  sources: [
+   makeFreshSource('cardpointers', { capabilities: { read: CAPABILITY_STATES.SUPPORTED, write: CAPABILITY_STATES.MANUAL_ONLY } }),
+   makeFreshSource('uber', { capabilities: { read: CAPABILITY_STATES.SUPPORTED, write: CAPABILITY_STATES.SUPPORTED } })
+  ],
+  profile: { habitMerchants: ['uber'], typicalSpendByMerchantCents: { uber: 3000 } }
+ });
+ assert.equal(mergedCrossProv.relevantBenefits.length, 0);
+ assert.equal(mergedCrossProv.excludedBenefits.length, 1);
+ const ex = mergedCrossProv.excludedBenefits[0];
+ assert.equal(ex.minimumSpendCents, 10000);
+ assert.equal(ex.writeCapability, CAPABILITY_STATES.MANUAL_ONLY);
+ assert.equal(ex.providerWriteCapabilities.uber, CAPABILITY_STATES.SUPPORTED);
+
+ // 7. Confirmation store failure returns sanitized 503 without leaking datastore details.
+ const brokenConfDash = makeDashboard({
+  confirmationStore: {
+   async list() { throw Error('SQLITE_BUSY secret_dsn=postgres://internal'); },
+   async saveIfAbsent() { throw Error('down'); }
+  }
+ }).dashboard;
+ const confErr = await brokenConfDash.getDashboard('session-owner', { benefits: [], sources: [] });
+ assert.equal(confErr.ok, false);
+ assert.equal(confErr.status, 503);
+ assert.equal(confErr.code, 'confirmation_store_unavailable');
+ assert.doesNotMatch(confErr.error, /SQLITE|postgres|secret/);
+
+ // 8. Ambiguous sink throw (without definitelyNotSent) keeps reservation non-retryable (at-most-once).
+ let ambigSinkCalls = 0;
+ const ambigSinkDash = makeDashboard({
+  reminderSink: async () => {
+   ambigSinkCalls++;
+   throw Error('socket hang up after send');
+  }
+ });
+ ambigSinkDash.setNow('2026-03-27T12:00:00.000Z');
+ const ambigSnap = {
+  benefits: [makeBenefit({ id: 'b-amb-sink', merchant: 'uber', expiresAt: '2026-03-31T23:59:59.000Z' })],
+  sources: [makeFreshSource('cardpointers')],
+  profile: { habitMerchants: ['uber'] },
+  consent: makeConsent({ requestId: 'amb-rem-1', action: WRITE_ACTIONS.DISPATCH_REMINDERS, benefitDedupeKey: 'expiry_reminders', targetProvider: 'reminder_sink', targetStatus: 'dispatch', expiresAt: '2026-03-28T00:00:00.000Z' })
+ };
+ const amb1 = await ambigSinkDash.dashboard.dispatchExpiryReminders('session-owner', ambigSnap);
+ assert.equal(amb1.ok, false);
+ assert.equal(amb1.failed[0].code, 'delivery_outcome_uncertain');
+ const amb2 = await ambigSinkDash.dashboard.dispatchExpiryReminders('session-owner', ambigSnap);
+ assert.equal(amb2.deduplicated.length, 1);
+ assert.equal(ambigSinkCalls, 1);
+
+ // 9. Caller cannot spoof request.writeCapability:'supported' for manual-only provider; request mutation during verifyConsent cannot switch action to 'purchase'; PAN in manual fallback labels is rejected.
+ let writeSpies = 0;
+ const mutableReq = {
+  action: WRITE_ACTIONS.MARK_REDEEMED,
+  benefitDedupeKey: smKey,
+  targetProvider: 'cardpointers',
+  targetStatus: BENEFIT_STATUSES.VERIFIED_REDEEMED,
+  writeCapability: CAPABILITY_STATES.SUPPORTED,
+  consent: makeConsent({
+   requestId: 'mut-w-1',
+   action: WRITE_ACTIONS.MARK_REDEEMED,
+   benefitDedupeKey: smKey,
+   targetProvider: 'cardpointers',
+   targetStatus: BENEFIT_STATUSES.VERIFIED_REDEEMED,
+   expiresAt: '2026-03-28T00:00:00.000Z'
+  })
+ };
+ const strictWriteDash = makeDashboard({
+  providerWriteCapabilities: { cardpointers: CAPABILITY_STATES.SUPPORTED, lyft: CAPABILITY_STATES.MANUAL_ONLY },
+  verifyConsent: async () => {
+   mutableReq.action = 'purchase';
+   return true;
+  },
+  writeProvider: async cmd => {
+   writeSpies++;
+   assert.equal(cmd.action, WRITE_ACTIONS.MARK_REDEEMED);
+   return { ok: true, externalReferenceId: 'ok-1' };
+  }
+ });
+ strictWriteDash.setNow('2026-03-27T12:00:00.000Z');
+ const mutRes = await strictWriteDash.dashboard.requestWriteAction('session-owner', mutableReq);
+ assert.equal(mutRes.ok, true);
+ assert.equal(mutRes.write.action, WRITE_ACTIONS.MARK_REDEEMED);
+ assert.equal(writeSpies, 1);
+
+ const spoofed = await strictWriteDash.dashboard.requestWriteAction('session-owner', {
+  action: WRITE_ACTIONS.MARK_REDEEMED,
+  benefitDedupeKey: smKey,
+  targetProvider: 'lyft',
+  targetStatus: BENEFIT_STATUSES.VERIFIED_REDEEMED,
+  writeCapability: CAPABILITY_STATES.SUPPORTED,
+  consent: makeConsent({ requestId: 'spoof-cap', action: WRITE_ACTIONS.MARK_REDEEMED, benefitDedupeKey: smKey, targetProvider: 'lyft', targetStatus: BENEFIT_STATUSES.VERIFIED_REDEEMED, expiresAt: '2026-03-28T00:00:00.000Z' })
+ });
+ assert.equal(spoofed.ok, false);
+ assert.equal(spoofed.code, 'write_unsupported_manual_required');
+ assert.equal(writeSpies, 1);
+
+ const panFallbackLabel = await strictWriteDash.dashboard.requestWriteAction('session-owner', {
+  action: WRITE_ACTIONS.MARK_REDEEMED,
+  benefitDedupeKey: smKey,
+  targetProvider: 'lyft',
+  targetStatus: BENEFIT_STATUSES.VERIFIED_REDEEMED,
+  cardLabel: 'Card 4111-1111-1111-1111',
+  consent: makeConsent({ requestId: 'pan-lbl', action: WRITE_ACTIONS.MARK_REDEEMED, benefitDedupeKey: smKey, targetProvider: 'lyft', targetStatus: BENEFIT_STATUSES.VERIFIED_REDEEMED, expiresAt: '2026-03-28T00:00:00.000Z' })
+ });
+ assert.equal(panFallbackLabel.ok, false);
+ assert.equal(panFallbackLabel.status, 400);
+ assert.equal(JSON.stringify(panFallbackLabel).includes('4111'), false);
 });
