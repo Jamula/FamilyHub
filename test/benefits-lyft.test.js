@@ -1431,4 +1431,109 @@ test('review regressions: Date-range timestamps, unknown/post-expiry snapshots, 
  assert.equal(mixSum.inAppPromotionalCredits[0].redeemedCents, 600);
  assert.equal(mixSum.lyftCash[0].redeemedCents, 1000);
  assert.equal(mixSum.lyftCash[0].remainingCents, 1000);
+
+ // 8. Round-3 regressions: actor snapshotting in sync, future observation rejection, cross-currency ride merge prevention, Cash status:'redeemed', tagged out-of-window ride exclusion, and historical Lyft Cash floor.
+ const mutableActor = { id: 'owner-orig', role: 'owner' };
+ const seenSyncActors = [];
+ const snapActorAdapter = createLyftBenefitsAdapter({
+  enabled: true,
+  authorize: async ({ actor }) => {
+   mutableActor.id = 'owner-mutated';
+   return { allowed: actor.id === 'owner-orig' };
+  },
+  now: () => NOW,
+  provider: {
+   supportsPromotionalBalance: true,
+   supportsRideHistory: true,
+   async fetchBalances({ actorId }) {
+    seenSyncActors.push(actorId);
+    mutableActor.id = 'owner-mutated-2';
+    return [];
+   },
+   async fetchRides({ actorId }) {
+    seenSyncActors.push(actorId);
+    return [];
+   }
+  }
+ });
+ assert.equal((await snapActorAdapter.syncDirectProvider(mutableActor)).ok, true);
+ assert.deepEqual(seenSyncActors, ['owner-orig', 'owner-orig']);
+
+ // Future observations rejected in recordManualConfirmation and classifyFreshness (never 'fresh').
+ const futureAdapter = createLyftBenefitsAdapter({ enabled: true, authorize: allowOwner, now: () => NOW });
+ await futureAdapter.registerEntitlement(OWNER, promoEntitlement());
+ assert.equal((await futureAdapter.recordManualConfirmation(OWNER, {
+  confirmationId: 'm-2099',
+  entitlementId: 'ent-promo-2026-12',
+  observedAt: Date.parse('2099-01-01T00:00:00.000Z'),
+  status: 'unused',
+  remainingCents: 1000
+ })).code, 'invalid_input');
+ const futureFreshRec = reconcileLyftEntitlement({
+  entitlement: promoEntitlement(),
+  directBalance: { entitlementId: 'ent-promo-2026-12', observedAt: NOW + 24 * HOUR, remainingCents: 1000 },
+  nowMs: NOW
+ });
+ assert.equal(futureFreshRec.freshness.state, 'future');
+ assert.notEqual(futureFreshRec.evidenceStatus, LYFT_EVIDENCE_STATUS.VERIFIED_UNUSED);
+
+ // Cross-currency ride merge (CAD receipt + USD direct ride omitting inAppCreditCents) must NOT transfer CAD cents to USD.
+ const crossCurrMerge = reconcileLyftEntitlement({
+  entitlement: promoEntitlement({ currency: 'USD', amountCents: 1000 }),
+  receipts: [{ receiptId: 'r-cad', rideId: 'ride-xcurr', occurredAt: NOW - HOUR, currency: 'CAD', inAppCreditCents: 700 }],
+  directRides: [{ rideId: 'ride-xcurr', occurredAt: NOW - HOUR, currency: 'USD', subtotalCents: 1000 }],
+  nowMs: NOW
+ });
+ assert.equal(crossCurrMerge.evidenceStatus, LYFT_EVIDENCE_STATUS.UNVERIFIED);
+
+ // Cash confirmation with status: 'redeemed' and no monetary fields reconciles as VERIFIED_REDEEMED.
+ const cashEntForRed = lyftCashEntitlement({ id: 'ent-cash-2026-12', amountCents: 2000 });
+ const cashRedeemedOnly = reconcileLyftEntitlement({
+  entitlement: cashEntForRed,
+  manualConfirmations: [{
+   confirmationId: 'm-cash-red',
+   entitlementId: 'ent-cash-2026-12',
+   observedAt: NOW - HOUR,
+   status: 'redeemed'
+  }],
+  nowMs: NOW
+ });
+ assert.equal(cashRedeemedOnly.evidenceStatus, LYFT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+ assert.equal(cashRedeemedOnly.redeemedCents, 2000);
+ assert.equal(cashRedeemedOnly.remainingCents, 0);
+
+ // Tagged out-of-window ride (November ride tagged to December promo) does NOT redeem December promo.
+ const outOfWinTagged = reconcileLyftEntitlement({
+  entitlement: promoEntitlement({ periodStart: Date.parse('2026-12-01T00:00:00.000Z'), expiresAt: Date.parse('2026-12-31T23:59:59.000Z') }),
+  receipts: [{
+   receiptId: 'r-nov',
+   rideId: 'ride-nov',
+   entitlementId: 'ent-promo-2026-12',
+   occurredAt: Date.parse('2026-11-15T12:00:00.000Z'),
+   inAppCreditCents: 1000
+  }],
+  nowMs: NOW
+ });
+ assert.equal(outOfWinTagged.evidenceStatus, LYFT_EVIDENCE_STATUS.UNVERIFIED);
+
+ // Newer balance-only Lyft Cash snapshot (1600c) preserves earlier 900c receipt spend as redemption floor without double-subtracting from 1600c balance.
+ const cashFloor = reconcileLyftEntitlement({
+  entitlement: lyftCashEntitlement({ id: 'ent-cash-2026-12', amountCents: 2500 }),
+  receipts: [{
+   receiptId: 'r-cash-hist',
+   rideId: 'ride-cash-hist',
+   entitlementId: 'ent-cash-2026-12',
+   occurredAt: NOW - 3 * HOUR,
+   lyftCashCents: 900
+  }],
+  directBalance: {
+   entitlementId: 'ent-cash-2026-12',
+   observedAt: NOW - HOUR,
+   balanceCents: 1600
+  },
+  nowMs: NOW
+ });
+ assert.equal(cashFloor.evidenceStatus, LYFT_EVIDENCE_STATUS.VERIFIED_REDEEMED);
+ assert.equal(cashFloor.redeemedCents, 900);
+ assert.equal(cashFloor.remainingCents, 1600);
 });

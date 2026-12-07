@@ -91,6 +91,7 @@ function parseOptionalCents(value, field) {
 }
 
 const MAX_DATE_MS = 8_640_000_000_000_000;
+const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 function parseTimestampMs(value, field) {
  if (typeof value === 'number') {
@@ -163,6 +164,15 @@ export function classifyFreshness(
    observedAt: null,
    ageMs: null,
    state: 'unknown',
+   freshnessWindowMs: windowMs
+  });
+ }
+ if (observedMs > now + MAX_CLOCK_SKEW_MS) {
+  return deepFreeze({
+   source,
+   observedAt: isoOrNull(observedMs),
+   ageMs: null,
+   state: 'future',
    freshnessWindowMs: windowMs
   });
  }
@@ -350,7 +360,7 @@ function normalizeDirectBalance(raw) {
 
 function matchesEntitlementWindow(entitlement, item) {
  if (item.currency !== entitlement.currency) return false;
- if (item.entitlementId !== null) return item.entitlementId === entitlement.id;
+ if (item.entitlementId !== null && item.entitlementId !== entitlement.id) return false;
  if (entitlement.periodStartMs !== null && item.occurredAtMs < entitlement.periodStartMs) return false;
  if (entitlement.expiresAtMs !== null && item.occurredAtMs > entitlement.expiresAtMs) return false;
  return true;
@@ -366,14 +376,17 @@ function matchesIssuerEntitlement(entitlement, event) {
 }
 
 function mergeRideRecords(primary, secondary) {
- const linkedIds = [...new Set([...(secondary?.linkedIds ?? []), primary.evidenceId])];
+ const sameCurrency = secondary && secondary.currency === primary.currency;
+ const linkedIds = sameCurrency
+  ? [...new Set([...(secondary.linkedIds ?? []), primary.evidenceId])]
+  : [primary.evidenceId];
  return {
   ...primary,
-  entitlementId: primary.entitlementId ?? secondary?.entitlementId ?? null,
-  subtotalCents: primary.subtotalCents ?? secondary?.subtotalCents ?? null,
-  inAppCreditCents: primary.inAppCreditCents ?? secondary?.inAppCreditCents ?? null,
-  lyftCashCents: primary.lyftCashCents ?? secondary?.lyftCashCents ?? null,
-  cardChargedCents: primary.cardChargedCents ?? secondary?.cardChargedCents ?? null,
+  entitlementId: primary.entitlementId ?? (sameCurrency ? secondary.entitlementId : null) ?? null,
+  subtotalCents: primary.subtotalCents ?? (sameCurrency ? secondary.subtotalCents : null) ?? null,
+  inAppCreditCents: primary.inAppCreditCents ?? (sameCurrency ? secondary.inAppCreditCents : null) ?? null,
+  lyftCashCents: primary.lyftCashCents ?? (sameCurrency ? secondary.lyftCashCents : null) ?? null,
+  cardChargedCents: primary.cardChargedCents ?? (sameCurrency ? secondary.cardChargedCents : null) ?? null,
   linkedIds
  };
 }
@@ -613,18 +626,22 @@ function reconcileLyftCash(entitlement, context) {
  const expired = expiry.state === LYFT_EXPIRY_STATE.EXPIRED;
 
  const snapshotBalanceCents = snapshot
-  ? (snapshot.balanceCents ?? snapshot.remainingCents)
+  ? (snapshot.balanceCents ?? snapshot.remainingCents ?? (snapshot.status === 'redeemed' ? 0 : null))
   : null;
 
  if (snapshot && snapshot.status !== 'unknown' && snapshotBalanceCents !== null) {
   evidenceIds.push(snapshot.source === LYFT_SOURCE_KIND.MANUAL_CONFIRMATION ? snapshot.confirmationId : `direct:${entitlement.id}`);
+  let historicalSpendCents = 0;
   let postSnapshotSpendCents = 0;
   let latestSpendRide = null;
   for (const ride of matchingRides) {
-   if (typeof ride.lyftCashCents === 'number' && ride.lyftCashCents > 0 && ride.occurredAtMs > snapshot.observedAtMs) {
-    postSnapshotSpendCents += ride.lyftCashCents;
+   if (typeof ride.lyftCashCents === 'number' && ride.lyftCashCents > 0) {
+    historicalSpendCents += ride.lyftCashCents;
     evidenceIds.push(...ride.linkedIds);
-    if (!latestSpendRide || ride.occurredAtMs > latestSpendRide.occurredAtMs) latestSpendRide = ride;
+    if (ride.occurredAtMs > snapshot.observedAtMs) {
+     postSnapshotSpendCents += ride.lyftCashCents;
+     if (!latestSpendRide || ride.occurredAtMs > latestSpendRide.occurredAtMs) latestSpendRide = ride;
+    }
    }
   }
   const adjustedBalanceCents = Math.max(0, snapshotBalanceCents - postSnapshotSpendCents);
@@ -640,7 +657,7 @@ function reconcileLyftCash(entitlement, context) {
    : (snapshot.status === 'redeemed' || snapshot.status === 'partial'
     ? Math.max(0, entitlement.amountCents - snapshotBalanceCents)
     : 0);
-  const totalRedeemedCents = snapshotRedeemedCents + postSnapshotSpendCents;
+  const totalRedeemedCents = Math.max(historicalSpendCents, snapshotRedeemedCents + postSnapshotSpendCents);
 
   if (totalRedeemedCents > 0 || snapshot.status === 'redeemed' || snapshot.status === 'partial') {
    reasons.push(postSnapshotSpendCents > 0 ? 'lyft_cash_spend_applied_after_snapshot' : 'lyft_cash_redemption_confirmed');
@@ -1110,9 +1127,10 @@ export function createLyftBenefitsAdapter({
    emitTelemetry(onTelemetry, { event: 'lyft_auth_denied', action, scope, reason: 'missing_actor' });
    return { ok: false, code: 'authorization_denied', error: 'Verified actor identity required' };
   }
+  const actorSnapshot = Object.freeze({ ...actor, id: actor.id });
   let decision;
   try {
-   decision = await authorize({ actor: Object.freeze({ ...actor }), action, scope });
+   decision = await authorize({ actor: actorSnapshot, action, scope });
   } catch {
    emitTelemetry(onTelemetry, { event: 'lyft_auth_error', action, scope });
    return { ok: false, code: 'authorization_error', error: 'Authorization check failed' };
@@ -1121,7 +1139,7 @@ export function createLyftBenefitsAdapter({
    emitTelemetry(onTelemetry, { event: 'lyft_auth_denied', action, scope, reason: 'policy_denied' });
    return { ok: false, code: 'authorization_denied', error: 'Lyft benefits action not authorized' };
   }
-  return { ok: true };
+  return { ok: true, actor: actorSnapshot };
  }
 
  return Object.freeze({
@@ -1149,6 +1167,10 @@ export function createLyftBenefitsAdapter({
     confirmation = normalizeManualConfirmation(rawConfirmation);
    } catch (err) {
     return deepFreeze({ ok: false, code: 'invalid_input', error: err.message });
+   }
+   const nowMs = parseTimestampMs(now(), 'now');
+   if (confirmation.observedAtMs > nowMs + MAX_CLOCK_SKEW_MS) {
+    return deepFreeze({ ok: false, code: 'invalid_input', error: 'Manual confirmation timestamp cannot be in the future' });
    }
    const entitlement = entitlements.get(confirmation.entitlementId);
    if (!entitlement) {
@@ -1239,7 +1261,8 @@ export function createLyftBenefitsAdapter({
     return deepFreeze({ ok: false, code: 'invalid_input', error: err.message });
    }
 
-   const syncKey = `${actor.id}\0${accountRef ?? ''}`;
+   const verifiedActor = auth.actor;
+   const syncKey = `${verifiedActor.id}\0${accountRef ?? ''}`;
    const existingSync = inFlightSyncs.get(syncKey);
    if (existingSync) return existingSync;
 
@@ -1254,12 +1277,15 @@ export function createLyftBenefitsAdapter({
     try {
      if (canFetchBalances) {
       const rawBalances = await withTimeout(
-       () => provider.fetchBalances({ actorId: actor.id, accountRef, scope: LYFT_SCOPES.READ }),
+       () => provider.fetchBalances({ actorId: verifiedActor.id, accountRef, scope: LYFT_SCOPES.READ }),
        validTimeoutMs
       );
       if (!Array.isArray(rawBalances)) throw new TypeError('Invalid provider balance response');
       for (const item of rawBalances) {
        const normalized = normalizeDirectBalance(item);
+       if (normalized.observedAtMs > startedAt + MAX_CLOCK_SKEW_MS) {
+        throw new TypeError('Provider balance timestamp cannot be in the future');
+       }
        const registered = entitlements.get(normalized.entitlementId);
        if (registered && normalized.currency !== registered.currency) {
         throw new TypeError('Provider balance currency mismatch');
@@ -1276,7 +1302,7 @@ export function createLyftBenefitsAdapter({
 
      if (canFetchRides) {
       const rawRides = await withTimeout(
-       () => provider.fetchRides({ actorId: actor.id, accountRef, scope: LYFT_SCOPES.READ }),
+       () => provider.fetchRides({ actorId: verifiedActor.id, accountRef, scope: LYFT_SCOPES.READ }),
        validTimeoutMs
       );
       if (!Array.isArray(rawRides)) throw new TypeError('Invalid provider ride response');
