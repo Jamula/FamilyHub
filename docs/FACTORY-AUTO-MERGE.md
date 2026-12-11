@@ -1,6 +1,13 @@
 # Copilot review enforcement and legacy reconciliation
 
-## Native ruleset (November 24, 2026)
+## Native ruleset
+
+Live re-verification on December 6, 2026 found ruleset `25757630` active for the
+default branch with an empty bypass list. It requires one approving review from
+the last push, dismisses stale approvals, resolves review conversations, and
+keeps the strict-up-to-date `validate` status from GitHub Actions. The required
+review count was corrected from zero to one and `require_last_push_approval` from
+false to true. The ruleset does not require the retired `copilot-review` context.
 
 The owner manually disabled the privileged auto-merge workflow and removed all five ruleset bypass actors. The active default-branch ruleset requires one approval, dismisses stale approvals on reviewable pushes, requires resolved conversations, strict up-to-date validation and security/code-quality checks. Draft review requests are enabled; automatic reviews on each push are disabled. Batch changes and obtain an explicit Copilot approval for the exact final head before proposing a merge.
 
@@ -19,4 +26,4 @@ Only that exact single-error response is handled this way. Permission failures, 
 This fixes the per-PR queue failure observed in workflow run 40641765175/job 122661301090. The workflow loads code from its trusted workflow revision; a PR changing this script cannot change the privileged workflow's current behavior before it is reviewed and merged. No workflow rerun, merge, deployment or policy activation is performed by the tests.
 
 ## November 2026 gate hardening
-The `APPROVED`-only change addresses a policy defect where a `COMMENTED` review could previously pass the synthetic check and register auto-merge even when the comment asked for security changes. Regression tests verify explicit approval succeeds and a current-head changes-recommended comment cannot grant the check. This is source-level hardening only. Repository issue #81 still requires an administrator to add `copilot-review` from GitHub Actions to the **required** branch status checks, retain strict `validate`, and independently test gating. The owner disabled the automatic merge workflow during review publication; this PR does **not** enable it, publish other PRs, merge, deploy or relax any rule.
+The `APPROVED`-only change addresses a policy defect where a `COMMENTED` review could previously pass the synthetic check and register auto-merge even when the comment asked for security changes. Regression tests verify explicit approval succeeds and a current-head changes-recommended comment cannot grant the check. This is source-level hardening only. Repository issue #81 uses the native one-approval/last-push rule rather than the retired `copilot-review` context: Copilot remains the required operational reviewer for autonomous work, while the native ruleset independently blocks any unapproved or stale head. The owner disabled the automatic merge workflow during review publication; this change does not enable it, publish other PRs, merge, deploy or relax any rule.
