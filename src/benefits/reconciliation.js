@@ -293,12 +293,14 @@ export function deduplicateTransactions(
   pendingSettlementDays = DEFAULT_OPTIONS.pendingSettlementDays,
   maxTimestampMs = null
 ) {
-  const validPosted = [];
-  const validPending = [];
+  let validPosted = [];
+  let validPending = [];
   const rejected = [];
   const duplicateIds = [];
   const ignoredInactive = [];
   const byId = new Map();
+  const conflictingIds = new Set();
+  const conflictingTransactions = [];
 
   for (let i = 0; i < rawTransactions.length; i++) {
     const raw = rawTransactions[i];
@@ -386,6 +388,11 @@ export function deduplicateTransactions(
       if (samePayload) {
         duplicateIds.push(id);
       } else {
+        if (!conflictingIds.has(id)) {
+          conflictingTransactions.push(existing);
+          conflictingIds.add(id);
+        }
+        conflictingTransactions.push(normalized);
         rejected.push({ index: i, id, reason: 'duplicate_id_conflict' });
       }
       continue;
@@ -399,8 +406,9 @@ export function deduplicateTransactions(
     }
   }
 
-  validPosted.sort(compareByTimeAndId);
-  validPending.sort(compareByTimeAndId);
+  // Quarantine the whole ID before settlement matching; a later identical copy cannot restore it.
+  validPosted = validPosted.filter(tx => !conflictingIds.has(tx.id)).sort(compareByTimeAndId);
+  validPending = validPending.filter(tx => !conflictingIds.has(tx.id)).sort(compareByTimeAndId);
 
   // Deduplicate pending transactions absorbed by a posted transaction (1-to-1 matching).
   const matchedPendingIds = new Set();
@@ -465,7 +473,8 @@ export function deduplicateTransactions(
     posted: validPosted,
     pending: activePending,
     dedupedPendingLinks,
-    duplicateIds,
+    duplicateIds: duplicateIds.filter(id => !conflictingIds.has(id)),
+    conflictingTransactions,
     ignoredInactive,
     rejected
   });
@@ -1226,6 +1235,37 @@ export function createBenefitsReconciliationEngine(config = {}) {
       };
 
       const unresolvedLinkedActivityBenefits = new Set();
+      for (const tx of dedupedTx.conflictingTransactions) {
+        const linkedCharges = tx.linkedChargeId
+          ? [postedById.get(tx.linkedChargeId), ...dedupedTx.conflictingTransactions.filter(
+              c => c.id === tx.linkedChargeId && c.type === 'charge'
+            )].filter(Boolean)
+          : [];
+        for (const { parsed: { benefit } } of uniqueValidEntries) {
+          if (tx.accountId !== benefit.accountId) continue;
+          const matchesLinked = linkedCharges.some(
+            c =>
+              c.occurredAtMs >= benefit.window.startMs &&
+              c.occurredAtMs < benefit.window.endMs &&
+              txMatchesBenefitCharge(c, benefit)
+          );
+          const activityEndMs = benefit.window.endMs +
+            (tx.type === 'refund' ? 60 : tx.type === 'credit' ? benefit.creditGraceDays : 0) * DAY_MS;
+          const inActivityWindow =
+            tx.occurredAtMs >= benefit.window.startMs &&
+            (tx.type === 'charge' ? tx.occurredAtMs < activityEndMs : tx.occurredAtMs <= activityEndMs);
+          const patterns = tx.type === 'credit' ? benefit.creditDescriptors : benefit.merchants;
+          const matchesDirect =
+            tx.benefitId === benefit.id ||
+            (!tx.benefitId &&
+              (matchesMerchant(tx.merchant, patterns) ||
+                matchesMerchant(tx.descriptor, patterns) ||
+                (tx.type === 'credit' && matchesMerchant(tx.merchant, benefit.merchants))));
+          if (matchesLinked || (inActivityWindow && matchesDirect)) {
+            unresolvedLinkedActivityBenefits.add(benefit.id);
+          }
+        }
+      }
       for (const refund of unresolvedRefunds) {
         const linkedCharge = refund.linkedChargeId ? postedById.get(refund.linkedChargeId) : null;
         for (const { parsed: { benefit } } of uniqueValidEntries) {
@@ -1718,9 +1758,16 @@ export function createBenefitsReconciliationEngine(config = {}) {
         let manualFallbackRequired;
         const verifiedRedeemedCents = effectiveRedeemedCents;
         let remainingCents = null;
-        let redemptionProgress = 'none';
+        const redemptionProgress = effectiveRedeemedCents >= benefit.entitlementCents
+          ? 'full'
+          : effectiveRedeemedCents > 0 ? 'partial' : 'none';
 
-        if (effectiveRedeemedCents >= benefit.entitlementCents) {
+        if (hasUnresolvedLinkedActivity) {
+          status = RECONCILIATION_STATUS.UNVERIFIED;
+          confidence = CONFIDENCE_LEVEL.LOW;
+          reason = 'conflicting_evidence';
+          manualFallbackRequired = true;
+        } else if (effectiveRedeemedCents >= benefit.entitlementCents) {
           status = RECONCILIATION_STATUS.VERIFIED_REDEEMED;
           confidence = CONFIDENCE_LEVEL.HIGH;
           reason =
@@ -1731,18 +1778,11 @@ export function createBenefitsReconciliationEngine(config = {}) {
               : 'authoritative_provider_redeemed';
           manualFallbackRequired = false;
           remainingCents = 0;
-          redemptionProgress = 'full';
         } else if (effectiveRedeemedCents > 0) {
-          redemptionProgress = 'partial';
           if (hasAmbiguousCrossBoundaryCredit) {
             status = RECONCILIATION_STATUS.UNVERIFIED;
             confidence = CONFIDENCE_LEVEL.LOW;
             reason = 'ambiguous_cross_boundary_credit';
-            manualFallbackRequired = true;
-          } else if (hasUnresolvedLinkedActivity) {
-            status = RECONCILIATION_STATUS.UNVERIFIED;
-            confidence = CONFIDENCE_LEVEL.LOW;
-            reason = 'conflicting_evidence';
             manualFallbackRequired = true;
           } else if (hasAmbiguousSharedActivity) {
             status = RECONCILIATION_STATUS.UNVERIFIED;
@@ -1798,11 +1838,6 @@ export function createBenefitsReconciliationEngine(config = {}) {
           status = RECONCILIATION_STATUS.UNVERIFIED;
           confidence = CONFIDENCE_LEVEL.LOW;
           reason = 'ambiguous_cross_boundary_credit';
-          manualFallbackRequired = true;
-        } else if (hasUnresolvedLinkedActivity) {
-          status = RECONCILIATION_STATUS.UNVERIFIED;
-          confidence = CONFIDENCE_LEVEL.LOW;
-          reason = 'conflicting_evidence';
           manualFallbackRequired = true;
         } else if (unreimbursedChargeCents > 0) {
           status = RECONCILIATION_STATUS.UNVERIFIED;
