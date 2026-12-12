@@ -15,7 +15,7 @@ function fixture(number=1){
 function setup(t){
  const dir=mkdtempSync(join(tmpdir(),'factory-simulation-')),path=join(dir,'state.sqlite');const store=new FactoryStore(path);
  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
- const issue=fixture(),snapshot={repository:'cyrusjamula/family-hub',issues:[issue],active:[]};
+ const issue=fixture(),snapshot={repository:'Jamula/FamilyHub',issues:[issue],active:[]};
  const calls={start:0,inspect:0,cancel:0};
  const adapter={mode:'simulation',start:async()=>{calls.start++;return {externalId:'mock-run'};},inspect:async()=>{calls.inspect++;return {state:'running',externalId:'mock-run'};},cancel:async()=>{calls.cancel++;}};
  const gates={activation:true,entitlement:true,budget:true,sourceAudit:true,expiresAt:timestamp+100000};
@@ -50,8 +50,11 @@ test('pause, cancellation, and revoked gates before deferred invocation prevent 
 test('uncertain is committed before start; exception and restart never automatically retry',async t=>{
  const f=setup(t);f.store.setPaused(false);f.adapter.start=async({operationId})=>{f.calls.start++;const observer=new FactoryStore(f.path);try{assert.equal(observer.get(operationId).state,'uncertain');}finally{observer.close();}throw Error('response lost');};
  const r=await f.controller().dispatch(1);assert.equal(r.run.state,'uncertain');assert.equal(f.calls.start,1);
- const observer=new FactoryStore(f.path);t.after(()=>observer.close());const c=f.controller({store:observer});await c.dispatch(1);assert.equal(f.calls.start,1);assert.equal(observer.active().length,1);
- f.adapter.inspect=async()=>({state:'not-started',verifiedAbsent:true});assert.equal((await c.reconcile(r.run.id)).state,'abandoned');assert.equal((await c.dispatch(1)).blocked,'duplicate scope');
+ const observer=new FactoryStore(f.path);
+ try{
+  const c=f.controller({store:observer});await c.dispatch(1);assert.equal(f.calls.start,1);assert.equal(observer.active().length,1);
+  f.adapter.inspect=async()=>({state:'not-started',verifiedAbsent:true});assert.equal((await c.reconcile(r.run.id)).state,'abandoned');assert.equal((await c.dispatch(1)).blocked,'duplicate scope');
+ }finally{observer.close();}
 });
 test('timeout retains uncertain claim and another issue cannot start',async t=>{
  const f=setup(t);f.store.setPaused(false);f.adapter.start=()=>{f.calls.start++;return new Promise(()=>{});};
@@ -80,14 +83,15 @@ test('uncorrelated terminal reports cannot release an uncertain or cancellation-
  }
 });
 test('independent connections retain one durable claim; duplicate deliveries return one run',async t=>{
- const f=setup(t);f.store.setPaused(false);const second=new FactoryStore(f.path);t.after(()=>second.close());
- await Promise.all([f.controller().dispatch(1),f.controller({store:second}).dispatch(1)]);assert.equal(f.calls.start,1);assert.equal(second.active().length,1);
+ const f=setup(t);f.store.setPaused(false);const second=new FactoryStore(f.path);
+ try{await Promise.all([f.controller().dispatch(1),f.controller({store:second}).dispatch(1)]);assert.equal(f.calls.start,1);assert.equal(second.active().length,1);}
+ finally{second.close();}
 });
 test('separate worker threads compete for one SQLite claim without stealing after restart',async t=>{
  const f=setup(t);f.store.setPaused(false);const moduleUrl=new URL('../scripts/factory-store.mjs',import.meta.url).href;
- const jobs=Array.from({length:4},(_,n)=>new Promise((resolve,reject)=>{const worker=new Worker(`const {parentPort,workerData}=require('node:worker_threads');(async()=>{const {FactoryStore}=await import(workerData.moduleUrl);const s=new FactoryStore(workerData.path);try{parentPort.postMessage(s.claim({repository:'cyrusjamula/family-hub',issue:workerData.issue,scopeDigest:'digest',files:['public/synthetic.js']},1,10));}finally{s.close();}})().catch(e=>{throw e;});`,{eval:true,workerData:{moduleUrl,path:f.path,issue:n+1}});worker.once('message',resolve);worker.once('error',reject);}));
+ const jobs=Array.from({length:4},(_,n)=>new Promise((resolve,reject)=>{const worker=new Worker(`const {parentPort,workerData}=require('node:worker_threads');(async()=>{const {FactoryStore}=await import(workerData.moduleUrl);const s=new FactoryStore(workerData.path);try{parentPort.postMessage(s.claim({repository:'Jamula/FamilyHub',issue:workerData.issue,scopeDigest:'digest',files:['public/synthetic.js']},1,10));}finally{s.close();}})().catch(e=>{throw e;});`,{eval:true,workerData:{moduleUrl,path:f.path,issue:n+1}});worker.once('message',resolve);worker.once('error',reject);}));
  const results=await Promise.all(jobs);assert.equal(results.filter(r=>r.run).length,1);assert.equal(f.store.active().length,1);
- assert.equal(f.store.claim({repository:'cyrusjamula/family-hub',issue:9,scopeDigest:'other',files:['public/other.js']},999999,10).blocked,'one-task cap');
+ assert.equal(f.store.claim({repository:'Jamula/FamilyHub',issue:9,scopeDigest:'other',files:['public/other.js']},999999,10).blocked,'one-task cap');
 });
 test('cancellation is durable and sent at most once; late running reports cannot clear it',async t=>{
  const f=setup(t);f.store.setPaused(false);const r=await f.controller().dispatch(1);f.adapter.cancel=async()=>{f.calls.cancel++;throw Error('cancel response lost');};
@@ -97,7 +101,34 @@ test('cancellation is durable and sent at most once; late running reports cannot
 test('reconciliation rejects unknown identity and PR links; review keeps a durable lock',async t=>{
  const f=setup(t);f.store.setPaused(false);const c=f.controller(),r=await c.dispatch(1);
  for(const status of [{state:'running',externalId:'different'},{state:'review',prUrl:'https://evil.invalid/1'},{state:'review'},{state:'surprise'}]){f.adapter.inspect=async()=>status;assert.equal((await c.reconcile(r.run.id)).state,'running');}
- f.adapter.inspect=async()=>({state:'review',externalId:'mock-run',prUrl:'https://github.com/cyrusjamula/family-hub/pull/999'});assert.equal((await c.reconcile(r.run.id)).state,'review');assert.equal(f.store.active().length,1);
+ f.adapter.inspect=async()=>({state:'review',externalId:'mock-run',prUrl:'https://github.com/Jamula/FamilyHub/pull/999'});assert.equal((await c.reconcile(r.run.id)).state,'review');assert.equal(f.store.active().length,1);
+});
+test('canonical PR correlation rejects former or lookalike repositories without releasing the lock',t=>{
+ const f=setup(t);f.store.setPaused(false);
+ const {run}=f.store.claim({repository:'Jamula/FamilyHub',issue:1,scopeDigest:'synthetic',files:['public/synthetic.js']},timestamp,60000);
+ assert.equal(f.store.markUncertain(run.id),true);f.store.recordStarted(run.id,'mock-run');
+ for(const prUrl of ['https://github.com/cyrusjamula/family-hub/pull/999','https://github.com/Jamula/Other/pull/999',
+  'https://github.com/Jamula/FamilyHub/pull/999/extra','https://github.com/Jamula/FamilyHub/pull/999?x=1',
+  'https://github.com/Jamula/FamilyHub/pull/999#fragment','https://github.com/Jamula/FamilyHub/pull/0']){
+  assert.throws(()=>f.store.reconcile(run.id,{state:'review',externalId:'mock-run',prUrl}),/invalid PR link/);
+  assert.equal(f.store.get(run.id).state,'running');assert.equal(f.store.get(run.id).pr_url,null);
+ }
+ const prUrl='https://github.com/Jamula/FamilyHub/pull/999';
+ assert.equal(f.store.reconcile(run.id,{state:'review',externalId:'mock-run',prUrl}).pr_url,prUrl);
+ assert.equal(f.store.active().length,1);
+});
+test('reopening a legacy record cannot rewrite its immutable PR or release its occupied slot',t=>{
+ const f=setup(t);f.store.setPaused(false);
+ const {run}=f.store.claim({repository:'cyrusjamula/family-hub',issue:1,scopeDigest:'legacy-digest',files:['public/synthetic.js']},timestamp,60000);
+ f.store.db.prepare("UPDATE factory_runs SET state='review',external_id='legacy-run',pr_url=? WHERE id=?")
+  .run('https://github.com/cyrusjamula/family-hub/pull/999',run.id);
+ const prior=f.store.get(run.id),reopened=new FactoryStore(f.path);
+ try{
+  assert.deepEqual(reopened.get(run.id),prior);
+  assert.throws(()=>reopened.reconcile(run.id,{state:'review',externalId:'legacy-run',prUrl:'https://github.com/Jamula/FamilyHub/pull/999'}),/PR identity changed/);
+  assert.equal(reopened.claim({repository:'Jamula/FamilyHub',issue:1,scopeDigest:'new-digest',files:['public/synthetic.js']},timestamp+60001,60000).blocked,'one-task cap');
+  assert.deepEqual(reopened.get(run.id),prior);
+ }finally{reopened.close();}
 });
 test('revocation, pause and runtime expiry request cancellation without releasing unknown work',async t=>{
  for(const stop of ['budget','pause','deadline']){const f=setup(t);f.store.setPaused(false);const r=await f.controller().dispatch(1);if(stop==='budget')f.gates.budget=false;if(stop==='pause')f.store.setPaused(true);
@@ -132,8 +163,8 @@ test('terminal reports without an explicit matching provider ID cannot release a
  }
 });
 test('crash before provider invocation holds the slot until explicit reconciliation handling',t=>{
- const f=setup(t);f.store.setPaused(false);const claim=f.store.claim({repository:'cyrusjamula/family-hub',issue:1,scopeDigest:'synthetic',files:['public/synthetic.js']},timestamp,10);
- const reopened=new FactoryStore(f.path);try{assert.equal(reopened.get(claim.run.id).state,'claimed');assert.equal(reopened.claim({repository:'cyrusjamula/family-hub',issue:2,scopeDigest:'other',files:['public/other.js']},timestamp+1000,10).blocked,'one-task cap');}finally{reopened.close();}
+ const f=setup(t);f.store.setPaused(false);const claim=f.store.claim({repository:'Jamula/FamilyHub',issue:1,scopeDigest:'synthetic',files:['public/synthetic.js']},timestamp,10);
+ const reopened=new FactoryStore(f.path);try{assert.equal(reopened.get(claim.run.id).state,'claimed');assert.equal(reopened.claim({repository:'Jamula/FamilyHub',issue:2,scopeDigest:'other',files:['public/other.js']},timestamp+1000,10).blocked,'one-task cap');}finally{reopened.close();}
 });
 test('active scope edits, approval removal/expiry and failed snapshot revoke active work',async t=>{
  for(const change of ['title','body','approval','expiry','malformed','offline']){
@@ -197,7 +228,7 @@ test('cancelled uncertain starts get cleanup once when inspection recovers their
 });
 test('own correlated review PR is excluded from conflicts, including first discovery; unrelated work remains locked',async t=>{
  for(const previouslyLinked of [false,true]){const f=setup(t);f.store.setPaused(false);const c=f.controller(),started=await c.dispatch(1);
- const status={state:'review',externalId:'mock-run',prUrl:'https://github.com/cyrusjamula/family-hub/pull/999'};
+ const status={state:'review',externalId:'mock-run',prUrl:'https://github.com/Jamula/FamilyHub/pull/999'};
  if(previouslyLinked)f.store.reconcile(started.run.id,status);
  f.adapter.inspect=async()=>status;f.snapshot.active=[{issue:999,relatedIssues:[1],files:['public/synthetic.js'],state:'review'}];
  assert.equal((await c.reconcile(started.run.id)).state,'review',String(previouslyLinked));assert.equal(f.calls.cancel,0);
@@ -206,15 +237,15 @@ test('own correlated review PR is excluded from conflicts, including first disco
 });
 test('correlated PR scope and immutable identity cannot expand approval',async t=>{
  const f=setup(t);f.store.setPaused(false);const c=f.controller(),started=await c.dispatch(1);
- const status={state:'review',externalId:'mock-run',prUrl:'https://github.com/cyrusjamula/family-hub/pull/999'};f.adapter.inspect=async()=>status;
- await c.reconcile(started.run.id);assert.throws(()=>f.store.reconcile(started.run.id,{...status,prUrl:'https://github.com/cyrusjamula/family-hub/pull/1000'}),/identity/);
+ const status={state:'review',externalId:'mock-run',prUrl:'https://github.com/Jamula/FamilyHub/pull/999'};f.adapter.inspect=async()=>status;
+ await c.reconcile(started.run.id);assert.throws(()=>f.store.reconcile(started.run.id,{...status,prUrl:'https://github.com/Jamula/FamilyHub/pull/1000'}),/identity/);
  f.snapshot.active=[{issue:999,relatedIssues:[1],files:['public/unapproved.js'],state:'review'}];
  assert.equal((await c.reconcile(started.run.id)).state,'cancel_pending');assert.equal(f.calls.cancel,1);
 });
 
 test('an exact approved file cannot be treated as a parent directory in a produced PR',async t=>{
  const f=setup(t);f.store.setPaused(false);const c=f.controller(),started=await c.dispatch(1);
- const status={state:'review',externalId:'mock-run',prUrl:'https://github.com/cyrusjamula/family-hub/pull/999'};f.adapter.inspect=async()=>status;
+ const status={state:'review',externalId:'mock-run',prUrl:'https://github.com/Jamula/FamilyHub/pull/999'};f.adapter.inspect=async()=>status;
  f.snapshot.active=[{issue:999,relatedIssues:[1],files:['public/synthetic.js/extra.js'],state:'review'}];
  const observed=await c.reconcile(started.run.id);
  assert.equal(observed.state,'cancel_pending');assert.equal(f.calls.cancel,1);assert.equal(f.store.active().length,1);
@@ -223,7 +254,7 @@ test('an exact approved file cannot be treated as a parent directory in a produc
 test('an explicit directory scope still accepts descendants in the correlated PR',async t=>{
  const f=setup(t);f.store.setPaused(false);f.issue.body=f.issue.body.replace('public/synthetic.js','public/');f.issue.comments[0].body='/factory approve '+issueScopeDigest(f.issue);
  const c=f.controller(),started=await c.dispatch(1);
- const status={state:'review',externalId:'mock-run',prUrl:'https://github.com/cyrusjamula/family-hub/pull/999'};f.adapter.inspect=async()=>status;
+ const status={state:'review',externalId:'mock-run',prUrl:'https://github.com/Jamula/FamilyHub/pull/999'};f.adapter.inspect=async()=>status;
  f.snapshot.active=[{issue:999,relatedIssues:[1],files:['public/synthetic.js'],state:'review'}];
  const observed=await c.reconcile(started.run.id);
  assert.equal(observed.state,'review');assert.equal(f.calls.cancel,0);assert.equal(f.store.active().length,1);

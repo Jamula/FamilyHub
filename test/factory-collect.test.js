@@ -1,16 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {collectFactorySnapshot,summarizeFactory} from '../scripts/factory-collect.mjs';
 import {planFactory,issueScopeDigest} from '../scripts/factory-plan.mjs';
 const now=Date.parse('2026-10-24T05:00:00Z');
+test('manual proposal workflow is restricted to canonical main and read-only collection',()=>{
+ const workflow=readFileSync(new URL('../.github/workflows/factory-plan.yml',import.meta.url),'utf8');
+ assert.match(workflow,/if: github\.repository == 'Jamula\/FamilyHub' && github\.ref == 'refs\/heads\/main'/);
+ assert.match(workflow,/on:\r?\n  workflow_dispatch:\r?\npermissions:\r?\n  contents: read\r?\n  issues: read\r?\n  pull-requests: read\r?\nconcurrency:/);
+ assert.match(workflow,/persist-credentials: false/);
+ assert.match(workflow,/run: node scripts\/factory-collect\.mjs/);
+ assert.doesNotMatch(workflow,/factory-(?:start|dispatch)\.mjs|: write/);
+});
 function issue(number,dependencies='None'){
  return {number,title:'Synthetic task',state:'open',labels:[{name:'agent-ready'}],body:'## Scope\nSynthetic change\n## Acceptance checks\nObservable result\n## Regression tests\nSynthetic failure case\n## Files\npublic/task-'+number+'.js\n## Depends on\n'+dependencies};
 }
 const approval=i=>({user:{login:'cyrusjamula'},body:'/factory approve '+issueScopeDigest(i),created_at:new Date(now-1000).toISOString()});
 function provider(routes){
  const calls=[];const send=async(url,init)=>{
-  const u=new URL(url);assert.equal(u.origin,'https://api.github.com');assert.ok(u.pathname.startsWith('/repos/cyrusjamula/family-hub/'));assert.equal(init.method,'GET');assert.equal(init.redirect,'manual');calls.push({path:u.pathname,query:u.search,init});
-  const path=u.pathname.replace('/repos/cyrusjamula/family-hub',''),handler=routes[path];if(!handler)throw Error('Unexpected API read');
+  const u=new URL(url);assert.equal(u.origin,'https://api.github.com');assert.ok(u.pathname.startsWith('/repos/Jamula/FamilyHub/'));assert.equal(init.method,'GET');assert.equal(init.redirect,'manual');calls.push({path:u.pathname,query:u.search,init});
+  const path=u.pathname.replace('/repos/Jamula/FamilyHub',''),handler=routes[path];if(!handler)throw Error('Unexpected API read');
   const result=typeof handler==='function'?handler(u,init):handler;
   return result instanceof Response?result:Response.json(result);
  };return {send,calls};

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createGitHubTaskReader} from '../scripts/factory-github-tasks.mjs';
 
-const root='https://api.github.com/agents/repos/cyrusjamula/family-hub/tasks';
+const root='https://api.github.com/agents/repos/Jamula/FamilyHub/tasks';
 const id=n=>`00000000-0000-0000-0000-${String(n).padStart(12,'0')}`;
 const task=(n,state='completed')=>({id:id(n),url:`${root}/${id(n)}`,repository:{id:1431589772},state,session_count:1,prompt:'PRIVATE-SYNTHETIC-PROMPT'});
 const session=(n,state='completed')=>({id:'synthetic-session',task_id:id(n),repository:{id:1431589772},state,prompt:'PRIVATE-SYNTHETIC-PROMPT'});
@@ -18,7 +18,8 @@ test('inventory includes archived work, strips private payloads and sends only b
  assert.deepEqual(result.tasks.map(t=>t.state),['completed','in_progress']);
  assert.ok(!JSON.stringify(result).includes('PRIVATE'));
  for(const call of calls){assert.equal(call.options.method,'GET');assert.equal(call.options.redirect,'manual');
-  assert.equal(call.options.headers.authorization,'Bearer synthetic-secret');assert.equal(new URL(call.url).origin,'https://api.github.com');}
+  assert.equal(call.options.headers.authorization,'Bearer synthetic-secret');assert.equal(new URL(call.url).origin,'https://api.github.com');
+  assert.equal(new URL(call.url).pathname,'/agents/repos/Jamula/FamilyHub/tasks');}
  assert.equal(typeof reader.start,'undefined');assert.equal(typeof reader.cancel,'undefined');
 });
 
@@ -50,6 +51,7 @@ test('pagination cannot silently omit active work on a later page',async()=>{
 test('incomplete, changing, duplicate or unknown inventories fail closed',async()=>{
  for(const data of [{},{tasks:null},{tasks:{}},{tasks:[task(1,'future-state')]},{tasks:[task(1),task(1)]},
   {tasks:[{...task(1),repository:{id:42}}]},{tasks:[{...task(1),url:'https://example.test/task'}]},
+  {tasks:[{...task(1),url:'https://api.github.com/agents/repos/cyrusjamula/family-hub/tasks/'+id(1)}]},
   {tasks:Array.from({length:101},(_,n)=>task(n))}])await failed(setup(async()=>response(data)).inventory());
  await failed(setup(async()=>response({tasks:[task(1)]})).inventory()); // Duplicate across archive boundary.
  let calls=0;await failed(setup(async()=>{if(++calls===2)throw Error('private diagnostics');return response({tasks:[]});}).inventory());
