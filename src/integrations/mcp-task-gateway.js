@@ -14,9 +14,15 @@ const methods={
 };
 const schema=properties=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false});
 const textSchema=maxLength=>({type:'string',minLength:1,maxLength,pattern:'\\S'});
+const sourceUrlSchema={
+ type:'string',minLength:1,maxLength:1000,
+ pattern:'^https:///*[^/?#\\u0000-\\u0020\\\\]+(?:[/?#][^\\u0000-\\u0020\\\\]*)?(?![\\s\\S])',
+ not:{pattern:'^https:///*(?:[^/?#@:]+(?::[^/?#@]*)?|:[^/?#@]+)@'},
+ description:'Absolute HTTPS URL with a nonempty host, no username or password, and no ASCII control characters, spaces or backslashes. The server additionally uses WHATWG URL parsing to validate the host and port and reject any parsed credentials. Unicode paths and percent text are accepted without canonicalization; matching this schema alone does not establish a valid or accessible source.'
+};
 const proposalSchema=schema({
  summary:textSchema(1000),
- sourceReferences:{type:'array',minItems:1,maxItems:5,items:schema({url:{type:'string',minLength:1,maxLength:1000,pattern:'^https://'},title:textSchema(140)})},
+ sourceReferences:{type:'array',minItems:1,maxItems:5,items:schema({url:sourceUrlSchema,title:textSchema(140)})},
  uncertainties:{type:'array',maxItems:5,items:textSchema(200)}
 });
 const text=(value,max)=>typeof value==='string'&&[...value].length<=max&&value.trim().length>0;

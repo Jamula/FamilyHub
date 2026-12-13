@@ -90,6 +90,38 @@ test('discovery does not impose an RFC URI format on accepted WHATWG source URLs
   assert.equal(f.calls.at(-1).args.result.sourceReferences[0].url,url);
  }
 });
+test('discovery exposes source URL restrictions while runtime checks remaining WHATWG validity',async()=>{
+ const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child');
+ const list=await (await f.gateway.handle(makeRequest(signed,'tools/list'))).json();
+ const tool=list.result.tools.find(t=>t.name==='task_propose');
+ const urlSchema=tool.inputSchema.properties.result.properties.sourceReferences.items.properties.url;
+ const matchesSchema=url=>new RegExp(urlSchema.pattern,'u').test(url)&&!new RegExp(urlSchema.not.pattern,'u').test(url);
+ for(const [url,allowed] of [
+  ['https://',false],['https://?query',false],
+  ['https://user:password@public.example/',false],['https://user@public.example/',false],
+  ['https://:password@public.example/',false],['https://user:@public.example/',false],
+  ['https://public.example/a b',false],['https://public.exa\nmple/',false],
+  ['https://public.example/\n',false],['https://public.example/\r',false],
+  ['https://public.example\\path',false],['https://public.example/\u{1f333}',true],
+  ['https://public.example/%ZZ',true],['https://public.example/path@label',true],
+  ['https://@public.example/',true],['https://:@public.example/',true],
+  ['https:////public.example/path',true]
+ ]){
+  assert.equal(matchesSchema(url),allowed,url);
+  const args=proposal();args.result.sourceReferences[0].url=url;
+  const before=f.calls.length,response=await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',args));
+  assert.equal(response.status,allowed?200:400,url);
+  assert.equal(f.calls.length,before+(allowed?1:0),url);
+ }
+ assert.match(urlSchema.description,/WHATWG URL parsing/);
+ for(const url of ['https://[invalid]/','https://public.example:99999/']){
+  assert.equal(matchesSchema(url),true,url);
+  const args=proposal();args.result.sourceReferences[0].url=url;
+  const before=f.calls.length,response=await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',args));
+  assert.equal(response.status,400,url);
+  assert.equal(f.calls.length,before,url);
+ }
+});
 test('invalid sourced results and legacy choices are rejected before backend dispatch',async()=>{
  const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child'),valid=proposal().result;
  const results=[
