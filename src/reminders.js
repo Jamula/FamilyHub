@@ -1,4 +1,5 @@
 import {googleRoleAllowed} from './google.js';
+import {deliverParking} from './integrations/parking-store.js';
 const json=(v,s=200)=>new Response(JSON.stringify(v),{status:s,headers:{'content-type':'application/json','cache-control':'no-store'}});
 export function validateReminder(p,now=Date.now()){
  if(!p||!['family','parents'].includes(p.room)||p.confirmRoomVisibility!==true)throw Error('Confirm who can see this reminder');
@@ -10,8 +11,11 @@ export function validateReminder(p,now=Date.now()){
 export async function deliverDue(env,now=Date.now()){
  await env.DB.batch([
   env.DB.prepare("INSERT OR IGNORE INTO notifications(id,room,content) SELECT 'reminder:'||id,room,content FROM reminders WHERE state='pending' AND due<=?").bind(now),
-  env.DB.prepare("UPDATE reminders SET state='delivered' WHERE state='pending' AND due<=? AND EXISTS(SELECT 1 FROM notifications WHERE notifications.id='reminder:'||reminders.id)").bind(now)
+  env.DB.prepare("UPDATE reminders SET state='delivered' WHERE state='pending' AND due<=? AND EXISTS(SELECT 1 FROM notifications WHERE notifications.id='reminder:'||reminders.id)").bind(now),
+  env.DB.prepare("DELETE FROM push_deliveries WHERE notice LIKE 'reminder:parking:%' AND ?<>'true'").bind(env.PARKING_ENABLED==='true'?'true':'false'),
+  env.DB.prepare("DELETE FROM notifications WHERE id LIKE 'reminder:parking:%' AND ?<>'true'").bind(env.PARKING_ENABLED==='true'?'true':'false')
  ]);
+ await deliverParking(env,now);
 }
 export async function reminderAPI(request,env,user){
  if(!googleRoleAllowed(user))return json({error:'Only Cyrus manages reminders'},403);

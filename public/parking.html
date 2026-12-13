@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>Parking assistance - Family Hub</title>
+ <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main class="app-shell">
+ <a href="/">Back to Family Hub</a>
+ <h1>PayByPhone parking assistance</h1>
+ <p>Not paid or reserved by FamilyHub. Always check the posted sign and actual vehicle. Review the exact total, vehicle, zone and duration inside PayByPhone before paying. Wait for PayByPhone's successful confirmation.</p>
+ <p>Hub reminders are shared with the parents room. Checks run every 15 minutes: a 15- or 5-minute warning may arrive late or be missed entirely. Expired warnings are suppressed. Generic push also requires device opt-in and is not guaranteed. Use PayByPhone's own alerts and check the session yourself; Hub reminders do not prevent parking citations.</p>
+ <p id="parking-status" role="status" aria-live="polite">Checking availability...</p>
+ <button id="parking-refresh" type="button">Refresh sessions</button>
+ <section id="parking-controls" hidden>
+  <h2>Prepare an official checkout handoff</h2>
+  <form id="parking-prepare">
+   <fieldset id="parking-selection">
+    <legend>Copy-ready parking details</legend>
+    <label for="parking-zone">Configured zone</label><select id="parking-zone" required></select>
+    <label for="parking-vehicle">Actual vehicle</label><select id="parking-vehicle" required></select>
+    <label for="parking-buy-minutes">Minutes to buy (additional minutes for an extension)</label><input id="parking-buy-minutes" type="number" min="5" max="10080" step="1" required>
+    <label><input id="parking-extend-handoff" type="checkbox"> Open PayByPhone to extend an existing active session.</label>
+    <label><input id="parking-zone-verified" type="checkbox"> I checked this zone against the posted sign.</label>
+    <label><input id="parking-vehicle-verified" type="checkbox"> I checked the actual vehicle and registration.</label>
+    <button type="submit">Review handoff details</button>
+   </fieldset>
+  </form>
+  <section id="parking-handoff" hidden>
+   <h3>Review before opening PayByPhone</h3>
+   <p id="parking-summary"></p>
+   <a id="parking-open" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Open PayByPhone</a>
+   <p>Enter these details yourself; nothing is prefilled or paid by this link. To extend, select the existing active session in PayByPhone. Only record a session below after successful checkout.</p>
+  </section>
+  <h2>Record confirmed checkout</h2>
+  <form id="parking-report">
+   <fieldset id="parking-report-fields">
+    <legend>User-reported session, not provider-verified</legend>
+    <label for="parking-existing">New session or confirmed extension</label>
+    <select id="parking-existing"><option value="">Record new session</option></select>
+    <label for="parking-duration">Confirmed total session duration in minutes (including prior time for an extension)</label><input id="parking-duration" type="number" min="5" max="10080" step="1" required>
+    <label for="parking-start">Original session start (ISO date/time with timezone)</label><input id="parking-start" placeholder="2026-12-12T12:00:00-08:00" required>
+    <label for="parking-expiry">Confirmed expiry (ISO date/time with timezone)</label><input id="parking-expiry" placeholder="2026-12-12T13:00:00-08:00" required>
+    <label for="parking-amount">Actual cumulative paid total in minor units (for example 525 cents)</label><input id="parking-amount" type="number" min="0" max="1000000" step="1" required>
+    <label for="parking-currency">Currency</label><input id="parking-currency" maxlength="3" placeholder="USD" required>
+    <label><input id="parking-paid" type="checkbox"> PayByPhone confirmed this exact vehicle, zone, duration, final total and expiry. I am not reporting a pending or failed payment.</label>
+    <label><input id="parking-consent" type="checkbox"> Share expiration reminders with the parents room, including generic alerts to its subscribed members.</label>
+    <button type="submit">Save reported session and reminders</button>
+   </fieldset>
+  </form>
+ </section>
+ <section id="parking-recovery" hidden>
+  <h2>Recover an uncertain save</h2>
+  <p>The original request is kept in this browser tab until resolved. Do not repeat checkout. Retry these same saved details before starting another request.</p>
+  <pre id="parking-pending"></pre>
+  <button type="button" id="parking-retry">Retry original save</button>
+ </section>
+ <h2>Reported sessions</h2>
+ <section id="parking-sessions"></section>
+</main>
+<script type="module" src="/parking.js"></script>
+</body>
+</html>
