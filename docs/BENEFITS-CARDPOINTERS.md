@@ -75,6 +75,12 @@ OAuth flow, D1 migration, or live network call.
   - The same promotion across **different** `stableAccountId`s remains distinct
     per-card entitlements, while `promotionGroups` summarizes cross-card
     eligibility and total value without collapsing individual entitlements.
+  - Explicit `capMode: 'per_use'`, `capMode: 'total'`, and unspecified cap
+    semantics remain distinct promotion terms. A two-use $15 per-use offer must
+    not collapse into a $15 total-cap offer. Unspecified multi-use caps remain
+    unverified rather than being treated as fully reimbursed. Promotion and
+    entitlement IDs change for explicitly cap-tagged offers; existing keys
+    without explicit cap semantics remain unchanged.
 
 ## 3. Reconciliation states, confidence, and evidence
 
@@ -119,6 +125,12 @@ Otherwise it returns `outcome: 'manual_required'` with manual steps.
   different target returns `outcome: 'conflict'`. Failed or timed-out writes are
   never cached as completed receipts and return `outcome: 'failed'` with manual
   fallback instructions.
+- **Bounded requests:** One `timeoutMs` deadline covers credential retrieval,
+  fetch, and JSON response-body consumption for each MCP RPC. Caller cancellation
+  also settles each stage even when an injected dependency ignores the abort
+  signal. Timers and caller listeners are cleaned up; late dependency results
+  cannot turn a timed-out/cancelled request into success. Local cancellation does
+  not prove a remote operation stopped, and no automatic write retry is added.
 
 ## 5. Remaining live prerequisites (not performed by this change)
 

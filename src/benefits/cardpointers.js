@@ -151,6 +151,10 @@ function canonicalCadence(rawValue) {
  return (norm || 'one time').replace(/\s+/g, '_');
 }
 
+function canonicalCapMode(value) {
+ return value === 'per_use' || value === 'total' ? value : 'unspecified';
+}
+
 function safeDateText(record, fields, maxLength = 40) {
  const value = firstText(record, fields, maxLength);
  return value && !hasPanLikeDigits(value) ? value : null;
@@ -396,7 +400,8 @@ export function normalizePromotionKey(offer) {
  const subtitle = normalizeToken(firstText(offer, ['subtitle'], 120)).replace(/\s+/g, '-');
  const subject = (merchant || title).replace(/\s+/g, '-');
  const label = (title || merchant).replace(/\s+/g, '-');
- const extras = [windowBound, maxTimes > 0 ? `max${maxTimes}` : '', subtitle].filter(Boolean).join(':');
+ const capMode = canonicalCapMode(offer.capMode);
+ const extras = [windowBound, maxTimes > 0 ? `max${maxTimes}` : '', subtitle, capMode !== 'unspecified' ? `cap:${capMode}` : ''].filter(Boolean).join(':');
  return `promo:${subject}:${label}:${offerType}:${cadence}:${periodKey}:${valueCents}:${minSpendCents}${extras ? `:${extras}` : ''}`;
 }
 
@@ -724,7 +729,7 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
   const totalUsed = firstNonNegNumber(raw, ['totalUsed', 'total_used'], 0);
   const totalAvailable = firstNonNegNumber(raw, ['totalAvailable', 'total_available'], 1);
   const maxTimes = firstNonNegNumber(raw, ['maxTimes', 'max_times'], 0);
-  const capMode = (raw.capMode === 'per_use' || raw.capMode === 'total') ? raw.capMode : 'unspecified';
+  const capMode = canonicalCapMode(raw.capMode);
 
   const existing = byEntitlement.get(entitlementId);
   if (!existing) {
@@ -1529,7 +1534,8 @@ export function createCardPointersMcpAdapter({
      return { ok: false, reason: 'consent_expired', entitlementRequired: false };
     }
    }
-   const response = await fetchImpl(canonicalEndpoint, {
+   if (controller.signal.aborted) throw controller.signal.reason;
+   const response = await Promise.race([fetchImpl(canonicalEndpoint, {
     method: 'POST',
     headers: {
      'content-type': 'application/json',
@@ -1537,7 +1543,8 @@ export function createCardPointersMcpAdapter({
     },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     signal: controller.signal
-   });
+   }), abortPromise]);
+   if (controller.signal.aborted) throw controller.signal.reason;
    if (response.status === 401 || response.status === 403) {
     return { ok: false, reason: 'authentication_failed', statusCode: response.status, entitlementRequired: false };
    }
@@ -1546,10 +1553,12 @@ export function createCardPointersMcpAdapter({
    }
    let payload;
    try {
-    payload = await response.json();
-   } catch {
+    payload = await Promise.race([response.json(), abortPromise]);
+   } catch (error) {
+    if (controller.signal.aborted) throw error;
     return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false };
    }
+   if (controller.signal.aborted) throw controller.signal.reason;
    if (!payload || typeof payload !== 'object') {
     return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false };
    }

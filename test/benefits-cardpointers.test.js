@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { getEventListeners } from 'node:events';
 import {
  OFFICIAL_MCP_ENDPOINT,
  OFFICIAL_READ_TOOLS,
@@ -69,6 +70,248 @@ function makeMockMcpFetch({
  };
  return { fetchImpl, calls };
 }
+
+test('cap terms preserve balances and card eligibility in either order', () => {
+ const cards = deduplicateCards([
+  { id: 'card-a', accountId: 'account-a', bank: 'Synthetic Bank', card: 'Synthetic Card' },
+  { id: 'card-b', accountId: 'account-b', bank: 'Synthetic Bank', card: 'Synthetic Card' }
+ ]).cards;
+ const base = {
+  cardId: 'card-a', merchant: 'Synthetic Membership', title: 'Membership Credit',
+  cadence: 'monthly', periodKey: '2026-12', valueCents: 1500, maxTimes: 2,
+  status: 'active'
+ };
+ const offers = [
+  { ...base, id: 'offer-per-use', capMode: 'per_use' },
+  { ...base, id: 'offer-total', capMode: 'total' },
+  { ...base, id: 'offer-unknown' },
+  { ...base, id: 'offer-sibling', cardId: 'card-b', capMode: 'per_use' }
+ ];
+ let firstResult;
+ for (const ordered of [offers, [...offers].reverse()]) {
+  const deduped = deduplicateOffers([...ordered, ...ordered], cards);
+  assert.equal(deduped.entitlements.length, 4);
+  assert.equal(deduped.duplicateCount, 4);
+  assert.equal(deduped.droppedInvalidCount, 0);
+  assert.equal(deduped.promotionGroups.length, 3);
+  const sharedGroup = deduped.promotionGroups.find(group => group.eligibleAccountCount === 2);
+  assert.equal(sharedGroup.entitlementIds.length, 2);
+
+  const primary = deduped.entitlements.filter(ent => ent.stableAccountId === 'acct:account-a');
+  const result = reconcileEntitlements({
+   cards, entitlements: deduped.entitlements, now: fixedNow,
+   cardPointersFreshness: evaluateSourceFreshness({ fetchedAt: NOW_EPOCH, now: fixedNow }),
+   financialFreshness: evaluateSourceFreshness({ fetchedAt: NOW_EPOCH, now: fixedNow, authoritative: true }),
+   financialEvidence: primary.map((ent, index) => ({
+    id: `credit-${index}`, entitlementId: ent.entitlementId, accountId: 'account-a',
+    type: 'statement_credit', status: 'posted', amountCents: 1500,
+    postedAt: '2026-12-03T10:00:00Z'
+   }))
+  });
+  const perUse = result.entitlements.find(ent => ent.entitlementId === primary.find(ent => ent.capMode === 'per_use').entitlementId);
+  const total = result.entitlements.find(ent => ent.entitlementId === primary.find(ent => ent.capMode === 'total').entitlementId);
+  const unspecified = result.entitlements.find(ent => ent.entitlementId === primary.find(ent => ent.capMode === 'unspecified').entitlementId);
+  const sibling = result.entitlements.find(ent => ent.stableAccountId === 'acct:account-b');
+  assert.equal(perUse.entitlementAmountCents, 3000);
+  assert.equal(perUse.redeemedAmountCents, 1500);
+  assert.equal(perUse.remainingAmountCents, 1500);
+  assert.equal(perUse.status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+  assert.equal(total.entitlementAmountCents, 1500);
+  assert.equal(total.status, RECONCILIATION_STATUS.VERIFIED_REDEEMED);
+  assert.equal(total.remainingAmountCents, 0);
+  assert.equal(unspecified.status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(unspecified.drift, 'multi_use_cap_unverified');
+  assert.equal(unspecified.remainingAmountCents, 0);
+  assert.equal(sibling.redeemedAmountCents, 0);
+  assert.equal(sibling.remainingAmountCents, 3000);
+  if (firstResult) assert.deepEqual(result, firstResult);
+  firstResult = result;
+ }
+});
+
+test('MCP deadlines and aborts settle stalled fetch and body reads', async t => {
+ for (const stage of ['fetch', 'body']) {
+  for (const interruption of ['timeout', 'abort']) {
+   for (const lateOutcome of ['resolve', 'reject']) {
+    await t.test(`${stage} ${interruption} late ${lateOutcome}`, async t => {
+     t.mock.timers.enable({ apis: ['setTimeout'] });
+     const cleanup = t.mock.method(globalThis, 'clearTimeout');
+     const caller = new AbortController();
+     const reached = Promise.withResolvers();
+     const stalled = Promise.withResolvers();
+     let providerSignal;
+     let bodyCalls = 0;
+     const response = {
+      ok: true, status: 200,
+      json() {
+       bodyCalls++;
+       if (stage === 'body') {
+        reached.resolve();
+        return stalled.promise;
+       }
+       return { result: { tools: [] } };
+      }
+     };
+     const adapter = createCardPointersMcpAdapter({
+      getAccessToken: () => 'synthetic-token', timeoutMs: 20,
+      fetchImpl: (_url, init) => {
+       providerSignal = init.signal;
+       if (stage === 'fetch') {
+        reached.resolve();
+        return stalled.promise;
+       }
+       return response;
+      }
+     });
+     const pending = adapter.discoverCapabilities({ signal: caller.signal });
+     await reached.promise;
+     assert.equal(getEventListeners(caller.signal, 'abort').length, 1);
+     if (interruption === 'timeout') t.mock.timers.tick(20);
+     else caller.abort();
+     const result = await pending;
+     assert.equal(result.available, false);
+     assert.equal(result.reason, interruption === 'timeout' ? 'timeout' : 'aborted');
+     assert.equal(providerSignal.aborted, true);
+     assert.equal(getEventListeners(caller.signal, 'abort').length, 0);
+     assert.equal(cleanup.mock.callCount(), 1);
+
+     if (lateOutcome === 'reject') stalled.reject(Error('synthetic late failure'));
+     else stalled.resolve(stage === 'fetch' ? response : { result: { tools: [] } });
+     await new Promise(setImmediate);
+     assert.equal(bodyCalls, stage === 'body' ? 1 : 0);
+     assert.equal(result.available, false);
+    });
+   }
+  }
+ }
+});
+
+test('MCP stages share one deadline and successful requests clean up', async t => {
+ await t.test('credential and fetch time count toward body timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const token = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  const body = Promise.withResolvers();
+  const fetchReached = Promise.withResolvers();
+  const bodyReached = Promise.withResolvers();
+  const adapter = createCardPointersMcpAdapter({
+   getAccessToken: () => token.promise, timeoutMs: 20,
+   fetchImpl() {
+    fetchReached.resolve();
+    return response.promise;
+   }
+  });
+  const pending = adapter.discoverCapabilities();
+  t.mock.timers.tick(10);
+  token.resolve('synthetic-token');
+  await fetchReached.promise;
+  t.mock.timers.tick(5);
+  response.resolve({
+   ok: true, status: 200,
+   json() {
+    bodyReached.resolve();
+    return body.promise;
+   }
+  });
+  await bodyReached.promise;
+  t.mock.timers.tick(5);
+  assert.equal((await pending).reason, 'timeout');
+  body.resolve({ result: { tools: [] } });
+ });
+
+ await t.test('success clears timeout and caller listener', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const cleanup = t.mock.method(globalThis, 'clearTimeout');
+  const caller = new AbortController();
+  let providerSignal;
+  const adapter = createCardPointersMcpAdapter({
+   getAccessToken: () => 'synthetic-token', timeoutMs: 20,
+   fetchImpl(_url, init) {
+    providerSignal = init.signal;
+    return mcpJsonResponse({ result: { tools: OFFICIAL_READ_TOOLS.map(name => ({ name })) } });
+   }
+  });
+  const result = await adapter.discoverCapabilities({ signal: caller.signal });
+  assert.equal(result.available, true);
+  assert.equal(result.readSupported, true);
+  assert.equal(cleanup.mock.callCount(), 1);
+  assert.equal(getEventListeners(caller.signal, 'abort').length, 0);
+  t.mock.timers.tick(20);
+  caller.abort();
+  assert.equal(providerSignal.aborted, false);
+ });
+});
+
+test('MCP cancellation wins over synchronous stage completion', async t => {
+ for (const stage of ['token', 'fetch', 'body']) {
+  await t.test(stage, async () => {
+   const caller = new AbortController();
+   let fetchCalls = 0;
+   let bodyCalls = 0;
+   const adapter = createCardPointersMcpAdapter({
+    getAccessToken() {
+     if (stage === 'token') caller.abort(null);
+     return 'synthetic-token';
+    },
+    fetchImpl() {
+     fetchCalls++;
+     if (stage === 'fetch') caller.abort(null);
+     return {
+      ok: true, status: 200,
+      json() {
+       bodyCalls++;
+       if (stage === 'body') caller.abort(null);
+       return { result: { tools: OFFICIAL_READ_TOOLS.map(name => ({ name })) } };
+      }
+     };
+    }
+   });
+   const result = await adapter.discoverCapabilities({ signal: caller.signal });
+   assert.equal(result.available, false);
+   assert.equal(result.reason, 'aborted');
+   assert.equal(fetchCalls, stage === 'token' ? 0 : 1);
+   assert.equal(bodyCalls, stage === 'body' ? 1 : 0);
+   assert.equal(getEventListeners(caller.signal, 'abort').length, 0);
+  });
+ }
+});
+
+test('timed-out wallet sync discards partial data and requires manual fallback', async t => {
+ t.mock.timers.enable({ apis: ['setTimeout'] });
+ const stalled = Promise.withResolvers();
+ const reached = Promise.withResolvers();
+ let offersRead = false;
+ const adapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'synthetic-token', timeoutMs: 20,
+  fetchImpl(_url, init) {
+   const payload = JSON.parse(init.body);
+   if (payload.params.name === 'list_my_cards') {
+    reached.resolve();
+    return stalled.promise;
+   }
+   return {
+    ok: true, status: 200,
+    json() {
+     offersRead = true;
+     return { result: { structuredContent: { offers: [{ id: 'synthetic-offer' }] } } };
+    }
+   };
+  }
+ });
+ const service = createCardPointersService({ enabled: true, adapter, now: fixedNow });
+ const pending = service.sync();
+ await reached.promise;
+ await new Promise(setImmediate);
+ assert.equal(offersRead, true);
+ t.mock.timers.tick(20);
+ const result = await pending;
+ assert.equal(result.ok, false);
+ assert.equal(result.state, SOURCE_STATE.UNAVAILABLE);
+ assert.equal(result.manualFallback.reason, 'timeout');
+ assert.deepEqual(result.cards, []);
+ assert.deepEqual(result.entitlements, []);
+ stalled.resolve(mcpJsonResponse({ result: { structuredContent: { cards: [] } } }));
+});
 
 test('default-off service makes zero adapter or consent calls and stays unmounted from worker', async () => {
  const workerSource = readFileSync(new URL('../src/worker.js', import.meta.url), 'utf8');
