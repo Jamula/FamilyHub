@@ -284,13 +284,16 @@ function normalizeManualConfirmation(raw) {
 
 // Strips any personal fields (addresses, driver names, emails, card PANs) and keeps only
 // privacy-safe financial reconciliation fields. Omitted amounts stay null (unknown).
-function normalizeRideEvidence(raw, source) {
+function normalizeRideEvidence(raw, source, nowMs) {
  if (!isPlainObject(raw)) throw new TypeError('Invalid ride evidence');
  const rideId = parseId(raw.rideId, 'ride.rideId');
  const evidenceId = source === LYFT_SOURCE_KIND.AUTHORIZED_RECEIPT
   ? parseId(raw.receiptId ?? raw.rideId, 'receipt.receiptId')
   : rideId;
  const occurredAtMs = parseTimestampMs(raw.occurredAt, 'ride.occurredAt');
+ if (occurredAtMs > nowMs + MAX_CLOCK_SKEW_MS) {
+  throw new TypeError('Ride timestamp cannot be in the future');
+ }
  const currency = parseCurrency(raw.currency);
  const subtotalCents = parseOptionalCents(raw.subtotalCents, 'ride.subtotalCents');
  const inAppCreditCents = parseOptionalCents(raw.inAppCreditCents, 'ride.inAppCreditCents');
@@ -311,11 +314,14 @@ function normalizeRideEvidence(raw, source) {
  });
 }
 
-function normalizeIssuerEvent(raw) {
+function normalizeIssuerEvent(raw, nowMs) {
  if (!isPlainObject(raw)) throw new TypeError('Invalid issuer event');
  const eventId = parseId(raw.eventId, 'issuerEvent.eventId');
  const entitlementId = parseOptionalId(raw.entitlementId, 'issuerEvent.entitlementId');
  const occurredAtMs = parseTimestampMs(raw.occurredAt, 'issuerEvent.occurredAt');
+ if (occurredAtMs > nowMs + MAX_CLOCK_SKEW_MS) {
+  throw new TypeError('Issuer event timestamp cannot be in the future');
+ }
  if (!ISSUER_EVENT_KINDS.has(raw.kind)) throw new TypeError('Invalid issuerEvent.kind');
  const amountCents = raw.kind === 'no_charge_observed'
   ? parseCents(raw.amountCents ?? 0, 'issuerEvent.amountCents')
@@ -931,8 +937,8 @@ export function reconcileLyftEntitlement({
  const soonMs = parsePositiveMs(expiringSoonMs, 'expiringSoonMs', LYFT_DEFAULT_CONFIG.expiringSoonMs);
 
  const normDirectBalance = directBalance ? normalizeDirectBalance(directBalance) : null;
- const normDirectRides = directRides.map(r => normalizeRideEvidence(r, LYFT_SOURCE_KIND.DIRECT_API));
- const normReceipts = receipts.map(r => normalizeRideEvidence(r, LYFT_SOURCE_KIND.AUTHORIZED_RECEIPT));
+ const normDirectRides = directRides.map(r => normalizeRideEvidence(r, LYFT_SOURCE_KIND.DIRECT_API, now));
+ const normReceipts = receipts.map(r => normalizeRideEvidence(r, LYFT_SOURCE_KIND.AUTHORIZED_RECEIPT, now));
  const normManuals = manualConfirmations
   .map(normalizeManualConfirmation)
   .filter(m => {
@@ -945,7 +951,7 @@ export function reconcileLyftEntitlement({
  const seenEventIds = new Set();
  const normIssuerEvents = [];
  for (const raw of issuerEvents) {
-  const ev = normalizeIssuerEvent(raw);
+  const ev = normalizeIssuerEvent(raw, now);
   if (seenEventIds.has(ev.eventId)) continue;
   seenEventIds.add(ev.eventId);
   normIssuerEvents.push(ev);
@@ -1201,7 +1207,7 @@ export function createLyftBenefitsAdapter({
    if (!auth.ok) return deepFreeze(auth);
    let receipt;
    try {
-    receipt = normalizeRideEvidence(rawReceipt, LYFT_SOURCE_KIND.AUTHORIZED_RECEIPT);
+    receipt = normalizeRideEvidence(rawReceipt, LYFT_SOURCE_KIND.AUTHORIZED_RECEIPT, parseTimestampMs(now(), 'now'));
    } catch (err) {
     return deepFreeze({ ok: false, code: 'invalid_input', error: err.message });
    }
@@ -1218,7 +1224,7 @@ export function createLyftBenefitsAdapter({
    if (!auth.ok) return deepFreeze(auth);
    let event;
    try {
-    event = normalizeIssuerEvent(rawEvent);
+    event = normalizeIssuerEvent(rawEvent, parseTimestampMs(now(), 'now'));
    } catch (err) {
     return deepFreeze({ ok: false, code: 'invalid_input', error: err.message });
    }
@@ -1307,7 +1313,7 @@ export function createLyftBenefitsAdapter({
       );
       if (!Array.isArray(rawRides)) throw new TypeError('Invalid provider ride response');
       for (const item of rawRides) {
-       const normalized = normalizeRideEvidence(item, LYFT_SOURCE_KIND.DIRECT_API);
+       const normalized = normalizeRideEvidence(item, LYFT_SOURCE_KIND.DIRECT_API, startedAt);
        if (directRidesById.has(normalized.rideId) || stagedRides.has(normalized.rideId)) {
         duplicateRides++;
         continue;
