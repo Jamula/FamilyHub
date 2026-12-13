@@ -10,6 +10,7 @@ import {
  sanitizeAuditEntry
 } from '../src/home-hub/blink-ring.js';
 
+// Synthetic provider results exercise policy, not exact-model HA compatibility.
 function createFixture(overrides = {}) {
  let clock = 1_700_000_000_000;
  const audits = [];
@@ -251,7 +252,7 @@ test('capability matrix enforces Blink/Ring cloud, subscription, Sync Module, pa
  assert.equal(blinkUnpairedArm.code, 'device_pairing_required');
  assert.equal(evaluateCapability({ provider: PROVIDERS.BLINK, capability: CAPABILITIES.CONTROL_ARM, device: { armableGroup: true } }).supported, true);
 
- // Ring HA 2026.11+: live view allowed without two-way audio; recording playback subscription-gated; legacy entity domains rejected
+ // Hub policy still denies talk despite HA preview support; playback is subscription-gated.
  assert.equal(evaluateCapability({ provider: PROVIDERS.RING, capability: CAPABILITIES.MEDIA_LIVE_VIEW }).supported, true);
  const ringAudio = evaluateCapability({ provider: PROVIDERS.RING, capability: CAPABILITIES.MEDIA_TWO_WAY_AUDIO });
  assert.equal(ringAudio.supported, false);
@@ -328,7 +329,7 @@ test('default-deny per-member, per-room, device approval, and policy boundaries 
  // Unapproved capability on device (blink-standalone only approved for status.read + control.arm, not events.read)
  assert.equal((await f.hub.queryEvents({ subject: 'owner-sub', room: 'parents', deviceId: 'blink-standalone' })).code, 'capability_unapproved');
 
- // Official partner API route denied at runtime
+ // Official API route remains policy-blocked despite documented developer/private app paths.
  assert.equal((await f.hub.queryStatus({ subject: 'owner-sub', room: 'family', deviceId: 'ring-partner' })).code, 'route_ineligible');
 
  // Deprecated HA <2026.11 Ring entity domain denied at runtime

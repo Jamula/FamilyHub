@@ -42,9 +42,9 @@ test('concurrent cron runs deliver each eligible generic notice once and never s
  }finally{globalThis.fetch=original;sql.close();}
 });
 test('failed and retired push endpoints are not retried or exposed',async()=>{
- for(const status of [410,500]){const {sql,env}=await fixture(),original=globalThis.fetch;let sends=0;try{
+ for(const status of [404,410,500]){const {sql,env}=await fixture(),original=globalThis.fetch;let sends=0;try{
   await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,person('cyrus'));sql.prepare('INSERT INTO notifications(id,room,content) VALUES(?,?,?)').run('notice','parents','Synthetic private');
-  globalThis.fetch=async()=>{sends++;return new Response(null,{status});};await publishNotices(env);await publishNotices(env);assert.equal(sends,1);assert.equal(sql.prepare('SELECT state FROM push_deliveries').get().state,'failed');assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,status===410?0:1);
+  globalThis.fetch=async()=>{sends++;return new Response(null,{status});};await publishNotices(env);await publishNotices(env);assert.equal(sends,1);assert.equal(sql.prepare('SELECT state FROM push_deliveries').get().state,'failed');assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,status===404||status===410?0:1);
  }finally{globalThis.fetch=original;sql.close();}}
 });
 
@@ -310,4 +310,44 @@ test('ordinary candidates invalidated before claim still consume the eight-job b
   await publishNotices(f.env);
  }finally{globalThis.fetch=original;}
  assert.equal(sends,1);assert.deepEqual(f.rows('push_deliveries').map(d=>({notice:d.notice,state:d.state})),[{notice:parking,state:'accepted'}]);
+});
+
+test('network rejection is recorded once and does not replay an ambiguous provider attempt',async t=>{
+ const {sql,env}=await fixture();t.after(()=>sql.close());
+ await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,person('cyrus'));
+ sql.prepare('INSERT INTO notifications(id,room,content) VALUES(?,?,?)').run('notice','parents','Synthetic');
+ let sends=0;
+ t.mock.method(globalThis,'fetch',async()=>{sends++;throw Error('synthetic network response lost');});
+ await publishNotices(env);await publishNotices(env);
+ assert.equal(sends,1);
+ assert.equal(sql.prepare('SELECT state FROM push_deliveries').get().state,'failed');
+ assert.equal(sql.prepare('SELECT count(*) AS n FROM notifications').get().n,1);
+});
+test('lost completion persistence leaves a durable claim and never repeats an accepted push',async t=>{
+ const {sql,env}=await fixture();t.after(()=>sql.close());
+ await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,person('cyrus'));
+ sql.prepare('INSERT INTO notifications(id,room,content) VALUES(?,?,?)').run('notice','parents','Synthetic');
+ const prepare=env.DB.prepare;let loseCompletion=true,sends=0;
+ env.DB.prepare=query=>{
+  if(query.startsWith('UPDATE push_deliveries')&&loseCompletion){
+   loseCompletion=false;return {bind:()=>({async run(){throw Error('synthetic completion write lost');}})};
+  }
+  return prepare(query);
+ };
+ t.mock.method(globalThis,'fetch',async()=>{sends++;return new Response(null,{status:201});});
+ await assert.rejects(publishNotices(env),/synthetic completion write lost/);
+ assert.equal(sql.prepare('SELECT state FROM push_deliveries').get().state,'claimed');
+ await publishNotices(env);await publishNotices(env);
+ assert.equal(sends,1);
+ assert.equal(sql.prepare('SELECT count(*) AS n FROM notifications').get().n,1);
+});
+test('later invocations drain eligible work beyond the batch cap without replaying earlier attempts',async t=>{
+ const {sql,env}=await fixture();t.after(()=>sql.close());
+ await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,person('cyrus'));
+ for(let i=0;i<10;i++)sql.prepare('INSERT INTO notifications(id,room,content) VALUES(?,?,?)').run('notice-'+i,'parents','Synthetic');
+ let sends=0;t.mock.method(globalThis,'fetch',async()=>{sends++;return new Response(null,{status:201});});
+ await publishNotices(env);assert.equal(sends,8);
+ await publishNotices(env);assert.equal(sends,10);
+ await publishNotices(env);assert.equal(sends,10);
+ assert.equal(sql.prepare("SELECT count(*) AS n FROM push_deliveries WHERE state='accepted'").get().n,10);
 });
