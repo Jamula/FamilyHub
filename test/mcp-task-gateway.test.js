@@ -9,6 +9,9 @@ const jwt=(key,sub,scope='tasks:read tasks:write')=>new SignJWT({scope}).setProt
 const makeRequest=(bearer,method,name,args)=>new Request(resource,{method:'POST',headers:{authorization:bearer?'Bearer '+bearer:'',
  'content-type':'application/json','mcp-protocol-version':'2026-07-28','mcp-method':method,...(name?{'mcp-name':name}:{})},
  body:JSON.stringify({jsonrpc:'2.0',id:1,method,params:name?{_meta:meta,name,arguments:args}:{_meta:meta}})});
+const proposal=()=>({taskId:'fictional-task',requestId:'request-1',expectedVersion:1,result:{
+ summary:'Consider a fictional public park.',sourceReferences:[{url:'https://public.example/park',title:'Fictional park'}],uncertainties:['Opening hours need confirmation.']
+}});
 async function fixture(){
  const {publicKey,privateKey}=await generateKeyPair('ES256');let current=true,calls=[];
  const boundary=createMcpResourceBoundary({resource,issuer,verificationKey:publicKey,resolveMember:async sub=>current&&sub==='fictional-child'?{id:sub,role:'child'}:null});
@@ -28,7 +31,7 @@ test('metadata is public; discovery and task reads require a verified current me
  f.revoke();assert.equal((await f.gateway.handle(makeRequest(signed,'tools/call','task_read',{taskId:'fictional-task'}))).status,401);assert.equal(f.calls.length,1);
 });
 test('writes require write scope and pass only verified identity and exact args to backend',async()=>{
- const f=await fixture(),args={taskId:'fictional-task',requestId:'request-1',expectedVersion:1,option:'park-a'};
+ const f=await fixture(),args=proposal();
  assert.equal((await f.gateway.handle(makeRequest(await jwt(f.privateKey,'fictional-child','tasks:read'),'tools/call','task_propose',args))).status,403);
  assert.equal(f.calls.length,0);
  const signed=await jwt(f.privateKey,'fictional-child');
@@ -36,6 +39,121 @@ test('writes require write scope and pass only verified identity and exact args 
  assert.equal(f.calls.length,0);
  const value=await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',args));assert.equal((await value.json()).result.structuredContent.receipt,'fictional');
  assert.deepEqual(f.calls[0],{member:{id:'fictional-child',role:'child'},args});
+});
+test('sourced proposal boundaries and discovery describe the same bounded envelope',async()=>{
+ const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child');
+ const list=await (await f.gateway.handle(makeRequest(signed,'tools/list'))).json();
+ const tool=list.result.tools.find(t=>t.name==='task_propose');
+ assert.deepEqual(tool.inputSchema.required,['taskId','requestId','expectedVersion','result']);
+ assert.equal(tool.inputSchema.properties.result.properties.sourceReferences.maxItems,5);
+ const args=proposal();
+ args.result.summary='s'.repeat(1000);
+ args.result.sourceReferences=Array.from({length:5},(_,i)=>({url:`https://public.example/${i}`,title:'t'.repeat(140)}));
+ args.result.uncertainties=Array(5).fill('u'.repeat(200));
+ assert.equal((await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',args))).status,200);
+ const longest=proposal();longest.result.sourceReferences[0].url='https://public.example/'+'x'.repeat(977);
+ assert.equal(longest.result.sourceReferences[0].url.length,1000);
+ assert.equal((await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',longest))).status,200);
+ const minimal=proposal();minimal.result.uncertainties=[];
+ assert.equal((await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',minimal))).status,200);
+ assert.deepEqual(f.calls.map(c=>c.args),[args,longest,minimal]);
+});
+test('non-BMP text matches schema code-point limits without bypassing field bounds',async()=>{
+ const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child');
+ for(const [field,limit,set] of [
+  ['summary',1000,(result,value)=>{result.summary=value;}],
+  ['title',140,(result,value)=>{result.sourceReferences[0].title=value;}],
+  ['uncertainty',200,(result,value)=>{result.uncertainties=[value];}],
+  ['url',1000,(result,value)=>{result.sourceReferences[0].url=value;}]
+ ]){
+  for(const extra of [0,1]){
+   const args=proposal(),prefix=field==='url'?'https://public.example/':'';
+   set(args.result,prefix+'\u{1f333}'.repeat(limit-prefix.length+extra));
+   const request=makeRequest(signed,'tools/call','task_propose',args);
+   assert.ok((await request.clone().arrayBuffer()).byteLength<8192,field);
+   const before=f.calls.length,response=await f.gateway.handle(request);
+   assert.equal(response.status,extra?400:200,`${field}: ${limit+extra} code points`);
+   assert.equal(f.calls.length,before+(extra?0:1),field);
+   if(!extra)assert.deepEqual(f.calls.at(-1).args,args);
+  }
+ }
+});
+test('discovery does not impose an RFC URI format on accepted WHATWG source URLs',async()=>{
+ const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child');
+ const list=await (await f.gateway.handle(makeRequest(signed,'tools/list'))).json();
+ const tool=list.result.tools.find(t=>t.name==='task_propose');
+ assert.equal(Object.hasOwn(tool.inputSchema.properties.result.properties.sourceReferences.items.properties.url,'format'),false);
+ for(const url of ['https://public.example/\u{1f333}','https://public.example/%ZZ']){
+  const args=proposal();args.result.sourceReferences[0].url=url;
+  const response=await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',args));
+  assert.equal(response.status,200);
+  assert.equal(f.calls.at(-1).args.result.sourceReferences[0].url,url);
+ }
+});
+test('discovery exposes source URL restrictions while runtime checks remaining WHATWG validity',async()=>{
+ const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child');
+ const list=await (await f.gateway.handle(makeRequest(signed,'tools/list'))).json();
+ const tool=list.result.tools.find(t=>t.name==='task_propose');
+ const urlSchema=tool.inputSchema.properties.result.properties.sourceReferences.items.properties.url;
+ const matchesSchema=url=>new RegExp(urlSchema.pattern,'u').test(url)&&!new RegExp(urlSchema.not.pattern,'u').test(url);
+ for(const [url,allowed] of [
+  ['https://',false],['https://?query',false],
+  ['https://user:password@public.example/',false],['https://user@public.example/',false],
+  ['https://:password@public.example/',false],['https://user:@public.example/',false],
+  ['https://public.example/a b',false],['https://public.exa\nmple/',false],
+  ['https://public.example/\n',false],['https://public.example/\r',false],
+  ['https://public.example\\path',false],['https://public.example/\u{1f333}',true],
+  ['https://public.example/%ZZ',true],['https://public.example/path@label',true],
+  ['https://@public.example/',true],['https://:@public.example/',true],
+  ['https:////public.example/path',true]
+ ]){
+  assert.equal(matchesSchema(url),allowed,url);
+  const args=proposal();args.result.sourceReferences[0].url=url;
+  const before=f.calls.length,response=await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',args));
+  assert.equal(response.status,allowed?200:400,url);
+  assert.equal(f.calls.length,before+(allowed?1:0),url);
+ }
+ assert.match(urlSchema.description,/WHATWG URL parsing/);
+ for(const url of ['https://[invalid]/','https://public.example:99999/']){
+  assert.equal(matchesSchema(url),true,url);
+  const args=proposal();args.result.sourceReferences[0].url=url;
+  const before=f.calls.length,response=await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',args));
+  assert.equal(response.status,400,url);
+  assert.equal(f.calls.length,before,url);
+ }
+});
+test('invalid sourced results and legacy choices are rejected before backend dispatch',async()=>{
+ const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child'),valid=proposal().result;
+ const results=[
+  null,[],{}, {...valid,summary:0},{...valid,summary:' '},{...valid,summary:'s'.repeat(1001)},
+  {...valid,sourceReferences:[]},{...valid,sourceReferences:{}},{...valid,sourceReferences:Array(6).fill(valid.sourceReferences[0])},
+  ...[null,[],{url:'https://public.example/'},{url:3,title:'Title'},{url:'not a URL',title:'Title'},
+   {url:'http://public.example/',title:'Title'},{url:'https://',title:'Title'},
+   {url:'https://user:password@public.example/',title:'Title'},{url:'https://public.example/ ',title:'Title'},
+   {url:'https://public.exa\nmple/',title:'Title'},{url:'https://public.example\\park',title:'Title'},
+   {url:'https://public.example/'+'x'.repeat(1000),title:'Title'},
+   {url:'https://public.example/',title:' '},{url:'https://public.example/',title:'t'.repeat(141)},
+   {...valid.sourceReferences[0],permission:'approved'}].map(source=>({...valid,sourceReferences:[source]})),
+  {...valid,uncertainties:null},{...valid,uncertainties:Array(6).fill('note')},
+  {...valid,uncertainties:['']},{...valid,uncertainties:[7]},{...valid,uncertainties:['u'.repeat(201)]},
+  {...valid,author:'owner'},{...valid,privateContent:'not allowed'}
+ ];
+ for(const result of results){
+  const response=await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',{...proposal(),result}));
+  assert.equal(response.status,400,JSON.stringify(result));
+  assert.equal((await response.json()).error.message,'Invalid arguments');
+ }
+ const {result,...legacy}=proposal();
+ assert.equal((await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',{...legacy,option:'park-a'}))).status,400);
+ assert.equal(f.calls.length,0);
+});
+test('combined valid field limits cannot bypass the 8 KiB request cap',async()=>{
+ const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child'),args=proposal();
+ args.result.summary='\u2603'.repeat(1000);
+ args.result.sourceReferences=Array(5).fill({url:'https://public.example/'+'x'.repeat(977),title:'t'.repeat(140)});
+ args.result.uncertainties=Array(5).fill('u'.repeat(200));
+ assert.equal((await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',args))).status,400);
+ assert.equal(f.calls.length,0);
 });
 test('wrong resource, malformed JSON, oversized body and forged token fail before backend',async()=>{
  const f=await fixture(),other=await generateKeyPair('ES256');
@@ -68,7 +186,7 @@ test('read-only backend advertises no writes and rejects direct writes before di
  const gateway=createMcpTaskGateway({resource,boundary,backend:{read:async(m,a)=>{calls.push([m,a]);return {ok:true};}}});
  const list=await gateway.handle(makeRequest('synthetic','tools/list'));
  assert.deepEqual((await list.json()).result.tools.map(t=>t.name),['task_read']);
- const attempt=await gateway.handle(makeRequest('synthetic','tools/call','task_propose',{taskId:'a',requestId:'r',expectedVersion:1,option:'park-a'}));
+ const attempt=await gateway.handle(makeRequest('synthetic','tools/call','task_propose',proposal()));
  assert.equal(attempt.status,400);assert.equal(calls.length,0);
  const read=await gateway.handle(makeRequest('synthetic','tools/call','task_read',{taskId:'a'}));
  assert.equal((await read.json()).result.structuredContent.ok,true);assert.equal(calls.length,1);
