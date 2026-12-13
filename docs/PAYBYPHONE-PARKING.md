@@ -26,6 +26,8 @@ The existing scheduler checks every **15 minutes**, and opening a room also chec
 
 Existing generic push requires a device's prior opt-in and configured notification service; an in-app notice does not prove a push was received. No new push provider, paid SMS, or email is introduced. Extension/cancellation removes superseded in-app notices and pending work atomically; already delivered browser/OS alerts cannot be recalled. Turning the parking feature off stops parking delivery and removes parking notices at the next room/scheduled reminder check, without requiring the parking migration to exist. An already in-flight external wake-up cannot be recalled.
 
+Queued parking pushes recheck the notice and its active, unexpired session revision when claiming delivery, rather than trusting an earlier job snapshot. A parking delivery or retention failure does not block ordinary reminders or notification reads. When existing server telemetry is enabled, that failure records only fixed diagnostic metadata, never parking payloads or exception text.
+
 ## Discovery: verified capabilities and unknowns
 
 Sources were reviewed during this issue's implementation. Provider capabilities, fees, and regional availability can change.
@@ -48,9 +50,10 @@ The original `src/integrations/paybyphone.js` remains an **unmounted synthetic p
 - `parking-api.js` verifies the canonical authenticated owner, rejects revoked/forged/non-owner identities, and gates all exact routes with `PARKING_ENABLED === 'true'` before parking storage access.
 - Same-origin JSON POSTs, bounded bodies, exact allowed fields, configured catalog membership, explicit confirmations, and minor-unit amounts are validated. No credential/card fields, raw receipts, or arbitrary freeform provider payloads are accepted.
 - `parking-store.js` stores owner ID, opaque vehicle ID, posted zone code/region, original start, reported expiry, amount/currency, revision/state, request digest/replay result, and reminder timing/linkage. No exact coordinates, registration plates, account credentials, or payment instruments are stored in parking tables.
-- D1 transactions insert a unique owner/request key and execution token, then conditionally mutate the session and reminder revision in the same batch. Replays return the original result, altered payloads conflict, and concurrent new requests cannot create two active sessions for the same owner's vehicle. There is a 100-retained-session cap.
+- D1 transactions insert a unique owner/request key and execution token, then conditionally mutate the session and reminder revision in the same batch. Replays return the original result even after catalog changes or an overlapping identical mutation, altered payloads conflict, and concurrent starts or extensions cannot create two active sessions for the same owner's vehicle. There is a 100-retained-session cap.
 - Extensions require the current revision, preserve zone/vehicle/start/currency, advance expiry, and do not reduce the reported cumulative paid total. Cancellation cannot issue a refund or provider request.
 - Storage failures return an explicit uncertain-save error. Retry the **identical key and details**, not checkout. The UI keeps the unresolved original request in the same browser tab's session storage and disables new mutations until recovery. This is private parking metadata on the device; it is removed after successful recovery or definitive rejection. Closing the tab may discard recovery data; refresh sessions before recording again.
+- Access redirects or HTML sign-in responses clear displayed parking data and disable actions without deleting the pending recovery payload. Sign in again and refresh before retrying the original save. Refresh clears prior verification, payment, and sharing attestations before loading selections; an oversized rejected report releases recovery so it can be corrected.
 - A bounded cleanup removes parking-owned sessions, requests, reminder rows, notices, and push-delivery linkage 30 days after expiry, or 30 days after cancellation. Unrelated reminders and notices are not changed. Cleanup runs on enabled reads/delivery; while disabled, metadata remains until re-enabled cleanup or a separately approved maintenance operation.
 - Identity audit records route/identity attempts using the existing mechanism, not parking payloads. Safe errors do not echo raw bodies. This feature adds no external telemetry or provider calls.
 
@@ -85,7 +88,7 @@ Synthetic catalog shape (not a real parking zone or vehicle):
 }
 ```
 
-Changing the catalog does not reconcile real provider sessions. Resolve existing user-reported sessions before removing their catalog entries. Disable the flag to stop new management/delivery without deleting durable records. Existing generic push delivery is best-effort and in-flight alerts cannot be recalled.
+Changing the catalog does not reconcile real provider sessions. New handoffs and reports require a valid current catalog, but saved-session listing, cancellation, and committed-request replay remain available with missing or malformed catalog configuration. The page shows those sessions and permits cancellation/recovery while keeping new reports and handoffs disabled. Disable the flag to stop management/delivery without deleting durable records. Existing generic push delivery is best-effort and in-flight alerts cannot be recalled.
 
 ## Validation and release status
 
@@ -93,7 +96,14 @@ Use the pinned Node runtime from `.nvmrc`. Run focused parking, reminder, permis
 
 Local implementation, tests, independent review/merge, deployment, runtime configuration, and live acceptance are separate statuses. No real payment demonstration or completed live integration is claimed by this document.
 
-### Local implementation evidence
+### Review correction evidence
+
+- Added 17 synthetic regression tests for replay interleavings, competing sessions, catalog-independent recovery/management, isolated parking failures, stale push claims, Access responses, refresh attestations, and oversized-report rejection. The combined parking, push, prototype, reminder, reliability, permission, and version run passed 94 tests with no failures or skips on pinned Node `26.12.1`.
+- A separate clean 62-test focused coverage run measured `parking-api.js` at 100% lines / 96.67% branches / 100% functions and `parking-store.js` at 100% lines / 98.46% branches / 100% functions (combined branches: 97.21%). These figures cover only those two source modules, not repository-wide coverage or the browser VM.
+- The unchanged `npm run ci -- --coverage` entry point passed its syntax phase but still failed before running tests with `spawnSync npm ENOENT` on this Windows host. It was not bypassed or weakened. A local Worker ESM source bundle compiled successfully; this does not replace Wrangler dry-run or required current-head CI.
+- No live configuration, migration, deployment, provider request, payment, notification dispatch, or access-policy change was performed. Current-head CI and independent approval remain separate merge gates.
+
+### Initial implementation evidence (before review corrections)
 
 - Pinned Node `26.12.1`: 63 focused parking, prototype, reminder, reliability, and permission regression tests passed, with no skips. This includes 35 new parking behavior tests.
 - Clean focused coverage: `parking-api.js` 100% lines / 97.69% branches / 100% functions; `parking-store.js` 100% lines / 98.31% branches / 100% functions. Browser-script tests execute through a VM fake and are not represented in those source-coverage measurements.

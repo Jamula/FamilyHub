@@ -26,7 +26,8 @@ async function client({storage=new Map(),intercept,sessions=[]}={}){
   Date:Clock,crypto,sessionStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
   fetch:async(path,options={})=>{
    assert.ok(path.startsWith('/api/parking'),'No external provider fetch');
-   const req={path,method:options.method,body:options.body?JSON.parse(options.body):undefined};requests.push(req);
+   assert.equal(options.redirect,'manual','Access redirects must never be followed');
+   const req={path,method:options.method,redirect:options.redirect,body:options.body?JSON.parse(options.body):undefined};requests.push(req);
    const custom=await intercept?.(req);if(custom)return custom;
    if(path.endsWith('/config'))return Response.json(catalog);
    if(path.endsWith('/prepare'))return Response.json({handoff:{url:'https://m.paybyphone.com/',instructions:'Verify the posted sign and vehicle'},note:'Not paid or reserved'});
@@ -156,4 +157,153 @@ test('parking UI malformed denial removes prior session data before parsing and 
  assert.equal(c.elements['parking-controls'].hidden,true);assert.equal(c.elements['parking-sessions'].children.length,0);
  assert.equal(c.elements['parking-recovery'].hidden,true);
  const before=c.requests.length;await c.submit();await c.prepare();assert.equal(c.requests.length,before);
+});
+
+test('parking UI redirect and HTML auth loss clears private display but preserves exact pending storage',async()=>{
+ const variants=[
+  {label:'access-redirect',status:302,type:'basic'},
+  {label:'opaque-redirect',status:0,type:'opaqueredirect'},
+  {label:'followed-redirect',status:200,redirected:true},
+  {label:'html-success',status:200,contentType:'text/html; charset=utf-8'},
+  {label:'xhtml-success',status:200,contentType:'application/xhtml+xml; charset=utf-8'},
+  {label:'malformed-unauthorized',status:401,malformedDenial:true},
+  {label:'malformed-forbidden',status:403,malformedDenial:true}
+ ];
+ for(const variant of variants)for(const surface of ['refresh','save']){
+  const c=await client({sessions:[saved()]});await c.prepare();
+  const cancel=c.all.find(e=>e.tag==='button'&&e.textContent.startsWith('Cancel Hub'));
+  if(surface==='refresh'){
+   c.intercept(r=>{if(r.path.endsWith('/record'))throw Error('synthetic response lost');});
+   await c.submit();
+   assert.equal(c.elements['parking-recovery'].hidden,false);
+  }
+  let parses=0,stored;
+  c.intercept(()=>{
+   stored=[...c.storage.entries()];
+   return {
+   status:variant.status,ok:variant.status===200,type:variant.type??'basic',redirected:variant.redirected??false,
+   headers:new Headers({'content-type':variant.contentType??'application/json'}),
+   async json(){
+    parses++;
+    // Even malformed JSON denials must clear sensitive state before parsing.
+    assert.equal(c.elements['parking-controls'].hidden,true);
+    assert.equal(c.elements['parking-sessions'].children.length,0);
+    throw Error('synthetic malformed denial');
+   }
+   };
+  });
+  if(surface==='refresh')await c.elements['parking-refresh'].onclick();else await c.submit();
+  assert.equal(stored.length,1);
+  assert.equal(parses,variant.malformedDenial?1:0,variant.label);
+  assert.equal(c.elements['parking-controls'].hidden,true);assert.equal(c.elements['parking-sessions'].children.length,0);
+  assert.equal(c.elements['parking-existing'].children.length,0);
+  assert.equal(c.elements['parking-handoff'].hidden,true);assert.equal(c.elements['parking-summary'].textContent,'');
+  assert.equal(c.elements['parking-recovery'].hidden,true);assert.equal(c.elements['parking-pending'].textContent,'');
+  assert.equal(c.elements['parking-selection'].disabled,true);assert.equal(c.elements['parking-report-fields'].disabled,true);
+  assert.equal(c.elements['parking-retry'].disabled,true);
+  assert.deepEqual([...c.storage.entries()],stored,'The original request must remain byte-for-byte recoverable');
+  const before=c.requests.length;await c.submit();await c.prepare();await c.elements['parking-retry'].onclick();await cancel.onclick();
+  assert.equal(c.requests.length,before,variant.label);
+  assert.ok(c.requests.every(r=>r.redirect==='manual'));
+ }
+});
+
+test('parking UI restored authentication reload retries the original save without another checkout',async()=>{
+ const storage=new Map(),c=await client({storage,sessions:[saved()]});
+ c.intercept(r=>{if(r.path.endsWith('/record'))throw Error('synthetic lost response');});
+ await c.submit();const original=c.requests.at(-1).body,stored=[...storage.entries()];
+ c.intercept(()=>new Response(null,{status:302,headers:{location:'https://access.synthetic.test/sign-in'}}));
+ await c.elements['parking-refresh'].onclick();
+ assert.equal(c.elements['parking-controls'].hidden,true);assert.deepEqual([...storage.entries()],stored);
+ const restored=await client({storage,sessions:[saved()]});
+ assert.equal(restored.requests.some(r=>r.body),false);
+ assert.equal(restored.elements['parking-recovery'].hidden,false);assert.equal(restored.elements['parking-report-fields'].disabled,true);
+ restored.elements['parking-amount'].value='999';
+ await restored.elements['parking-retry'].onclick();
+ assert.deepEqual(restored.requests.filter(r=>r.body).map(r=>({path:r.path,body:r.body})),[{path:'/api/parking/record',body:original}]);
+ assert.equal(restored.requests.some(r=>r.path.endsWith('/prepare')),false);
+ assert.equal(storage.size,0);assert.equal(restored.elements['parking-recovery'].hidden,true);
+ assert.equal(restored.elements['parking-paid'].checked,false);assert.equal(restored.elements['parking-consent'].checked,false);
+});
+
+test('parking UI refresh resets every attestation before pending list or config fetch and after failure',async()=>{
+ const attestations=['parking-zone-verified','parking-vehicle-verified','parking-paid','parking-consent'];
+ for(const outcome of ['list-failure','config-failure','success']){
+  const c=await client({sessions:[saved()]});c.elements['parking-zone'].value='50124';
+  c.elements['parking-handoff'].hidden=false;
+  let release,reached;
+  const blocked=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{reached=resolve;});
+  c.intercept(r=>{
+   if(r.path===(outcome==='list-failure'?'/api/parking':'/api/parking/config')){reached();return blocked;}
+  });
+  const before=c.requests.length,refresh=c.elements['parking-refresh'].onclick();
+  for(const id of attestations)assert.equal(c.elements[id].checked,false,outcome+' immediate '+id);
+  assert.equal(c.elements['parking-handoff'].hidden,true);
+  assert.equal(c.elements['parking-zone'].value,'50124','No replacement before pending fetch completes');
+  assert.equal(c.elements['parking-selection'].disabled,true);
+  await started;
+  if(outcome==='success'){
+   const replacement=structuredClone(catalog);replacement.zones[0].code='60123';replacement.vehicles[0].id='van';
+   release(Response.json(replacement));
+  }else release(Response.json({error:'Synthetic refresh unavailable'},{status:503}));
+  await refresh;
+  for(const id of attestations)assert.equal(c.elements[id].checked,false,outcome+' final '+id);
+  assert.equal(c.elements['parking-handoff'].hidden,true);
+  assert.deepEqual(c.requests.slice(before).map(r=>r.path),outcome==='list-failure'?['/api/parking']:['/api/parking','/api/parking/config']);
+  assert.equal(c.elements['parking-zone'].value,outcome==='success'?'60123':'50124');
+  assert.equal(c.elements['parking-vehicle'].value,outcome==='success'?'van':'sedan');
+  if(outcome!=='success')assert.match(c.elements['parking-status'].textContent,/Synthetic refresh unavailable/);
+ }
+});
+
+test('parking UI catalog outage permits saved revision cancellation but blocks new reports and handoffs',async()=>{
+ const session=saved(),c=await client({sessions:[session],intercept:r=>r.path.endsWith('/config')?Response.json({error:'Synthetic catalog unavailable'},{status:503}):undefined});
+ assert.deepEqual(c.requests.map(r=>r.path),['/api/parking','/api/parking/config']);
+ assert.equal(c.elements['parking-controls'].hidden,false);assert.match(c.elements['parking-sessions'].textContent,/50123 \/ sedan/);
+ assert.match(c.elements['parking-status'].textContent,/catalog unavailable.*new reports and handoffs are disabled/i);
+ assert.equal(c.elements['parking-selection'].disabled,true);assert.equal(c.elements['parking-report-fields'].disabled,true);
+ const before=c.requests.length;await c.submit();await c.prepare();assert.equal(c.requests.length,before);
+ const cancel=c.all.find(e=>e.tag==='button'&&e.textContent.startsWith('Cancel Hub'));
+ assert.equal(cancel.disabled,false);await cancel.onclick();
+ const writes=c.requests.filter(r=>r.body);assert.equal(writes.length,1);
+ assert.equal(writes[0].path,'/api/parking/cancel');assert.equal(writes[0].body.id,session.id);assert.equal(writes[0].body.revision,3);
+ assert.deepEqual(Object.keys(writes[0].body).sort(),['id','key','revision']);
+ assert.match(writes[0].body.key,/^[a-f0-9-]{36}$/);
+ assert.equal(c.requests.filter(r=>r.path.endsWith('/config')).length,1,'Cancel recovery never requires another config fetch');
+ assert.equal(c.storage.size,0);
+});
+
+test('parking UI catalog outage permits exact pending recovery without catalog or checkout dependency',async()=>{
+ for(const path of ['/record','/extend','/cancel']){
+  const original=path==='/cancel'?{id:crypto.randomUUID(),key:crypto.randomUUID(),revision:3}:
+   {...report(),...(path==='/extend'?{revision:3}:{})};
+  const storage=new Map([['familyhub-parking-pending',JSON.stringify({path,body:original})]]);
+  const c=await client({storage,sessions:[saved()],intercept:r=>r.path.endsWith('/config')?Response.json({error:'Synthetic config unavailable'},{status:503}):undefined});
+  assert.equal(c.elements['parking-recovery'].hidden,false);assert.equal(c.elements['parking-retry'].disabled,false);
+  assert.equal(c.requests.some(r=>r.body),false);
+  c.elements['parking-amount'].value='999';await c.submit();await c.prepare();
+  assert.equal(c.requests.some(r=>r.body),false);
+  await c.elements['parking-retry'].onclick();
+  assert.deepEqual(c.requests.filter(r=>r.body).map(r=>({path:r.path,body:r.body})),[{path:'/api/parking'+path,body:original}]);
+  assert.equal(c.requests.filter(r=>r.path.endsWith('/config')).length,1);
+  assert.equal(c.requests.some(r=>r.path.endsWith('/prepare')),false);
+  assert.equal(storage.size,0);assert.equal(c.elements['parking-recovery'].hidden,true);
+  assert.equal(c.elements['parking-report-fields'].disabled,true,'Recovery does not authorize new writes without config');
+  assert.equal(c.elements['parking-paid'].checked,false);assert.equal(c.elements['parking-consent'].checked,false);
+ }
+});
+
+test('parking UI payload-too-large rejection clears recovery and permits a fresh corrected save',async()=>{
+ const c=await client();c.intercept(r=>r.path.endsWith('/record')?Response.json({error:'Synthetic payload too large'},{status:413}):undefined);
+ await c.submit();const rejected=c.requests.at(-1).body;
+ assert.equal(c.storage.size,0);assert.equal(c.elements['parking-recovery'].hidden,true);
+ assert.equal(c.elements['parking-report-fields'].disabled,false);assert.equal(c.elements['parking-selection'].disabled,false);
+ assert.equal(c.elements['parking-paid'].checked,false);assert.equal(c.elements['parking-consent'].checked,false);
+ assert.match(c.elements['parking-status'].textContent,/Save rejected.*Synthetic payload too large/);
+ const before=c.requests.length;await c.elements['parking-retry'].onclick();assert.equal(c.requests.length,before);
+ c.intercept(()=>undefined);c.fill();c.elements['parking-amount'].value='500';await c.submit();
+ const writes=c.requests.filter(r=>r.body);assert.equal(writes.length,2);
+ assert.equal(writes[1].body.totalCostCents,500);assert.notEqual(writes[1].body.key,rejected.key);
+ assert.equal(writes[1].body.paymentConfirmed,true);assert.equal(writes[1].body.confirmRoomVisibility,true);
+ assert.equal(c.storage.size,0);assert.match(c.elements['parking-status'].textContent,/Session saved/);
 });

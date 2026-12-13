@@ -6,6 +6,12 @@ import {generateKeyPair,exportJWK} from 'jose';
 import {pushAPI,publishNotices} from '../src/push.js';
 import {open} from '../src/google.js';
 import {people} from '../src/policy.js';
+import {fixture as parkingFixture,owner,report,request} from './parking-fixture.js';
+import {parkingAPI} from '../src/integrations/parking-api.js';
+import {deliverParking} from '../src/integrations/parking-store.js';
+import {deliverDue} from '../src/reminders.js';
+import {api} from '../src/worker.js';
+import {releaseFor} from '../src/release.js';
 const endpoint='https://wns2.notify.windows.com/synthetic-device';
 const person=id=>({...people[id],email:people[id].email});
 const req=(path,body)=>new Request('https://hub.test/api/push/'+path,{method:'POST',headers:{origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify(body)});
@@ -40,4 +46,133 @@ test('failed and retired push endpoints are not retried or exposed',async()=>{
   await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,person('cyrus'));sql.prepare('INSERT INTO notifications(id,room,content) VALUES(?,?,?)').run('notice','parents','Synthetic private');
   globalThis.fetch=async()=>{sends++;return new Response(null,{status});};await publishNotices(env);await publishNotices(env);assert.equal(sends,1);assert.equal(sql.prepare('SELECT state FROM push_deliveries').get().state,'failed');assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,status===410?0:1);
  }finally{globalThis.fetch=original;sql.close();}}
+});
+
+async function parkingPushFixture(t,options){
+ const f=parkingFixture(t,options),{privateKey}=await generateKeyPair('ES256',{extractable:true});
+ Object.assign(f.env,{GOOGLE_VAULT_KEY:btoa('s'.repeat(32)),PUSH_VAPID_JWK:JSON.stringify(await exportJWK(privateKey))});
+ assert.equal((await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),f.env,owner)).status,200);
+ return f;
+}
+const liveReport=time=>({...report(),startedAt:new Date(time).toISOString(),expiresAt:new Date(time+3600000).toISOString()});
+
+test('parking delivery cleanup and missing-schema failures preserve ordinary notification API and push',async t=>{
+ for(const failure of ['delivery','cleanup','missing-schema'])for(const telemetry of [undefined,'false','true']){
+  const f=await parkingPushFixture(t,{parking:failure!=='missing-schema'}),time=Date.now();
+  const privateError='PRIVATE_PARKING_EXCEPTION private-owner@synthetic.test plate-SECRET';
+  f.sql.prepare('INSERT INTO reminders(id,owner,room,content,due) VALUES(?,?,?,?,?)').run('ordinary',owner.email,'family','Synthetic ordinary reminder',time);
+  let parkingFailures=0;
+  f.env.DB=f.adapter({beforeBatch(statements){
+   const selected=failure==='delivery'?statements.some(s=>s.query.startsWith('INSERT OR IGNORE INTO notifications')&&s.query.includes('parking_reminders')):
+    failure==='cleanup'&&statements.some(s=>s.query.includes("CASE WHEN state='cancelled' THEN updated ELSE expires END"));
+   if(selected){parkingFailures++;throw Error(privateError);}
+  }});
+  Object.assign(f.env,{TELEMETRY_ENABLED:telemetry,TELEMETRY_RELEASE:'abcdef0'});
+  await deliverDue(f.env,time);
+  assert.deepEqual(f.rows('notifications').map(n=>({id:n.id,room:n.room,content:n.content})),[{id:'reminder:ordinary',room:'family',content:'Synthetic ordinary reminder'}]);
+  assert.equal(f.rows('reminders')[0].state,'delivered');
+  if(failure!=='missing-schema')assert.equal(parkingFailures,1);
+  const events=f.rows('diagnostics');assert.equal(events.length,telemetry==='true'?1:0);
+  if(telemetry==='true'){
+   const event=events[0];
+   assert.deepEqual(Object.keys(event).sort(),['id','created','route','method','status','duration_ms','category','release'].sort());
+   assert.match(event.id,/^[a-f0-9-]{36}$/);assert.equal(event.created,time);
+   assert.equal(event.route,'job/parking-reminders');assert.equal(event.method,'SCHEDULED');
+   assert.equal(event.status,503);assert.equal(event.category,'scheduled_error');assert.equal(event.release,releaseFor(f.env));
+   assert.ok(Number.isInteger(event.duration_ms)&&event.duration_ms>=0&&event.duration_ms<=600000);
+   assert.doesNotMatch(JSON.stringify(event),/PRIVATE_PARKING_EXCEPTION|private-owner|plate-SECRET|Synthetic ordinary/);
+  }else assert.equal(f.queries.some(q=>q.includes('diagnostics')),false,'Opt-out never touches diagnostic storage');
+  const response=await api(new Request('https://hub.synthetic.test/api/notifications?room=family'),f.env,owner,{});
+  assert.equal(response.status,200);assert.deepEqual((await response.json()).map(n=>n.id),['reminder:ordinary']);
+  const original=globalThis.fetch;let sends=0;
+  try{
+   globalThis.fetch=async(url,init)=>{sends++;assert.equal(url,endpoint);assert.equal(init.body.byteLength,0);assert.equal(init.redirect,'manual');return new Response(null,{status:201});};
+   await publishNotices(f.env);await publishNotices(f.env);
+  }finally{globalThis.fetch=original;}
+  assert.equal(sends,1);assert.deepEqual(f.rows('push_deliveries').map(d=>({notice:d.notice,state:d.state})),[{notice:'reminder:ordinary',state:'accepted'}]);
+ }
+});
+
+test('parking isolation does not swallow an ordinary reminder batch failure',async t=>{
+ const f=parkingFixture(t),time=Date.now();
+ f.sql.prepare('INSERT INTO reminders(id,owner,room,content,due) VALUES(?,?,?,?,?)').run('ordinary',owner.email,'family','Synthetic reminder',time);
+ const env={...f.env,TELEMETRY_ENABLED:'true',DB:f.adapter({beforeBatch(statements){
+  if(statements[0].query.includes('FROM reminders WHERE'))throw Error('synthetic ordinary batch failure');
+ }})};
+ await assert.rejects(deliverDue(env,time),/synthetic ordinary batch failure/);
+ assert.equal(f.count('notifications'),0);assert.equal(f.rows('reminders')[0].state,'pending');
+ assert.equal(f.count('diagnostics'),0);
+ assert.equal(f.queries.some(q=>q.includes('FROM parking_reminders')),false);
+});
+
+test('selected parking pushes cannot recreate claims after cancellation extension deletion expiry or disable',async t=>{
+ for(const invalidation of ['cancel','extend','notification-deletion','session-deletion','reminder-deletion','cancelled-state','revision','expiry','disable']){
+  const f=await parkingPushFixture(t),time=Date.now(),body=liveReport(time);
+  assert.equal((await parkingAPI(request('/record',body),f.env,owner,time)).status,200);
+  await deliverParking(f.env,time+45*60000);
+  const notice=f.rows('notifications')[0].id;let selected=false;
+  f.env.DB=f.adapter({async afterAll({query,results}){
+   if(!query.includes('FROM push_devices d JOIN notifications'))return;
+   assert.equal(selected,false);selected=true;
+   assert.deepEqual(results.map(r=>r.notice),[notice],'Candidate snapshot must contain the old parking notice');
+   if(invalidation==='cancel'||invalidation==='extend'){
+    const payload=invalidation==='cancel'?{id:body.id,key:crypto.randomUUID(),revision:1}:
+     {...body,key:crypto.randomUUID(),revision:1,durationMinutes:90,expiresAt:new Date(time+5400000).toISOString(),totalCostCents:600};
+    assert.equal((await parkingAPI(request('/'+invalidation,payload),{...f.env,DB:f.adapter()},owner,time+46*60000)).status,200);
+   }else if(invalidation==='notification-deletion')f.sql.prepare('DELETE FROM notifications WHERE id=?').run(notice);
+   else if(invalidation==='session-deletion'){
+    f.sql.prepare('DELETE FROM parking_reminders WHERE session=?').run(body.id);
+    f.sql.prepare('DELETE FROM parking_requests WHERE session=?').run(body.id);
+    f.sql.prepare('DELETE FROM parking_sessions WHERE id=?').run(body.id);
+   }else if(invalidation==='reminder-deletion')f.sql.prepare('DELETE FROM parking_reminders WHERE session=?').run(body.id);
+   else if(invalidation==='cancelled-state')f.sql.prepare("UPDATE parking_sessions SET state='cancelled' WHERE id=?").run(body.id);
+   else if(invalidation==='revision')f.sql.prepare('UPDATE parking_sessions SET revision=2 WHERE id=?').run(body.id);
+   else if(invalidation==='expiry')f.sql.prepare('UPDATE parking_sessions SET expires=? WHERE id=?').run(Date.now()-1,body.id);
+   else f.env.PARKING_ENABLED='false';
+  }});
+  const original=globalThis.fetch;let sends=0;
+  try{globalThis.fetch=async()=>{sends++;return new Response(null,{status:201});};await publishNotices(f.env);}
+  finally{globalThis.fetch=original;}
+  assert.equal(selected,true,invalidation);assert.equal(sends,0,invalidation);assert.equal(f.count('push_deliveries'),0,invalidation);
+ }
+});
+
+test('selected deleted ordinary notifications cannot recreate a push claim',async t=>{
+ const f=await parkingPushFixture(t);
+ f.sql.prepare('INSERT INTO notifications(id,room,content) VALUES(?,?,?)').run('ordinary','family','Synthetic ordinary');
+ let selected=false;
+ f.env.DB=f.adapter({afterAll({query,results}){
+  if(query.includes('FROM push_devices d JOIN notifications')){
+   selected=true;assert.deepEqual(results.map(r=>r.notice),['ordinary']);
+   f.sql.prepare('DELETE FROM notifications WHERE id=?').run('ordinary');
+  }
+ }});
+ const original=globalThis.fetch;let sends=0;
+ try{globalThis.fetch=async()=>{sends++;return new Response(null,{status:201});};await publishNotices(f.env);}
+ finally{globalThis.fetch=original;}
+ assert.equal(selected,true);assert.equal(sends,0);assert.equal(f.count('push_deliveries'),0);
+});
+
+test('current parking and ordinary generic pushes remain concurrent deduplicated wakeups',async t=>{
+ const f=await parkingPushFixture(t),time=Date.now(),body=liveReport(time);
+ assert.equal((await parkingAPI(request('/record',body),f.env,owner,time)).status,200);await deliverParking(f.env,time+45*60000);
+ const parking=f.rows('notifications')[0].id;
+ f.sql.prepare('INSERT INTO notifications(id,room,content) VALUES(?,?,?)').run('ordinary','family','Synthetic private ordinary');
+ const original=globalThis.fetch;let sends=0;
+ try{
+  globalThis.fetch=async(url,init)=>{sends++;assert.equal(url,endpoint);assert.equal(init.body.byteLength,0);assert.equal(init.redirect,'manual');return new Response(null,{status:201});};
+  await Promise.all([publishNotices(f.env),publishNotices({...f.env,DB:f.adapter()})]);await publishNotices(f.env);
+ }finally{globalThis.fetch=original;}
+ assert.equal(sends,2);assert.deepEqual(f.rows('push_deliveries').map(d=>({notice:d.notice,state:d.state})).sort((a,b)=>a.notice.localeCompare(b.notice)),
+  [{notice:'ordinary',state:'accepted'},{notice:parking,state:'accepted'}].sort((a,b)=>a.notice.localeCompare(b.notice)));
+});
+
+test('default-off push before parking migration skips stale parking without querying parking schema',async t=>{
+ const f=await parkingPushFixture(t,{parking:false});delete f.env.PARKING_ENABLED;
+ for(const id of ['ordinary','reminder:parking:old'])f.sql.prepare('INSERT INTO notifications(id,room,content) VALUES(?,?,?)').run(id,'parents','Synthetic');
+ const original=globalThis.fetch;let sends=0;
+ try{globalThis.fetch=async()=>{sends++;return new Response(null,{status:201});};await publishNotices(f.env);}
+ finally{globalThis.fetch=original;}
+ assert.equal(sends,1);assert.deepEqual(f.rows('push_deliveries').map(d=>d.notice),['ordinary']);
+ assert.equal(f.queries.some(q=>/\bparking_(sessions|reminders|requests)\b/.test(q)),false);
 });

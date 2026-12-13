@@ -1,6 +1,6 @@
 import {SignJWT,importJWK} from 'jose';
 import {seal,open,base64,unbase64} from './google.js';
-import {member,allowRoom} from './policy.js';
+import {member,allowRoom,people} from './policy.js';
 const json=(v,s=200)=>new Response(JSON.stringify(v),{status:s,headers:{'content-type':'application/json','cache-control':'no-store'}});
 const b64=b=>base64(b).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
 const decode=s=>unbase64(s.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-s.length%4)%4));
@@ -37,10 +37,14 @@ export async function pushAPI(request,env,user){
 }
 export async function publishNotices(env){
  if(!env.PUSH_VAPID_JWK)return;
- const jobs=(await env.DB.prepare("SELECT d.id,d.owner,d.endpoint,n.id AS notice,n.room FROM push_devices d JOIN notifications n ON n.created>=d.created AND n.created>=datetime('now','-1 day') LEFT JOIN push_deliveries p ON p.device=d.id AND p.notice=n.id WHERE p.device IS NULL AND (n.room='family' OR d.owner IN ('cjamula@gmail.com','anhaita.jamula@gmail.com')) ORDER BY n.created LIMIT 8").all()).results;
+ const parents=Object.values(people).filter(p=>allowRoom(p,'parents')).map(p=>p.email);
+ const jobs=(await env.DB.prepare(`SELECT d.id,d.owner,d.endpoint,n.id AS notice,n.room FROM push_devices d JOIN notifications n ON n.created>=d.created AND n.created>=datetime('now','-1 day') LEFT JOIN push_deliveries p ON p.device=d.id AND p.notice=n.id WHERE p.device IS NULL AND (n.room='family' OR d.owner IN (${parents.map(()=>'?').join(',')})) ORDER BY n.created LIMIT 8`).bind(...parents).all()).results;
  for(const d of jobs){
   const u=member(d.owner);if(!u||!allowRoom(u,d.room)){await env.DB.prepare('DELETE FROM push_devices WHERE id=?').bind(d.id).run();continue;}
-  const claim=await env.DB.prepare("INSERT OR IGNORE INTO push_deliveries(notice,device,state) VALUES(?,?,'claimed') RETURNING notice").bind(d.notice,d.id).first();if(!claim)continue;
+  const parking=d.notice.startsWith('reminder:parking:');
+  if(parking&&env.PARKING_ENABLED!=='true')continue;
+  const parkingGuard=parking?" AND EXISTS(SELECT 1 FROM parking_reminders r JOIN parking_sessions s ON s.id=r.session AND s.revision=r.revision WHERE 'reminder:'||r.id=? AND s.state='active' AND s.expires>?)":'';
+  const claim=await env.DB.prepare(`INSERT OR IGNORE INTO push_deliveries(notice,device,state) SELECT ?,?,'claimed' WHERE EXISTS(SELECT 1 FROM notifications WHERE id=?)${parkingGuard} RETURNING notice`).bind(d.notice,d.id,d.notice,...(parking?[d.notice,Date.now()]:[])).first();if(!claim)continue;
   let state='failed';try{const endpoint=(await open(env,d.endpoint,'push:'+d.owner+':'+d.id)).endpoint;const status=await sendPush(env,endpoint);state=status>=200&&status<300?'accepted':'failed';if(status===404||status===410)await env.DB.prepare('DELETE FROM push_devices WHERE id=?').bind(d.id).run();}catch{}
   await env.DB.prepare('UPDATE push_deliveries SET state=? WHERE notice=? AND device=?').bind(state,d.notice,d.id).run();
  }

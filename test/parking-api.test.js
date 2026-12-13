@@ -137,3 +137,69 @@ test('parking API rolls back storage failures and allows identical retry without
  assert.equal((await parkingAPI(request('/record',body),f.env,owner,now)).status,200);
  assert.equal(f.count('parking_sessions'),1);assert.equal(f.count('parking_reminders'),2);
 });
+
+test('parking exact committed replay survives removed malformed missing lowered and changed catalogs',async t=>{
+ const variants=[
+  {label:'missing',raw:undefined,status:503},
+  {label:'malformed',raw:'{',status:503},
+  {label:'removed-zone',change:c=>{c.zones=c.zones.slice(1);},status:400},
+  {label:'removed-vehicle',change:c=>{c.vehicles[0].id='replacement';},status:400},
+  {label:'lowered-limit',change:c=>{c.zones[0].maxStayMinutes=5;},status:400},
+  {label:'changed-metadata',change:c=>{Object.assign(c.zones[0],{region:'CA',currency:'CAD',label:'Changed lot',allowExtend:false});},status:400,prepareStatus:200}
+ ];
+ for(const action of ['record','extend'])for(const variant of variants){
+  const f=fixture(t),initial=report();
+  if(action==='extend')assert.equal((await parkingAPI(request('/record',initial),f.env,owner,now)).status,200);
+  const body=action==='record'?initial:{...initial,key:crypto.randomUUID(),revision:1,durationMinutes:90,expiresAt:new Date(now+5400000).toISOString(),totalCostCents:600};
+  f.loseResponse();
+  assert.equal((await parkingAPI(request('/'+action,body),f.env,owner,now)).status,503);
+  const durable=JSON.parse(f.rows('parking_requests').find(r=>r.key===body.key).result);
+  const changed=structuredClone(catalog);variant.change?.(changed);
+  const env={...f.env,PARKING_CATALOG:variant.change?JSON.stringify(changed):variant.raw};
+  const response=await parkingAPI(request('/'+action,body),env,owner,now+7200000);
+  assert.equal(response.status,200,action+' '+variant.label);
+  assert.deepEqual(await response.json(),{ok:true,replayed:true,session:durable});
+  assert.equal(durable.region,'US');assert.equal(durable.currency,'USD');
+  assert.equal((await parkingAPI(request('/'+action,{...body,totalCostCents:body.totalCostCents+1}),env,owner,now)).status,409);
+  assert.equal((await parkingAPI(request('/'+action,{...body,key:crypto.randomUUID()}),env,owner,now)).status,variant.status);
+  assert.equal((await parkingAPI(request('/prepare',selection()),env,owner,now)).status,variant.prepareStatus??variant.status);
+  assert.equal(f.count('parking_requests'),action==='record'?1:2);
+  assert.equal(f.rows('parking_sessions')[0].revision,action==='record'?1:2);
+ }
+});
+
+test('parking committed replay still requires feature owner origin JSON shape and every attestation',async t=>{
+ const f=fixture(t),body=report();assert.equal((await parkingAPI(request('/record',body),f.env,owner,now)).status,200);
+ const env={...f.env,PARKING_CATALOG:undefined};
+ const cases=[
+  {label:'feature',env:{...env,PARKING_ENABLED:'false'},status:404},
+  {label:'owner',user:{...owner,id:'forged'},status:403},
+  {label:'origin',options:{headers:{origin:'https://other.synthetic.test','content-type':'application/json'}},status:403},
+  {label:'media',options:{headers:{origin:'https://hub.synthetic.test','content-type':'text/plain'}},status:415},
+  {label:'array',body:[],status:400},
+  {label:'null',body:null,status:400},
+  ...['zoneVerifiedByUser','vehicleVerifiedByUser','paymentConfirmed','confirmRoomVisibility'].map(field=>({label:field,body:{...body,[field]:false},status:400}))
+ ];
+ for(const c of cases)assert.equal((await parkingAPI(request('/record',Object.hasOwn(c,'body')?c.body:body,c.options),c.env??env,c.user??owner,now)).status,c.status,c.label);
+ assert.equal(f.count('parking_requests'),1);assert.equal(f.rows('parking_sessions')[0].revision,1);
+ assert.equal((await parkingAPI(request('/record',body),env,owner,now)).status,200);
+});
+
+test('parking saved listing and cancellation survive missing or malformed catalog but retain access checks',async t=>{
+ for(const raw of [undefined,'{']){
+  const f=fixture(t),body=report();assert.equal((await parkingAPI(request('/record',body),f.env,owner,now)).status,200);
+  const env={...f.env,PARKING_CATALOG:raw},cancellation={id:body.id,key:crypto.randomUUID(),revision:1};
+  assert.equal((await parkingAPI(request('/config'),env,owner,now)).status,503);
+  const listed=await parkingAPI(request(),env,owner,now);assert.equal(listed.status,200);
+  const sessions=(await listed.json()).sessions;assert.equal(sessions.length,1);assert.equal(sessions[0].id,body.id);assert.equal(sessions[0].revision,1);
+  for(const [path,payload] of [['',undefined],['/cancel',cancellation]]){
+   assert.equal((await parkingAPI(request(path,payload),env,{...owner,id:'forged'},now)).status,403);
+   assert.equal((await parkingAPI(request(path,payload),{...env,PARKING_ENABLED:'false'},owner,now)).status,404);
+  }
+  const cancelled=await parkingAPI(request('/cancel',cancellation),env,owner,now);assert.equal(cancelled.status,200);
+  assert.equal((await cancelled.json()).session.status,'cancelled');
+  const replay=await parkingAPI(request('/cancel',cancellation),env,owner,now);assert.equal(replay.status,200);assert.equal((await replay.json()).replayed,true);
+  assert.equal((await (await parkingAPI(request(),env,owner,now)).json()).sessions[0].revision,2);
+  assert.equal(f.count('parking_requests'),2);
+ }
+});

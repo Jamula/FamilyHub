@@ -18,15 +18,16 @@ export function fixture(t,{parking=true}={}){
  }
  let failAt=-1,loseResponse=false;
  const queries=[];
- function adapter(){
+ function adapter({afterFirst,afterAll,beforeBatch}={}){
   return {prepare(query){
    queries.push(query);
    const statement=args=>({query,args,bind:(...next)=>statement(next),
-    async first(){return sql.prepare(query).get(...args)??null;},
-    async all(){return {results:sql.prepare(query).all(...args)};},
+    async first(){const row=sql.prepare(query).get(...args)??null;await afterFirst?.({query,args,row});return row;},
+    async all(){const results=sql.prepare(query).all(...args);await afterAll?.({query,args,results});return {results};},
     async run(){return sql.prepare(query).run(...args);}});
    return statement([]);
   },async batch(statements){
+   await beforeBatch?.(statements);
    await new Promise(resolve=>setImmediate(resolve));
    sql.exec('BEGIN IMMEDIATE');
    try{

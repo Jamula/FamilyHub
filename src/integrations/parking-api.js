@@ -35,6 +35,9 @@ function timestamp(value){
  if(new Date(value.slice(0,10)+'T00:00:00Z').toISOString().slice(0,10)!==value.slice(0,10))error('Use a valid calendar date.');
  return Date.parse(value);
 }
+function configuredCatalog(env){
+ try{return parkingCatalog(env.PARKING_CATALOG);}catch{return null;}
+}
 export async function parkingAPI(request,env,user,now=Date.now()){
  const known=member(user?.email);
  if(!known||known.id!==user.id||known.role!==user.role||known.role!=='owner'||user.active===false)return json({error:'Verified owner identity required.'},403);
@@ -42,9 +45,11 @@ export async function parkingAPI(request,env,user,now=Date.now()){
  const path=new URL(request.url).pathname;
  if(!['/api/parking','/api/parking/config','/api/parking/prepare','/api/parking/record','/api/parking/extend','/api/parking/cancel'].includes(path))return json({error:'Not found'},404);
  if(request.method!=='GET'&&(request.method!=='POST'||request.headers.get('origin')!==new URL(request.url).origin))return json({error:'Origin rejected'},403);
- let catalog;try{catalog=parkingCatalog(env.PARKING_CATALOG);}catch{return json({error:'Parking catalog unavailable. No action was performed.'},503);}
  if(request.method==='GET'){
-  if(path==='/api/parking/config')return json({...catalog,directPaymentSupported:false,reminderCadenceMinutes:15});
+  if(path==='/api/parking/config'){
+   const catalog=configuredCatalog(env);
+   return catalog?json({...catalog,directPaymentSupported:false,reminderCadenceMinutes:15}):json({error:'Parking catalog unavailable. No action was performed.'},503);
+  }
   if(path!=='/api/parking')return json({error:'Not found'},404);
   try{await cleanupParking(env.DB,now);return json({sessions:await listParking(env.DB,user.id,now)});}catch{return json({error:'Parking storage unavailable. Retry the same request; do not repeat checkout.'},503);}
  }
@@ -59,6 +64,8 @@ export async function parkingAPI(request,env,user,now=Date.now()){
   if(containsSensitiveData(details))error('Card details and account secrets are not accepted.');
   if(path==='/api/parking/prepare'){
    exactKeys(body,['zoneCode','vehicleId','durationMinutes','zoneVerifiedByUser','vehicleVerifiedByUser','operation']);
+   const catalog=configuredCatalog(env);
+   if(!catalog)return json({error:'Parking catalog unavailable. No action was performed.'},503);
    selectionData=selection(body,catalog);
    const operation=body.operation??'start';
    if(!['start','extend'].includes(operation)||operation==='extend'&&!selectionData.zone.allowExtend)error('Unsupported parking operation or extension not allowed.');
@@ -73,21 +80,31 @@ export async function parkingAPI(request,env,user,now=Date.now()){
    canonical={action,id,revision:body.revision};
   }else{
    exactKeys(body,action==='record'?fields.filter(f=>f!=='revision'):fields);
-   selectionData=selection(body,catalog);
+   if(typeof body.zoneCode!=='string'||typeof body.vehicleId!=='string'||body.zoneVerifiedByUser!==true||body.vehicleVerifiedByUser!==true)error('Verify the posted zone and actual vehicle.');
+   if(!Number.isSafeInteger(body.durationMinutes)||body.durationMinutes<5||body.durationMinutes>10080)error('Duration exceeds the configured parking limits.');
    if(body.paymentConfirmed!==true||body.confirmRoomVisibility!==true)error('Confirm successful PayByPhone checkout and parents-room sharing.');
    const startedAt=timestamp(body.startedAt),expiresAt=timestamp(body.expiresAt);
    if(expiresAt<=startedAt||expiresAt-startedAt!==body.durationMinutes*60000)error('Enter the confirmed session window and total duration.');
-   if(!Number.isSafeInteger(body.totalCostCents)||body.totalCostCents<0||body.totalCostCents>1000000||body.currency!==selectionData.zone.currency)error('Enter the actual cumulative paid total in minor units and the configured currency.');
-   if(action==='extend'&&(!selectionData.zone.allowExtend||!Number.isSafeInteger(body.revision)||body.revision<1))error('Extension not allowed or session revision missing.');
-   canonical={action,id,revision:action==='record'?null:body.revision,vehicleId:body.vehicleId,zoneCode:body.zoneCode,region:selectionData.zone.region,startedAt,expiresAt,totalCostCents:body.totalCostCents,currency:body.currency};
+   if(!Number.isSafeInteger(body.totalCostCents)||body.totalCostCents<0||body.totalCostCents>1000000||typeof body.currency!=='string'||!/^[A-Z]{3}$/.test(body.currency))error('Enter the actual cumulative paid total in minor units and the configured currency.');
+   if(action==='extend'&&(!Number.isSafeInteger(body.revision)||body.revision<1))error('Extension not allowed or session revision missing.');
+   canonical={action,id,revision:action==='record'?null:body.revision,vehicleId:body.vehicleId,zoneCode:body.zoneCode,startedAt,expiresAt,totalCostCents:body.totalCostCents,currency:body.currency};
   }
  }catch(e){return json({error:e instanceof SyntaxError?'Invalid JSON':e.message},400);}
  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(canonical)));
  const digest=Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
  try{
   const previous=await parkingReplay(env.DB,user.id,body.key,digest);
+  if(!previous&&canonical.action!=='cancel'){
+   const catalog=configuredCatalog(env);
+   if(!catalog)return json({error:'Parking catalog unavailable. No action was performed.'},503);
+   try{
+    selectionData=selection(body,catalog);
+    if(body.currency!==selectionData.zone.currency)error('Enter the actual cumulative paid total in minor units and the configured currency.');
+    if(canonical.action==='extend'&&!selectionData.zone.allowExtend)error('Extension not allowed or session revision missing.');
+   }catch(e){return json({error:e.message},400);}
+  }
   if(!previous&&canonical.action!=='cancel'&&(canonical.startedAt>now||canonical.startedAt<now-7*86400000||canonical.expiresAt<=now))return json({error:'Enter a recent, non-future start and a future expiry.'},400);
-  const result=previous??await saveParking(env.DB,{...canonical,owner:user.id,key:body.key,digest,now});
+  const result=previous??await saveParking(env.DB,{...canonical,region:selectionData?.zone.region,owner:user.id,key:body.key,digest,now});
   return result.ok?json(result):json({error:result.error},result.status);
  }catch{return json({error:'Parking save is uncertain. Retry the identical request key and details; do not repeat PayByPhone checkout.'},503);}
 }

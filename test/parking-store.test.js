@@ -156,3 +156,51 @@ test('parking cancelled retention uses cancellation update time and preserves th
  await cleanupParking(f.env.DB,boundary+1);
  for(const table of ['parking_sessions','parking_requests','parking_reminders'])assert.equal(f.count(table),0);
 });
+
+test('parking exact extension and cancellation replay after commit between replay and stale-session reads',async t=>{
+ for(const action of ['extend','cancel']){
+  const f=fixture(t),body=report();assert.equal((await save(f,body)).status,200);
+  const next=action==='extend'?extension(body):{id:body.id,key:crypto.randomUUID(),revision:1};
+  let misses=0,winner,staleRevision;
+  const DB=f.adapter({async afterFirst({query,row}){
+   if(query==='SELECT digest,result FROM parking_requests WHERE owner=? AND key=?'&&!row&&++misses===2){
+    // The API and saveParking have both missed replay. Commit the identical
+    // request before this caller is allowed to read the session revision.
+    const response=await save(f,next,now,'/'+action);
+    assert.equal(response.status,200);winner=await response.json();
+   }
+   if(query==='SELECT * FROM parking_sessions WHERE id=? AND owner=?')staleRevision=row?.revision;
+  }});
+  const retry=await save(f,next,now,'/'+action,{...f.env,DB});
+  assert.equal(staleRevision,2,'Competing commit must precede the stale-session read');
+  assert.equal(retry.status,200);
+  const replay=await retry.json();assert.equal(replay.replayed,true);assert.deepEqual(replay.session,winner.session);
+  assert.equal(f.count('parking_requests'),2);assert.equal(f.rows('parking_sessions')[0].revision,2);
+  assert.equal(f.rows('parking_sessions')[0].state,action==='cancel'?'cancelled':'active');
+  assert.equal(f.rows('parking_reminders').filter(r=>r.revision===2).length,action==='extend'?2:0);
+  assert.equal((await save(f,{...next,key:crypto.randomUUID()},now,'/'+action)).status,409);
+  assert.equal((await save(f,{...next,revision:2},now,'/'+action)).status,409);
+  assert.equal(f.count('parking_requests'),2);
+ }
+});
+
+test('parking paused extension cannot revive an expired session beside its replacement',async t=>{
+ const f=fixture(t),body=report();assert.equal((await save(f,body)).status,200);
+ const original={...f.rows('parking_sessions')[0]},originalReminders=f.rows('parking_reminders');
+ const replacement={...report(),startedAt:new Date(now+3600000).toISOString(),expiresAt:new Date(now+7200000).toISOString()};
+ let paused=false;
+ const DB=f.adapter({async afterFirst({query,row}){
+  if(query==='SELECT * FROM parking_sessions WHERE id=? AND owner=?'&&!paused){
+   paused=true;assert.equal(row.revision,1);assert.equal(row.state,'active');assert.equal(row.expires,now+3600000);
+   assert.equal((await save(f,replacement,now+3600000)).status,200);
+  }
+ }});
+ const response=await save(f,extension(body),now+59*60000,'/extend',{...f.env,DB});
+ assert.equal(paused,true);assert.equal(response.status,409);
+ assert.deepEqual(f.rows('parking_sessions').find(s=>s.id===body.id),original);
+ assert.deepEqual(f.rows('parking_reminders').filter(r=>r.session===body.id),originalReminders);
+ assert.equal(f.count('parking_requests'),2,'Only the original and replacement records committed');
+ const active=(await listParking(f.env.DB,owner.id,now+3600000)).filter(s=>s.status==='active');
+ assert.deepEqual(active.map(s=>s.id),[replacement.id]);
+ assert.equal(f.rows('parking_reminders').filter(r=>r.session===replacement.id&&r.state==='pending').length,2);
+});

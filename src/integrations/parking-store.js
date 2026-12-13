@@ -17,10 +17,10 @@ export async function saveParking(DB,{owner,key,digest,action,id,revision,vehicl
  if(previous)return previous;
  const existing=action==='record'?null:await DB.prepare('SELECT * FROM parking_sessions WHERE id=? AND owner=?').bind(id,owner).first();
  if(action!=='record'&&(!existing||existing.revision!==revision||existing.state!=='active'||action==='extend'&&existing.expires<=now)){
-  return {ok:false,status:409,error:'Session changed, expired, or unavailable. Refresh before deciding.'};
+  return await parkingReplay(DB,owner,key,digest)??{ok:false,status:409,error:'Session changed, expired, or unavailable. Refresh before deciding.'};
  }
  if(action==='extend'&&(existing.vehicle!==vehicleId||existing.zone!==zoneCode||existing.region!==region||existing.started!==startedAt||existing.currency!==currency||expiresAt<=existing.expires||totalCostCents<existing.amount)){
-  return {ok:false,status:409,error:'An extension must preserve the session and advance its expiry and cumulative paid total.'};
+  return await parkingReplay(DB,owner,key,digest)??{ok:false,status:409,error:'An extension must preserve the session and advance its expiry and cumulative paid total.'};
  }
  const next=action==='cancel'?{...existing,state:'cancelled',revision:revision+1,updated:now}:
   {id,owner,vehicle:vehicleId,zone:zoneCode,region,started:startedAt,expires:expiresAt,amount:totalCostCents,currency,state:'active',revision:action==='record'?1:revision+1,updated:now};
@@ -31,8 +31,8 @@ export async function saveParking(DB,{owner,key,digest,action,id,revision,vehicl
  const guardArgs=[owner,key,execution];
  const eligible=action==='record'?
   "NOT EXISTS(SELECT 1 FROM parking_sessions WHERE id=? OR (owner=? AND vehicle=? AND state='active' AND expires>?)) AND (SELECT count(*) FROM parking_sessions WHERE owner=?)<100":
-  "EXISTS(SELECT 1 FROM parking_sessions WHERE id=? AND owner=? AND revision=? AND state='active'"+(action==='extend'?' AND expires>?':'')+')';
- const eligibleArgs=action==='record'?[id,owner,vehicleId,now,owner]:[id,owner,revision,...(action==='extend'?[now]:[])];
+  "EXISTS(SELECT 1 FROM parking_sessions WHERE id=? AND owner=? AND revision=? AND state='active'"+(action==='extend'?" AND expires>?) AND NOT EXISTS(SELECT 1 FROM parking_sessions WHERE id<>? AND owner=? AND vehicle=? AND state='active' AND expires>?)":')');
+ const eligibleArgs=action==='record'?[id,owner,vehicleId,now,owner]:[id,owner,revision,...(action==='extend'?[now,id,owner,vehicleId,now]:[])];
  const statements=[statement(`INSERT OR IGNORE INTO parking_requests(owner,key,digest,execution,session,result,created) SELECT ?,?,?,?,?,?,? WHERE ${eligible}`,owner,key,digest,execution,id,JSON.stringify(result),now,...eligibleArgs)];
  if(action==='record'){
   statements.push(statement(`INSERT INTO parking_sessions(id,owner,vehicle,zone,region,started,expires,amount,currency,state,revision,updated) SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE ${guard}`,next.id,next.owner,next.vehicle,next.zone,next.region,next.started,next.expires,next.amount,next.currency,next.state,next.revision,next.updated,...guardArgs));

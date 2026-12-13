@@ -1,5 +1,7 @@
 import {googleRoleAllowed} from './google.js';
 import {deliverParking} from './integrations/parking-store.js';
+import {storeDiagnostic} from './telemetry.js';
+import {releaseFor} from './release.js';
 const json=(v,s=200)=>new Response(JSON.stringify(v),{status:s,headers:{'content-type':'application/json','cache-control':'no-store'}});
 export function validateReminder(p,now=Date.now()){
  if(!p||!['family','parents'].includes(p.room)||p.confirmRoomVisibility!==true)throw Error('Confirm who can see this reminder');
@@ -15,7 +17,10 @@ export async function deliverDue(env,now=Date.now()){
   env.DB.prepare("DELETE FROM push_deliveries WHERE notice LIKE 'reminder:parking:%' AND ?<>'true'").bind(env.PARKING_ENABLED==='true'?'true':'false'),
   env.DB.prepare("DELETE FROM notifications WHERE id LIKE 'reminder:parking:%' AND ?<>'true'").bind(env.PARKING_ENABLED==='true'?'true':'false')
  ]);
- await deliverParking(env,now);
+ const start=Date.now();
+ try{await deliverParking(env,now);}catch{
+  await storeDiagnostic(env,{id:crypto.randomUUID(),created:now,route:'job/parking-reminders',method:'SCHEDULED',status:503,duration_ms:Math.min(600000,Math.max(0,Date.now()-start)),category:'scheduled_error',release:releaseFor(env)}).catch(()=>{});
+ }
 }
 export async function reminderAPI(request,env,user){
  if(!googleRoleAllowed(user))return json({error:'Only Cyrus manages reminders'},403);
