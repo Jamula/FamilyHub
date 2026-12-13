@@ -10,12 +10,29 @@ const exact=(x,keys)=>object(x)&&Object.keys(x).length===keys.length&&keys.every
 const requestId=/^[A-Za-z0-9_-]{1,64}$/;
 const methods={
  task_read:{scope:'tasks:read',keys:['taskId'],readOnly:true},
- task_propose:{scope:'tasks:write',keys:['taskId','requestId','expectedVersion','option'],readOnly:false}
+ task_propose:{scope:'tasks:write',keys:['taskId','requestId','expectedVersion','result'],readOnly:false}
 };
 const schema=properties=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false});
+const textSchema=maxLength=>({type:'string',minLength:1,maxLength,pattern:'\\S'});
+const proposalSchema=schema({
+ summary:textSchema(1000),
+ sourceReferences:{type:'array',minItems:1,maxItems:5,items:schema({url:{type:'string',minLength:1,maxLength:1000,pattern:'^https://',format:'uri'},title:textSchema(140)})},
+ uncertainties:{type:'array',maxItems:5,items:textSchema(200)}
+});
+const text=(value,max)=>typeof value==='string'&&value.length<=max&&value.trim().length>0;
+function validSourceReference(reference){
+ if(!exact(reference,['url','title'])||!text(reference.title,140)||!text(reference.url,1000)||!reference.url.startsWith('https://')||/[\u0000-\u0020\\]/.test(reference.url))return false;
+ // Syntax only: the trusted backend must establish source suitability/access.
+ try{const url=new URL(reference.url);return url.protocol==='https:'&&!url.username&&!url.password;}catch{return false;}
+}
+function validProposal(value){
+ return exact(value,['summary','sourceReferences','uncertainties'])&&text(value.summary,1000)&&
+  Array.isArray(value.sourceReferences)&&value.sourceReferences.length>=1&&value.sourceReferences.length<=5&&value.sourceReferences.every(validSourceReference)&&
+  Array.isArray(value.uncertainties)&&value.uncertainties.length<=5&&value.uncertainties.every(note=>text(note,200));
+}
 const tools=[
  {name:'task_read',description:'Read an assigned task permitted for the authenticated member.',inputSchema:schema({taskId:{type:'string',pattern:'^[A-Za-z0-9_-]{1,64}$'}}),annotations:{readOnlyHint:true,destructiveHint:false}},
- {name:'task_propose',description:'Save a proposal for an assigned task; does not approve or send an external action.',inputSchema:schema({taskId:{type:'string',pattern:'^[A-Za-z0-9_-]{1,64}$'},requestId:{type:'string',pattern:'^[A-Za-z0-9_-]{1,64}$'},expectedVersion:{type:'integer',minimum:0},option:{type:'string',enum:['park-a','park-b']}}),annotations:{readOnlyHint:false,destructiveHint:false}}
+ {name:'task_propose',description:'Save a sourced draft for an assigned task; does not approve or send an external action. Source access must be verified by the host.',inputSchema:schema({taskId:{type:'string',pattern:'^[A-Za-z0-9_-]{1,64}$'},requestId:{type:'string',pattern:'^[A-Za-z0-9_-]{1,64}$'},expectedVersion:{type:'integer',minimum:0},result:proposalSchema}),annotations:{readOnlyHint:false,destructiveHint:false}}
 ];
 const result=value=>({resultType:'complete',_meta:{[prefix+'serverInfo']:info},...value});
 const json=(payload,status=200,headers={})=>Response.json(payload,{status,headers:{'cache-control':'no-store',...headers}});
@@ -66,7 +83,7 @@ export function createMcpTaskGateway({resource,boundary,backend}={}){
    spec=methods[rpc.params.name];const args=rpc.params.arguments;
    if(!exact(args,spec.keys)||typeof args.taskId!=='string'||!requestId.test(args.taskId)||
       (spec.scope==='tasks:write'&&(!requestId.test(args.requestId||'')||typeof args.requestId!=='string'||
-       !Number.isSafeInteger(args.expectedVersion)||args.expectedVersion<0||!['park-a','park-b'].includes(args.option))))return error(id,-32602,'Invalid arguments');
+       !Number.isSafeInteger(args.expectedVersion)||args.expectedVersion<0||!validProposal(args.result))))return error(id,-32602,'Invalid arguments');
   }
   let authorization;try{authorization=await boundary.authorize(request,spec.scope);}catch{return error(id,-32603,'Authorization unavailable',503);}
   if(authorization?.response)return authorization.response;
