@@ -42,6 +42,212 @@ function sampleEntitlements() {
   ];
 }
 
+test('out-of-scope provider records and coverage accounts discard the entire affected batch', async () => {
+  const validOrder = {
+    orderId: 'scoped-order',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.RESTAURANT,
+    redeemedAt: OCT_MID - 1000,
+    promoAppliedCents: 500,
+    cardChargeCents: 700
+  };
+  const outsideOrder = { ...validOrder, orderId: 'outside-order', accountId: 'acct-outside' };
+  for (const source of ['direct', 'receipt']) {
+    for (const variant of ['outside-only', 'outside-first', 'outside-last', 'coverage']) {
+      const orders = variant === 'outside-only' ? [outsideOrder]
+        : variant === 'outside-first' ? [outsideOrder, validOrder]
+          : variant === 'outside-last' ? [validOrder, outsideOrder] : [validOrder];
+      const coverage = variant === 'coverage' ? ['acct-consumer', 'acct-outside'] : ['acct-consumer'];
+      const adapter = createDoorDashBenefitsAdapter({
+        enabled: true,
+        authorize: allowOwner,
+        now: () => OCT_MID,
+        ...(source === 'direct' ? {
+          directProvider: {
+            async fetchAccountSnapshot() {
+              return { fetchedAt: OCT_MID, redemptions: orders, confirmedAccountIds: coverage };
+            }
+          }
+        } : {
+          receiptProvider: {
+            async fetchReceipts() {
+              return { syncedAt: OCT_MID, receipts: orders, syncedAccountIds: coverage };
+            }
+          }
+        })
+      });
+      const result = await adapter.syncAndReconcile(OWNER, {
+        entitlements: sampleEntitlements(),
+        cardTransactions: [{ id: 'generic-charge', amountCents: 700, postedAt: OCT_MID }]
+      });
+      const context = `${source}: ${variant}`;
+      const capability = source === 'direct' ? result.capabilities.directAccountApi : result.capabilities.receiptEvidence;
+      assert.equal(result.ok, true, context);
+      assert.deepEqual(capability, {
+        state: 'error',
+        error: source === 'direct' ? 'Direct provider unavailable' : 'Receipt provider unavailable'
+      }, context);
+      assert.equal(result.cardReconciliation.matchedCount, 0, context);
+      assert.deepEqual(result.cardReconciliation.unmatchedTransactions.map(tx => tx.id), ['generic-charge'], context);
+      assert.equal(result.totals.redeemedValueCents, 0, context);
+      for (const summary of result.entitlements) {
+        assert.equal(summary.status, BENEFIT_EVIDENCE_STATUS.UNVERIFIED, context);
+        assert.equal(summary.freshness.checkedAt, null, context);
+        assert.deepEqual(summary.redemptions, [], context);
+      }
+    }
+  }
+});
+
+test('a failed account-scoped provider batch preserves independent provider and manual evidence', async () => {
+  const order = {
+    orderId: 'valid-provider-order',
+    accountId: 'acct-consumer',
+    category: DOORDASH_PROMO_CATEGORIES.RESTAURANT,
+    redeemedAt: OCT_MID - 1000,
+    promoAppliedCents: 500,
+    cardChargeCents: 700
+  };
+  for (const failingSource of ['direct', 'receipt']) {
+    const adapter = createDoorDashBenefitsAdapter({
+      enabled: true,
+      authorize: allowOwner,
+      now: () => OCT_MID,
+      directProvider: {
+        async fetchAccountSnapshot() {
+          return {
+            fetchedAt: OCT_MID,
+            redemptions: [{ ...order, accountId: failingSource === 'direct' ? 'acct-outside' : order.accountId }]
+          };
+        }
+      },
+      receiptProvider: {
+        async fetchReceipts() {
+          return {
+            syncedAt: OCT_MID,
+            receipts: [{ ...order, accountId: failingSource === 'receipt' ? 'acct-outside' : order.accountId }]
+          };
+        }
+      }
+    });
+    const manual = await adapter.recordManualFallback(OWNER, {
+      kind: 'redemption',
+      idempotencyKey: 'manual-scoped-key',
+      entitlementId: sampleEntitlements()[1].id,
+      accountId: 'acct-consumer',
+      category: DOORDASH_PROMO_CATEGORIES.NON_RESTAURANT,
+      orderId: 'manual-scoped-order',
+      redeemedAt: OCT_MID - 2000,
+      promoAppliedCents: 1000,
+      cardChargeCents: 0
+    });
+    assert.equal(manual.ok, true);
+    const result = await adapter.syncAndReconcile(OWNER, {
+      entitlements: sampleEntitlements(),
+      cardTransactions: [{ id: 'valid-generic-charge', amountCents: 700, postedAt: OCT_MID }]
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.capabilities.directAccountApi.state, failingSource === 'direct' ? 'error' : 'supported');
+    assert.equal(result.capabilities.receiptEvidence.state, failingSource === 'receipt' ? 'error' : 'supported');
+    assert.equal(result.cardReconciliation.matchedCount, 1);
+    assert.deepEqual(result.entitlements[0].redemptions.map(item => item.orderId), ['valid-provider-order']);
+    assert.deepEqual(result.entitlements[1].redemptions.map(item => item.orderId), ['manual-scoped-order']);
+    assert.equal(result.totals.redeemedValueCents, 1500);
+    assert.equal(result.totals.fullyDiscountedOrderCount, 1);
+  }
+});
+
+test('out-of-scope manual store results fail closed before invoking providers', async () => {
+  for (const kind of ['redemption', 'confirm_unused']) {
+    let providerCalls = 0;
+    const adapter = createDoorDashBenefitsAdapter({
+      enabled: true,
+      authorize: allowOwner,
+      now: () => OCT_MID,
+      directProvider: {
+        async fetchAccountSnapshot() { providerCalls++; return { redemptions: [] }; }
+      },
+      store: {
+        async putManualEntryIfAbsent() { throw new Error('unexpected write'); },
+        async listManualEntries(accountIds) {
+          assert.deepEqual(accountIds, ['acct-consumer']);
+          return [{
+            kind,
+            idempotencyKey: 'outside-manual-key',
+            entitlementId: sampleEntitlements()[0].id,
+            accountId: 'acct-outside',
+            category: DOORDASH_PROMO_CATEGORIES.RESTAURANT,
+            attestedAt: OCT_MID,
+            remainingCount: 1,
+            orderId: 'outside-manual-order',
+            redeemedAt: OCT_MID - 1000,
+            promoAppliedCents: 500,
+            cardChargeCents: 700
+          }];
+        }
+      }
+    });
+    assert.deepEqual(await adapter.syncAndReconcile(OWNER, { entitlements: sampleEntitlements() }), {
+      ok: false, status: 503, error: 'Benefits store unavailable'
+    });
+    assert.equal(providerCalls, 0);
+  }
+});
+
+test('out-of-scope card input is rejected before I/O while multiple requested accounts retain generic matching', async () => {
+  let storeCalls = 0;
+  let providerCalls = 0;
+  const adapter = createDoorDashBenefitsAdapter({
+    enabled: true,
+    authorize: allowOwner,
+    now: () => OCT_MID,
+    store: {
+      async putManualEntryIfAbsent() { throw new Error('unexpected write'); },
+      async listManualEntries() { storeCalls++; return []; }
+    },
+    directProvider: {
+      async fetchAccountSnapshot({ accountIds }) {
+        providerCalls++;
+        return {
+          fetchedAt: OCT_MID,
+          confirmedAccountIds: accountIds,
+          redemptions: accountIds.map((accountId, index) => ({
+            accountId,
+            orderId: `multi-order-${index}`,
+            category: DOORDASH_PROMO_CATEGORIES.RESTAURANT,
+            redeemedAt: OCT_MID - 1000,
+            promoAppliedCents: 500,
+            cardChargeCents: 700 + index
+          }))
+        };
+      }
+    }
+  });
+  assert.deepEqual(await adapter.syncAndReconcile(OWNER, {
+    entitlements: sampleEntitlements(),
+    cardTransactions: [{ id: 'outside-charge', accountId: 'acct-outside', amountCents: 700, postedAt: OCT_MID }]
+  }), { ok: false, status: 400, error: 'Account outside requested scope' });
+  assert.equal(storeCalls, 0);
+  assert.equal(providerCalls, 0);
+
+  const entitlement = sampleEntitlements()[0];
+  const result = await adapter.syncAndReconcile(OWNER, {
+    entitlements: [entitlement, { ...entitlement, id: 'second-account-promo', accountId: 'acct-second' }],
+    cardTransactions: [
+      { id: 'generic-first', amountCents: 700, postedAt: OCT_MID },
+      { id: 'scoped-second', accountId: 'acct-second', amountCents: 701, postedAt: OCT_MID }
+    ]
+  });
+  assert.equal(result.ok, true);
+  assert.equal(storeCalls, 1);
+  assert.equal(providerCalls, 1);
+  assert.equal(result.cardReconciliation.matchedCount, 2);
+  assert.deepEqual(result.cardReconciliation.unmatchedTransactions, []);
+  assert.deepEqual(result.entitlements.map(summary => summary.redemptionsUsed), [1, 1]);
+  assert.deepEqual(result.entitlements.map(summary => summary.redemptions[0].cardTransactionId),
+    ['generic-first', 'scoped-second']);
+});
+
 test('default-disabled adapter never invokes authorization, providers, or store', async () => {
   const adapter = createDoorDashBenefitsAdapter({
     authorize() { throw new Error('authorize must not run'); },
