@@ -698,6 +698,8 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
  const indexes = { cardsBySourceId, byProfileSourceId, cardsByAccountId, byDescriptor, byIssuerLast4, byProfileLast4, byOpened, byLast4Opened };
 
  const byEntitlement = new Map();
+ const normalizedOffers = [];
+ const capsBySourceOffer = new Map();
  let duplicateCount = 0;
  let droppedInvalidCount = 0;
 
@@ -713,8 +715,27 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
    continue;
   }
 
-  const entitlementId = `${account.stableAccountId}::${promotionKey}`;
   const sourceOfferId = firstText(raw, ['id', 'offerId'], 128);
+  const sourceKey = sourceOfferId
+   ? JSON.stringify([account.stableAccountId, normalizePromotionKey({ ...raw, capMode: undefined }), sourceOfferId])
+   : null;
+  if (sourceKey) {
+   if (!capsBySourceOffer.has(sourceKey)) capsBySourceOffer.set(sourceKey, new Set());
+   const capMode = canonicalCapMode(raw.capMode);
+   if (capMode !== 'unspecified') capsBySourceOffer.get(sourceKey).add(capMode);
+  }
+  normalizedOffers.push({ raw, account, promotionKey, sourceOfferId, sourceKey });
+ }
+
+ for (const entry of normalizedOffers) {
+  const { raw, account, sourceOfferId, sourceKey } = entry;
+  const sourceCaps = capsBySourceOffer.get(sourceKey);
+  const capConflict = sourceCaps?.size > 1;
+  const capMode = capConflict ? 'unspecified'
+   : sourceCaps?.size === 1 ? [...sourceCaps][0] : canonicalCapMode(raw.capMode);
+  const promotionKey = capMode === canonicalCapMode(raw.capMode)
+   ? entry.promotionKey : normalizePromotionKey({ ...raw, capMode });
+  const entitlementId = `${account.stableAccountId}::${promotionKey}`;
   const valueCents = toCents(raw, 'valueCents', 'value');
   const minSpendCents = toCents(raw, 'minSpendCents', 'minSpend');
   const cardPointersStatus = normalizeOfferStatus(raw);
@@ -729,7 +750,6 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
   const totalUsed = firstNonNegNumber(raw, ['totalUsed', 'total_used'], 0);
   const totalAvailable = firstNonNegNumber(raw, ['totalAvailable', 'total_available'], 1);
   const maxTimes = firstNonNegNumber(raw, ['maxTimes', 'max_times'], 0);
-  const capMode = canonicalCapMode(raw.capMode);
 
   const existing = byEntitlement.get(entitlementId);
   if (!existing) {
@@ -754,6 +774,7 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
     totalAvailable,
     maxTimes,
     capMode,
+    ...(capConflict ? { capConflict: true } : {}),
     redeemedDate,
     syncedAt,
     sourceOfferIds: sourceOfferId ? [sourceOfferId] : []
@@ -762,6 +783,7 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
   }
 
   duplicateCount++;
+  if (capConflict) existing.capConflict = true;
   if (sourceOfferId && !existing.sourceOfferIds.includes(sourceOfferId)) {
    existing.sourceOfferIds.push(sourceOfferId);
   }
@@ -1323,7 +1345,14 @@ export function reconcileEntitlements({
    unknownStatusCredits.length > 0 ||
    futureDatedEntries.length > 0;
 
-  if (fullyReimbursed) {
+  if (ent.capConflict) {
+   status = RECONCILIATION_STATUS.UNVERIFIED;
+   confidence = CONFIDENCE_LEVEL.LOW;
+   redeemedAmountCents = postedCreditCents;
+   remainingAmountCents = 0;
+   partiallyRedeemed = postedCreditCents > 0;
+   drift = 'conflicting_cap_terms';
+  } else if (fullyReimbursed) {
    status = RECONCILIATION_STATUS.VERIFIED_REDEEMED;
    confidence = CONFIDENCE_LEVEL.HIGH;
    redeemedAmountCents = entitlementAmountCents > 0 ? entitlementAmountCents : postedCreditCents;
@@ -1498,14 +1527,30 @@ export function createCardPointersMcpAdapter({
   throw Error('Invalid CardPointers MCP adapter configuration: invalid timeoutMs');
  }
 
- async function rpc(method, params = {}, signal, { deadlineSec = null } = {}) {
+ async function cancelLateBody(response) {
+  try {
+   if (typeof response?.body?.cancel === 'function') await response.body.cancel();
+  } catch {
+   console.warn('CardPointers late response body cancellation failed');
+  }
+ }
+
+ async function rpc(method, params = {}, signal, { deadlineSec = null, trackDispatch = false } = {}) {
+  const deadlineMs = performance.now() + timeoutMs;
+  let dispatched = false;
   const controller = new AbortController();
   let rejectAbort;
   const abortPromise = new Promise((_, reject) => { rejectAbort = reject; });
   const triggerAbort = reason => {
+   if (controller.signal.aborted) return;
    controller.abort(reason);
    rejectAbort(reason);
   };
+  const checkActive = () => {
+   if (!controller.signal.aborted && performance.now() >= deadlineMs) triggerAbort(Error('timeout'));
+   if (controller.signal.aborted) throw controller.signal.reason;
+  };
+  const unknownOutcome = () => trackDispatch && dispatched ? { outcomeUnknown: true } : {};
   const timer = setTimeout(() => triggerAbort(Error('timeout')), timeoutMs);
   const onAbort = () => triggerAbort(signal.reason || Error('aborted'));
   if (signal) {
@@ -1521,10 +1566,10 @@ export function createCardPointersMcpAdapter({
    try {
     token = await Promise.race([Promise.resolve().then(() => getAccessToken()), abortPromise]);
    } catch {
-    if (signal?.aborted) return { ok: false, reason: 'aborted', entitlementRequired: false };
-    if (controller.signal.aborted) return { ok: false, reason: 'timeout', entitlementRequired: false };
+    checkActive();
     return { ok: false, reason: 'missing_credentials', entitlementRequired: false };
    }
+   checkActive();
    if (typeof token !== 'string' || !token.trim()) {
     return { ok: false, reason: 'missing_credentials', entitlementRequired: false };
    }
@@ -1534,8 +1579,9 @@ export function createCardPointersMcpAdapter({
      return { ok: false, reason: 'consent_expired', entitlementRequired: false };
     }
    }
-   if (controller.signal.aborted) throw controller.signal.reason;
-   const response = await Promise.race([fetchImpl(canonicalEndpoint, {
+   checkActive();
+   dispatched = true;
+   const pendingFetch = Promise.resolve(fetchImpl(canonicalEndpoint, {
     method: 'POST',
     headers: {
      'content-type': 'application/json',
@@ -1543,8 +1589,17 @@ export function createCardPointersMcpAdapter({
     },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     signal: controller.signal
-   }), abortPromise]);
-   if (controller.signal.aborted) throw controller.signal.reason;
+   })).then(response => {
+    try {
+     checkActive();
+    } catch (error) {
+     void cancelLateBody(response);
+     throw error;
+    }
+    return response;
+   });
+   const response = await Promise.race([pendingFetch, abortPromise]);
+   checkActive();
    if (response.status === 401 || response.status === 403) {
     return { ok: false, reason: 'authentication_failed', statusCode: response.status, entitlementRequired: false };
    }
@@ -1554,13 +1609,13 @@ export function createCardPointersMcpAdapter({
    let payload;
    try {
     payload = await Promise.race([response.json(), abortPromise]);
-   } catch (error) {
-    if (controller.signal.aborted) throw error;
-    return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false };
+   } catch {
+    checkActive();
+    return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false, ...unknownOutcome() };
    }
-   if (controller.signal.aborted) throw controller.signal.reason;
+   checkActive();
    if (!payload || typeof payload !== 'object') {
-    return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false };
+    return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false, ...unknownOutcome() };
    }
    if (payload.error) {
     const code = Number(payload.error.code);
@@ -1570,14 +1625,15 @@ export function createCardPointersMcpAdapter({
     return { ok: false, reason: 'provider_rpc_error', errorCode: Number.isFinite(code) ? code : null, entitlementRequired: false };
    }
    if (!payload.result || typeof payload.result !== 'object') {
-    return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false };
+    return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false, ...unknownOutcome() };
    }
    return { ok: true, result: payload.result };
   } catch {
    if (signal?.aborted) {
-    return { ok: false, reason: 'aborted', entitlementRequired: false };
+    return { ok: false, reason: 'aborted', entitlementRequired: false, ...unknownOutcome() };
    }
-   return { ok: false, reason: controller.signal.aborted ? 'timeout' : 'network_error', entitlementRequired: false };
+   if (!controller.signal.aborted && performance.now() >= deadlineMs) triggerAbort(Error('timeout'));
+   return { ok: false, reason: controller.signal.aborted ? 'timeout' : 'network_error', entitlementRequired: false, ...unknownOutcome() };
   } finally {
    clearTimeout(timer);
    if (signal) signal.removeEventListener('abort', onAbort);
@@ -1606,7 +1662,7 @@ export function createCardPointersMcpAdapter({
   }
   const data = parseToolResult(res.result);
   if (!data) {
-   return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false };
+   return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false, ...(opts?.trackDispatch ? { outcomeUnknown: true } : {}) };
   }
   return { ok: true, data };
  }
@@ -1683,13 +1739,13 @@ export function createCardPointersMcpAdapter({
     writeToolName,
     { entitlementId, offerId: offerId || null, stableAccountId, status: targetStatus, idempotencyKey },
     signal,
-    { deadlineSec }
+    { deadlineSec, trackDispatch: true }
    );
    if (!res.ok) {
     if (res.reason === 'consent_expired') {
      return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.DENIED, reason: 'consent_expired' });
     }
-    return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.FAILED, reason: res.reason });
+    return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.FAILED, reason: res.reason, ...(res.outcomeUnknown ? { outcomeUnknown: true } : {}) });
    }
    if (res.data.ok === false || res.data.error) {
     return deepFreeze({ ok: false, outcome: WRITE_OUTCOME.FAILED, reason: 'provider_tool_error' });
@@ -2194,12 +2250,15 @@ export function createCardPointersService({
      }
      if (!res.ok) {
       const reason = res.reason || 'provider_write_failed';
-      return deepFreeze({
+      const receipt = deepFreeze({
        ok: false,
        outcome: WRITE_OUTCOME.FAILED,
        reason,
+       ...(res.outcomeUnknown ? { outcomeUnknown: true } : {}),
        manualFallback: buildManualFallback(reason, target)
       });
+      if (res.outcomeUnknown) completedReceipts.set(target.idempotencyKey, { fingerprint, receipt });
+      return receipt;
      }
      const updatedSec = toTimestampSeconds(now()) ?? consentExpiresSec;
      const receipt = deepFreeze({

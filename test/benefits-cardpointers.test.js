@@ -135,6 +135,7 @@ test('MCP deadlines and aborts settle stalled fetch and body reads', async t => 
    for (const lateOutcome of ['resolve', 'reject']) {
     await t.test(`${stage} ${interruption} late ${lateOutcome}`, async t => {
      t.mock.timers.enable({ apis: ['setTimeout'] });
+     t.mock.method(performance, 'now', () => 0);
      const cleanup = t.mock.method(globalThis, 'clearTimeout');
      const caller = new AbortController();
      const reached = Promise.withResolvers();
@@ -189,6 +190,7 @@ test('MCP deadlines and aborts settle stalled fetch and body reads', async t => 
 test('MCP stages share one deadline and successful requests clean up', async t => {
  await t.test('credential and fetch time count toward body timeout', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(performance, 'now', () => 0);
   const token = Promise.withResolvers();
   const response = Promise.withResolvers();
   const body = Promise.withResolvers();
@@ -221,6 +223,7 @@ test('MCP stages share one deadline and successful requests clean up', async t =
 
  await t.test('success clears timeout and caller listener', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(performance, 'now', () => 0);
   const cleanup = t.mock.method(globalThis, 'clearTimeout');
   const caller = new AbortController();
   let providerSignal;
@@ -278,6 +281,7 @@ test('MCP cancellation wins over synchronous stage completion', async t => {
 
 test('timed-out wallet sync discards partial data and requires manual fallback', async t => {
  t.mock.timers.enable({ apis: ['setTimeout'] });
+ t.mock.method(performance, 'now', () => 0);
  const stalled = Promise.withResolvers();
  const reached = Promise.withResolvers();
  let offersRead = false;
@@ -311,6 +315,239 @@ test('timed-out wallet sync discards partial data and requires manual fallback',
  assert.deepEqual(result.cards, []);
  assert.deepEqual(result.entitlements, []);
  stalled.resolve(mcpJsonResponse({ result: { structuredContent: { cards: [] } } }));
+});
+
+test('same provider offer coalesces incomplete caps and flags conflicting caps', () => {
+ const cards = deduplicateCards([
+  { id: 'card-a', accountId: 'account-a', bank: 'Synthetic Bank', card: 'Synthetic Card' },
+  { id: 'card-b', accountId: 'account-b', bank: 'Synthetic Bank', card: 'Synthetic Card' }
+ ]).cards;
+ const base = {
+  id: 'same-offer', cardId: 'card-a', merchant: 'Synthetic Membership', title: 'Membership Credit',
+  cadence: 'monthly', periodKey: '2026-12', valueCents: 1500, maxTimes: 2, status: 'active'
+ };
+ const freshness = evaluateSourceFreshness({ fetchedAt: NOW_EPOCH, now: fixedNow, authoritative: true });
+ for (const reversed of [false, true]) {
+  const offers = [base, { ...base, capMode: 'per_use' }, { ...base, cardId: 'card-b' }];
+  const deduped = deduplicateOffers(reversed ? offers.reverse() : offers, cards);
+  assert.equal(deduped.entitlements.length, 2);
+  assert.equal(deduped.duplicateCount, 1);
+  const first = deduped.entitlements.find(ent => ent.stableAccountId === 'acct:account-a');
+  assert.equal(first.capMode, 'per_use');
+  assert.deepEqual(first.sourceOfferIds, ['same-offer']);
+  const result = reconcileEntitlements({ cards, entitlements: deduped.entitlements, now: fixedNow, cardPointersFreshness: freshness });
+  assert.equal(result.entitlements.find(ent => ent.stableAccountId === 'acct:account-a').entitlementAmountCents, 3000);
+  assert.equal(result.totals.totalEntitlementCents, 4500);
+
+  const conflicting = [base, { ...base, capMode: 'per_use' }, { ...base, capMode: 'total' }];
+  const conflict = deduplicateOffers(reversed ? conflicting.reverse() : conflicting, cards);
+  assert.equal(conflict.entitlements.length, 1);
+  assert.equal(conflict.duplicateCount, 2);
+  assert.equal(conflict.entitlements[0].capConflict, true);
+  for (const financialEvidence of [[], [{
+   id: 'credit-1', accountId: 'account-a', type: 'statement_credit', status: 'posted',
+   amountCents: 1500, postedAt: '2026-12-03T10:00:00Z'
+  }]]) {
+   const reconciled = reconcileEntitlements({
+    cards, entitlements: conflict.entitlements, now: fixedNow,
+    cardPointersFreshness: freshness, financialFreshness: freshness, financialEvidence
+   });
+   assert.equal(reconciled.entitlements[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+   assert.equal(reconciled.entitlements[0].drift, 'conflicting_cap_terms');
+   assert.equal(reconciled.entitlements[0].remainingAmountCents, 0);
+  }
+ }
+});
+
+test('unknown dispatched writes retain their key after fetch or body interruption', async t => {
+ for (const stage of ['fetch', 'body']) {
+  for (const interruption of ['timeout', 'abort']) {
+   await t.test(`${stage} ${interruption}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    t.mock.method(performance, 'now', () => 0);
+    const stalled = Promise.withResolvers();
+    const reached = Promise.withResolvers();
+    let writeCalls = 0;
+    const mock = makeMockMcpFetch({
+     tools: [{ name: 'synthetic_write' }],
+     writeHandler() {
+      writeCalls++;
+      if (stage === 'fetch') {
+       reached.resolve();
+       return stalled.promise;
+      }
+      return {
+       ok: true, status: 200,
+       json() {
+        reached.resolve();
+        return stalled.promise;
+       }
+      };
+     }
+    });
+    const adapter = createCardPointersMcpAdapter({
+     getAccessToken: () => 'synthetic-token', timeoutMs: 20, now: fixedNow,
+     writeToolName: 'synthetic_write', fetchImpl: mock.fetchImpl
+    });
+    const service = createCardPointersService({
+     enabled: true, allowWrites: true, adapter, now: fixedNow,
+     verifyConsent: () => true, maxWriteReceipts: 1
+    });
+    const request = targetStatus => ({
+     actor: { id: 'synthetic-owner' },
+     entitlement: { entitlementId: 'synthetic-entitlement', stableAccountId: 'acct:synthetic', offerId: 'synthetic-offer' },
+     targetStatus, idempotencyKey: 'same-key',
+     consent: {
+      consentId: 'synthetic-consent', actorId: 'synthetic-owner',
+      entitlementId: 'synthetic-entitlement', stableAccountId: 'acct:synthetic',
+      offerId: 'synthetic-offer', targetStatus, expiresAt: NOW_EPOCH + 300
+     }
+    });
+    const caller = new AbortController();
+    const pending = service.updateRedemption({ ...request('redeemed'), signal: caller.signal });
+    await reached.promise;
+    if (interruption === 'timeout') t.mock.timers.tick(20);
+    else caller.abort();
+    const failed = await pending;
+    assert.equal(failed.outcome, WRITE_OUTCOME.FAILED);
+    assert.equal(failed.outcomeUnknown, true);
+    assert.equal(failed.reason, interruption === 'timeout' ? 'timeout' : 'aborted');
+    const replay = await service.updateRedemption(request('redeemed'));
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.outcomeUnknown, true);
+    assert.equal((await service.updateRedemption(request('active'))).outcome, WRITE_OUTCOME.CONFLICT);
+    assert.equal((await service.updateRedemption({ ...request('redeemed'), idempotencyKey: 'other-key' })).reason, 'receipt_capacity_exceeded');
+    assert.equal(writeCalls, 1);
+
+    const payload = { result: { structuredContent: { receiptId: 'late-receipt' } } };
+    stalled.resolve(stage === 'fetch' ? mcpJsonResponse(payload) : payload);
+    await new Promise(setImmediate);
+    assert.equal((await service.updateRedemption(request('redeemed'))).outcomeUnknown, true);
+    assert.equal(writeCalls, 1);
+   });
+  }
+ }
+});
+
+test('late fetch bodies are cancelled and cancellation failures are reported', async t => {
+ for (const rejects of [false, true]) {
+  await t.test(rejects ? 'cancellation rejects' : 'stream cancelled', async t => {
+   t.mock.timers.enable({ apis: ['setTimeout'] });
+   t.mock.method(performance, 'now', () => 0);
+   const warning = t.mock.method(console, 'warn', () => {});
+   const stalled = Promise.withResolvers();
+   const reached = Promise.withResolvers();
+   let cancellations = 0;
+   const adapter = createCardPointersMcpAdapter({
+    getAccessToken: () => 'synthetic-token', timeoutMs: 20,
+    fetchImpl() {
+     reached.resolve();
+     return stalled.promise;
+    }
+   });
+   const pending = adapter.discoverCapabilities();
+   await reached.promise;
+   t.mock.timers.tick(20);
+   assert.equal((await pending).reason, 'timeout');
+   const body = new ReadableStream({
+    cancel() {
+     cancellations++;
+     if (rejects) throw Error('synthetic cancellation failure');
+    }
+   });
+   stalled.resolve(new Response(body));
+   await new Promise(setImmediate);
+   assert.equal(cancellations, 1);
+   assert.equal(warning.mock.callCount(), rejects ? 1 : 0);
+   if (rejects) assert.deepEqual(warning.mock.calls[0].arguments, ['CardPointers late response body cancellation failed']);
+  });
+ }
+});
+
+test('write uncertainty distinguishes pre-dispatch failures from lost acknowledgements', async t => {
+ for (const failure of ['pre-dispatch', 'invalid-json', 'network']) {
+  await t.test(failure, async () => {
+   let tokenCalls = 0;
+   let writeCalls = 0;
+   const mock = makeMockMcpFetch({
+    tools: [{ name: 'synthetic_write' }],
+    writeHandler() {
+     writeCalls++;
+     if (writeCalls === 1 && failure === 'network') throw Error('synthetic transport failure');
+     if (writeCalls === 1 && failure === 'invalid-json') {
+      return { ok: true, status: 200, json() { throw Error('synthetic unreadable acknowledgement'); } };
+     }
+     return mcpJsonResponse({ result: { structuredContent: { receiptId: 'synthetic-receipt' } } });
+    }
+   });
+   const adapter = createCardPointersMcpAdapter({
+    getAccessToken() {
+     if (++tokenCalls === 3 && failure === 'pre-dispatch') throw Error('synthetic credential failure');
+     return 'synthetic-token';
+    },
+    fetchImpl: mock.fetchImpl, writeToolName: 'synthetic_write', now: fixedNow
+   });
+   const service = createCardPointersService({ enabled: true, allowWrites: true, adapter, now: fixedNow, verifyConsent: () => true });
+   const request = {
+    actor: { id: 'synthetic-owner' },
+    entitlement: { entitlementId: 'synthetic-entitlement', stableAccountId: 'acct:synthetic', offerId: 'synthetic-offer' },
+    idempotencyKey: 'same-key',
+    consent: {
+     consentId: 'synthetic-consent', actorId: 'synthetic-owner',
+     entitlementId: 'synthetic-entitlement', stableAccountId: 'acct:synthetic',
+     offerId: 'synthetic-offer', targetStatus: 'redeemed', expiresAt: NOW_EPOCH + 300
+    }
+   };
+   const first = await service.updateRedemption(request);
+   assert.equal(first.ok, false);
+   assert.equal(first.reason, failure === 'pre-dispatch' ? 'missing_credentials' : failure === 'invalid-json' ? 'invalid_provider_response' : 'network_error');
+   assert.equal(first.outcomeUnknown, failure === 'pre-dispatch' ? undefined : true);
+   const second = await service.updateRedemption(request);
+   assert.equal(second.ok, failure === 'pre-dispatch');
+   assert.equal(writeCalls, 1);
+   if (failure !== 'pre-dispatch') {
+    assert.equal(second.replayed, true);
+    assert.equal(second.outcomeUnknown, true);
+   }
+  });
+ }
+});
+
+test('elapsed deadlines reject synchronous stages before the timer callback', async t => {
+ for (const stage of ['token', 'fetch', 'body']) {
+  for (const elapsed of [9, 10]) {
+   await t.test(`${stage} ${elapsed === 10 ? 'at deadline' : 'before deadline'}`, async t => {
+    let clock = 0;
+    t.mock.method(performance, 'now', () => clock);
+    let fetchCalls = 0;
+    let bodyCalls = 0;
+    const adapter = createCardPointersMcpAdapter({
+     timeoutMs: 10,
+     getAccessToken() {
+      if (stage === 'token') clock = elapsed;
+      return 'synthetic-token';
+     },
+     fetchImpl() {
+      fetchCalls++;
+      if (stage === 'fetch') clock = elapsed;
+      return {
+       ok: true, status: 200,
+       json() {
+        bodyCalls++;
+        if (stage === 'body') clock = elapsed;
+        return { result: { tools: [] } };
+       }
+      };
+     }
+    });
+    const result = await adapter.discoverCapabilities();
+    assert.equal(result.available, elapsed < 10);
+    if (elapsed === 10) assert.equal(result.reason, 'timeout');
+    assert.equal(fetchCalls, stage === 'token' && elapsed === 10 ? 0 : 1);
+    assert.equal(bodyCalls, stage !== 'body' && elapsed === 10 ? 0 : 1);
+   });
+  }
+ }
 });
 
 test('default-off service makes zero adapter or consent calls and stays unmounted from worker', async () => {
