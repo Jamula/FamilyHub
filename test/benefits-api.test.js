@@ -224,3 +224,35 @@ test('a concurrent committed request replays after the first receipt lookup miss
   else { assert.equal(result.replayed, true); assert.equal(result.version, 1); }
  }
 });
+test('preview rejects inconsistent wallet funding and zero statement values as invalid imports', async t => {
+ const {env} = fixture(t);
+ for (const [payload, code] of [
+  [{benefits: [benefit({provider: 'uber', entitlementType: 'wallet_credit', merchant: 'uber'})], evidence: [evidence('wallet_redemption', 1000, {subtotalCents: 1500, cardChargedCents: 600})]}, 'invalid_wallet_evidence'],
+  [{benefits: [benefit({totalValueCents: 0})]}, 'invalid_statement_benefit']
+ ]) {
+  const response = await benefitsAPI(request('/preview', {action: 'import', payload, expectedVersion: 0}), env, OWNER, {now: () => NOW});
+  assert.equal(response.status, 400); assert.equal((await response.json()).code, code);
+ }
+});
+test('preview never issues a review whose compact commit envelope exceeds the body cap', async t => {
+ const {env, db} = fixture(t);
+ const payload = {benefits: Array.from({length: 500}, (_, index) => benefit({id: `ben-${index}`, accountIdentity: `acct-${index}`, cardLabel: 'Synthetic card'.padEnd(160, 'c'), title: 'Synthetic grant'.padEnd(70, 't')}))};
+ const previewBody = {action: 'import', payload, expectedVersion: 0};
+ const targetBytes = 262100;
+ let size = Buffer.byteLength(JSON.stringify(previewBody));
+ for (const b of payload.benefits) {
+  const padding = Math.min(90, targetBytes - size);
+  if (padding <= 0) break;
+  b.title += 'x'.repeat(padding); size += padding;
+ }
+ assert.equal(size, targetBytes);
+ const response = await benefitsAPI(request('/preview', previewBody), env, OWNER, {now: () => NOW});
+ assert.equal(response.status, 413); assert.equal((await response.json()).code, 'payload_too_large');
+ assert.equal(db.prepare('SELECT count(*) AS n FROM benefits_state').get().n, 0);
+ for (const b of payload.benefits.slice(0, 10)) b.title = b.title.slice(0, -50);
+ const {data} = await preview(env, 'import', payload);
+ const envelope = {reviewToken: data.reviewToken, payload, requestId: crypto.randomUUID(), confirmExactAction: true};
+ const commitBytes = Buffer.byteLength(JSON.stringify(envelope));
+ assert.ok(commitBytes <= 262144 && commitBytes > 261000);
+ assert.equal((await benefitsAPI(request('/commit', envelope), env, OWNER, {now: () => NOW})).status, 200);
+});

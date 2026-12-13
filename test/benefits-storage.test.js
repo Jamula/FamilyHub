@@ -1,10 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
+import {readFileSync} from 'node:fs';
 import {emptyState} from '../src/benefits/composition.js';
 import {createBenefitsStore} from '../src/benefits/storage.js';
 import {fixture, wrapDatabase, OWNER} from './benefits-fixtures.js';
 
+test('additive migration resumes partial application and is repeatable without replacing existing state', t => {
+ const {db} = fixture(t);
+ db.exec("INSERT INTO benefits_state(owner_id,version,ciphertext) VALUES('synthetic-owner',3,'synthetic-ciphertext'); DROP TABLE benefits_requests; DROP TABLE benefits_notices;");
+ const migration = readFileSync(new URL('../migrations/0010_benefits.sql', import.meta.url), 'utf8');
+ db.exec(migration); db.exec(migration);
+ assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'benefits_%' ORDER BY name").all().map(row => row.name), ['benefits_notices', 'benefits_requests', 'benefits_state']);
+ assert.equal(db.prepare('SELECT version FROM benefits_state').get().version, 3);
+ assert.equal(db.prepare('SELECT ciphertext FROM benefits_state').get().ciphertext, 'synthetic-ciphertext');
+});
 test('private state and request receipts are encrypted, owner/version bound, and survive another connection', async t => {
  const {db, connect, env, store} = fixture(t);
  assert.equal((await store.load(OWNER.id)).version, 0);

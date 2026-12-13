@@ -116,3 +116,47 @@ test('stale manual promo observations preserve historical forfeiture and fresh a
  assert.equal(item.status, 'verified_redeemed'); assert.equal(item.sourceFreshness.state, 'fresh');
  assert.equal(item.sourceFreshness.observedAt, new Date(NOW).toISOString());
 });
+test('early-expiry credits cannot exceed eligible net charges or reuse prior allocations', async () => {
+ const b = benefit({expiresAt: '2026-12-15T00:00:00Z'});
+ for (const linked of [true, false]) {
+  for (const [charge, refund, expected] of [[100, 0, 0], [1500, 1000, 0], [1500, 0, 1500]]) {
+   const entries = [
+    evidence('posted_charge', charge, {occurredAt: '2026-12-10T00:00:00Z'}),
+    evidence('posted_credit', 1500, {occurredAt: '2026-12-16T00:00:00Z', ...(linked ? {linkedChargeId: 'ref-posted_charge'} : {})}),
+    ...(refund ? [evidence('refund', refund, {occurredAt: '2026-12-20T00:00:00Z', linkedChargeId: 'ref-posted_charge'})] : [])
+   ];
+   const item = (await composeBenefits(state([b], entries), OWNER, NOW)).items[0];
+   assert.equal(item.redeemedValueCents, expected, `charge=${charge}, refund=${refund}, linked=${linked}`);
+   assert.equal(item.status, expected === 1500 ? 'verified_redeemed' : 'unverified');
+   assert.ok(item.pendingValueCents <= charge - refund);
+  }
+ }
+ const item = (await composeBenefits(state([b], [
+  evidence('posted_charge', 1000, {occurredAt: '2026-12-10T00:00:00Z'}),
+  evidence('posted_credit', 1000, {referenceId: 'first-credit', occurredAt: '2026-12-12T00:00:00Z'}),
+  evidence('posted_credit', 500, {referenceId: 'second-credit', occurredAt: '2026-12-16T00:00:00Z'})
+ ]), OWNER, NOW)).items[0];
+ assert.equal(item.redeemedValueCents, 1000); assert.equal(item.status, 'unverified');
+ assert.equal(item.pendingValueCents, 0);
+});
+test('DoorDash accepts the full public title limit without truncating the dashboard title', async () => {
+ const title = 'Synthetic promotion '.padEnd(160, 'x');
+ const b = benefit({title, provider: 'doordash', merchant: 'doordash', category: 'non_restaurant', entitlementType: 'promo_credit', totalValueCents: 2000, perOrderCapCents: 1000, maxRedemptions: 2});
+ const s = state([b], [evidence('promo_redemption', 650, {subtotalCents: 650, cardChargedCents: 0})]);
+ const item = (await composeBenefits(s, OWNER, NOW)).items[0];
+ assert.equal(item.title, title); assert.equal(item.redeemedValueCents, 650); assert.equal(item.unutilizedValueCents, 350);
+});
+test('unverified manual confirmation preserves independently recorded promotion forfeiture', async () => {
+ const b = benefit({provider: 'doordash', merchant: 'doordash', category: 'non_restaurant', entitlementType: 'promo_credit', totalValueCents: 2000, perOrderCapCents: 1000, maxRedemptions: 2});
+ const s = applyConfirmation(state([b], [evidence('promo_redemption', 650, {subtotalCents: 650, cardChargedCents: 0})]), {benefitId: b.id, status: 'unverified', redeemedCents: 650, observedAt: new Date(NOW).toISOString()}, NOW);
+ const item = (await composeBenefits(s, OWNER, NOW)).items[0];
+ assert.equal(item.status, 'unverified'); assert.equal(item.remainingValueCents, null);
+ assert.equal(item.redeemedValueCents, 650); assert.equal(item.unutilizedValueCents, 350);
+});
+test('invalid statement definitions are rejected before producing non-finite reconciliation fields', async () => {
+ for (const entitlementType of ['statement_credit', 'membership_credit']) {
+  assert.throws(() => normalizeImport({benefits: [benefit({entitlementType, totalValueCents: 0})]}, NOW), /invalid_statement_benefit/);
+  const s = state([benefit({entitlementType})]); s.dataset.benefits[0].totalValueCents = 0;
+  await assert.rejects(composeBenefits(s, OWNER, NOW), /invalid_statement_benefit/);
+ }
+});

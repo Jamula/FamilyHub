@@ -38,7 +38,9 @@ Statement/membership records reuse financial reconciliation. Lyft receipt
 interpretation, Uber funding classification and DoorDash promo-unit accounting
 reuse existing domain helpers. An explicit statement expiry before calendar
 cycle end excludes later charges; later credits must have an eligible earlier
-charge. Historical redeemed and forfeited promo value survives freshness expiry,
+charge. Credit attribution is bounded by eligible reconciled net charges and
+prior allocations; an unsupported credit remains unverified. Historical redeemed
+and forfeited promo value survives freshness expiry and an unknown manual remainder,
 while uncertain remaining balances become unknown.
 For DoorDash, a smaller discounted order consumes
 one unit and forfeits its unused cap: a $6.50 redemption of a $10 unit records
@@ -76,7 +78,7 @@ promotion terms, currencies and entitlement mechanisms stay separate.
 | `merchant`, `category` | Trimmed text, at most 80 characters; case-folded; category defaults to `general` |
 | `provider` | `manual` (default), `cardpointers`, `uber`, `lyft`, `doordash`; labels only |
 | `entitlementType` | `statement_credit`, `membership_credit`, `wallet_credit`, `promo_credit`, `wallet_cash` |
-| `totalValueCents`, `currency` | Integer 0-100000000 and explicit uppercase three-letter code |
+| `totalValueCents`, `currency` | Integer 0-100000000 (positive for statement/membership credits) and explicit uppercase three-letter code |
 | `cycleStart`, `cycleEnd` | Strict UTC ISO instants with seconds, optional milliseconds; half-open window |
 | `expiresAt` | Defaults to cycle end; must fall after start and at/before end; null only for cash |
 | `cadence` | `monthly` (default) or `annual`; statement/membership windows must match |
@@ -96,6 +98,9 @@ Timestamps cannot be future-dated; tracker observations cannot precede the targe
 cycle. Wallet/promo records require subtotal and card
 amount, occur within the benefit's expiry window, and cannot target statement
 mechanisms. Financial records cannot target wallet/promo mechanisms.
+Inconsistent Uber funding splits are invalid input, not service outages.
+The full 160-character title is preserved; DoorDash's internal label uses its
+existing shorter limit without shortening the dashboard title.
 Identical references collapse; conflicting reuse, including reassignment to a
 different benefit, rejects the batch. Remove superseded same-reference entries
 when correcting a complete snapshot.
@@ -148,6 +153,9 @@ The browser timestamps confirmations from the server view clock plus monotonic
 elapsed time rather than the device wall clock; future-dated records remain
 rejected by the API. A normal expired review discards only that review and keeps
 the authenticated draft available for another preview.
+Preview also checks the UTF-8 size of the compact commit envelope, including the
+actual token, a full UUID and exact-consent flag. Reduce the import if that
+envelope exceeds 256 KiB; a successful preview must be small enough to save.
 
 Commit binds actor, action, exact payload digest, expiry and expected version.
 Use one UUID request ID per reviewed action and retain it across ambiguous retries.
@@ -159,6 +167,8 @@ errors; never assume a failed response proves no write occurred.
 
 Migration `0010_benefits.sql` creates separate owner-scoped state, request receipts
 and notices, with atomic version-conditional writes and durable deduplication.
+Table creation is repeatable and can complete a partial additive application
+without replacing existing state. This does not authorize applying it remotely.
 State/preferences/confirmations and request receipts use existing AES-GCM vault
 primitives (`GOOGLE_VAULT_KEY`) with distinct owner/version/request associated data.
 This reuses encryption configuration, **not Google account access**. Owner IDs,
@@ -187,8 +197,13 @@ The browser verifies identity before and after financial requests, discards late
 responses after identity changes, clears sensitive UI/inputs when hidden, and
 uses text rendering rather than HTML injection. It uses no browser persistence,
 financial URL parameters, diagnostic capture or feedback integration.
-Hidden tabs cannot be re-opened by late commit/acknowledgment refreshes. Private
-notice planning also runs after a shared scheduling failure, while preserving
+Hidden tabs cannot be re-opened by late commit/acknowledgment refreshes.
+JSON parsing failures display a fixed message, never excerpts of the import.
+Hiding clears errors and private inputs while restoring non-sensitive HTML form
+defaults; locked pages ignore subsequent visibility events. Repeated confirmation
+controls include the benefit title and card label in their accessible names
+without changing visible labels or moving keyboard focus.
+Private notice planning also runs after a shared scheduling failure, while preserving
 the original shared-job error rather than silently swallowing it.
 
 ## Verification and rollout boundary
@@ -258,12 +273,26 @@ and observation freshness, secret-derived notice IDs, identity auditing and
 independent private scheduling. The basic manual-form layout is unchanged;
 conditional minimum-spend terms remain supported through reviewed JSON import.
 
-The corrected benefits selection passes **161 tests with no skips**, including
-local workerd/D1 and independent-thread concurrency. Selected source measures
+The first corrected benefits selection passed **161 tests with no skips**, including
+local workerd/D1 and independent-thread concurrency. Selected source measured
 **98.98% lines, 93.79% branches and 97.68% functions**; the unchanged CardPointers
 branch gap remains. The dry-run build passed. The local pinned CI invocation
 still encounters the existing Windows bare-npm launch failure; these local
 results do not override current-head required checks on GitHub.
+
+The second review correction adds eleven regression tests for net-charge credit
+allocation, repeatable additive migration, accessible control names, private JSON
+errors, hidden-page defaults/locking, exact commit-envelope size, full-length
+promo titles, invalid funding/definitions, evidence-derived forfeiture and
+exclusive month-end boundaries. These reproduced failures before their fixes.
+The approved form and keyboard-focus behavior are preserved.
+
+The complete benefits selection now passes **172 tests with zero skips**,
+including local workerd/D1 and independent-thread concurrency. Selected source
+measures **98.98% lines, 93.86% branches and 97.55% functions**.
+The dry-run build passed; local canonical `npm run ci` passed syntax checks but
+again failed at the existing Windows `spawnSync npm ENOENT` launcher.
+The existing CardPointers branch-coverage limitation remains unchanged.
 
 No live provider discovery, credentials, subscription, deployment, remote
 migration or additional spending is authorized by this implementation.

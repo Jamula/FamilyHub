@@ -89,12 +89,13 @@ export function normalizeImport(raw, nowMs = Date.now()) {
   if (result.cycleEnd <= result.cycleStart || (result.expiresAt !== null && (result.expiresAt <= result.cycleStart || result.expiresAt > result.cycleEnd))) throw new BenefitsError('invalid_cycle');
   if ((result.expiresAt === null) !== (result.entitlementType === 'wallet_cash')) throw new BenefitsError('invalid_expiry');
   if (['statement_credit', 'membership_credit'].includes(result.entitlementType)) {
+   if (result.totalValueCents === 0) throw new BenefitsError('invalid_statement_benefit');
    const window = resolveBenefitWindow(result, Date.parse(result.cycleStart));
    if (!window || window.start !== result.cycleStart || window.end !== result.cycleEnd) throw new BenefitsError('unsupported_statement_window');
   }
   if (result.provider === 'doordash' && result.entitlementType === 'promo_credit') {
    if (!['restaurant', 'non_restaurant'].includes(result.category) || !result.perOrderCapCents || result.totalValueCents !== result.perOrderCapCents * result.maxRedemptions) throw new BenefitsError('invalid_promo_units');
-   normalizeDoorDashEntitlement({id, accountId: result.accountIdentity, category: result.category, label: result.title, startsAt: result.cycleStart, expiresAt: result.expiresAt, perOrderLimitCents: result.perOrderCapCents, maxRedemptions: result.maxRedemptions});
+   normalizeDoorDashEntitlement({id, accountId: result.accountIdentity, category: result.category, label: result.title.slice(0, 120), startsAt: result.cycleStart, expiresAt: result.expiresAt, perOrderLimitCents: result.perOrderCapCents, maxRedemptions: result.maxRedemptions});
   }
   return result;
  });
@@ -113,7 +114,10 @@ export function normalizeImport(raw, nowMs = Date.now()) {
   if (e.linkedChargeId !== undefined) value.linkedChargeId = identifier(e.linkedChargeId);
   const wallet = ['wallet_redemption', 'promo_redemption'].includes(value.kind);
   if (wallet && (['statement_credit', 'membership_credit'].includes(benefit.entitlementType) || value.occurredAt < benefit.cycleStart || value.occurredAt >= benefit.expiresAt || value.subtotalCents === undefined || value.cardChargedCents === undefined || value.amountCents > value.subtotalCents)) throw new BenefitsError('invalid_wallet_evidence');
-  if (wallet && benefit.provider === 'uber') classifyOrderFunding({totalCents: value.subtotalCents, uberCashCents: value.amountCents, cardChargedCents: value.cardChargedCents, promoCents: 0});
+  if (wallet && benefit.provider === 'uber') {
+   try { classifyOrderFunding({totalCents: value.subtotalCents, uberCashCents: value.amountCents, cardChargedCents: value.cardChargedCents, promoCents: 0}); }
+   catch { throw new BenefitsError('invalid_wallet_evidence'); }
+  }
   if (['posted_charge', 'posted_credit', 'pending_charge', 'refund'].includes(value.kind) && !['statement_credit', 'membership_credit'].includes(benefit.entitlementType)) throw new BenefitsError('wrong_evidence_mechanism');
   const prior = seen.get(value.referenceId);
   if (prior) {
@@ -171,7 +175,8 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
   if (['statement_credit', 'membership_credit'].includes(b.entitlementType)) {
    const engine = createBenefitsReconciliationEngine({enabled: true, authorize: async principal => principal.id === actor.id && principal.role === 'owner', now: () => nowMs});
    let financial = evidence.filter(e => ['posted_charge', 'posted_credit', 'pending_charge', 'refund'].includes(e.kind));
-   if (b.expiresAt < b.cycleEnd) {
+   const earlyExpiry = b.expiresAt < b.cycleEnd;
+   if (earlyExpiry) {
     const qualifyingCharges = financial.filter(e => e.kind === 'posted_charge' && e.occurredAt >= b.cycleStart && e.occurredAt < b.expiresAt);
     financial = financial.filter(e => {
      if (['posted_charge', 'pending_charge'].includes(e.kind)) return e.occurredAt < b.expiresAt;
@@ -185,11 +190,29 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
     postedAt: e.occurredAt, authorizedAt: e.occurredAt, ...(e.linkedChargeId ? {linkedChargeId: e.linkedChargeId} : {})
    }));
    const result = await engine.reconcile({benefits: [{id: b.id, accountId: b.accountIdentity, name: b.title, cadence: b.cadence, entitlementCents: b.totalValueCents, merchants: [b.merchant], creditDescriptors: [b.merchant], allowsWalletFunding: false}], transactions, windowDate: b.cycleStart}, {principal: actor});
-   if (!result.ok || result.results[0]?.status === 'invalid') throw new BenefitsError('reconciliation_failed', 503);
+   if (!result.ok) throw new BenefitsError('reconciliation_failed', 503);
    const match = result.results[0];
+   if (match?.entitlementCents !== b.totalValueCents || !Number.isSafeInteger(match.unreimbursedChargeCents)) throw new BenefitsError('invalid_statement_benefit');
    redeemed = match.verifiedRedeemedCents;
    pending = match.unreimbursedChargeCents + match.evidence.pendingTransactions.reduce((sum, e) => sum + e.amountCents, 0);
    reason = match.reason;
+   if (earlyExpiry) {
+    // Reuse reconciled net charges, including refunds, without reusing their credit capacity.
+    const charges = match.evidence.postedCharges.map(c => ({...c, availableCents: c.netAmountCents}));
+    redeemed = 0;
+    for (const credit of match.evidence.postedCredits) {
+     const eligible = charges.filter(c => c.postedAt <= credit.postedAt && (!credit.linkedChargeId || c.id === credit.linkedChargeId));
+     if (credit.allocatedCents > eligible.reduce((sum, c) => sum + c.availableCents, 0)) continue;
+     let unallocated = credit.allocatedCents;
+     for (const charge of eligible) {
+      const applied = Math.min(charge.availableCents, unallocated);
+      charge.availableCents -= applied; unallocated -= applied;
+     }
+     redeemed += credit.allocatedCents;
+    }
+    if (redeemed < match.verifiedRedeemedCents) reason = 'Credit exceeds eligible net charges; review unverified evidence';
+    pending = Math.max(0, Math.min(b.totalValueCents, charges.reduce((sum, c) => sum + c.netAmountCents, 0)) - redeemed) + match.evidence.pendingTransactions.reduce((sum, e) => sum + e.amountCents, 0);
+   }
    if (redeemed >= b.totalValueCents && b.totalValueCents > 0) { status = 'verified_redeemed'; remaining = 0; }
   } else {
    const redemptions = evidence.filter(e => ['wallet_redemption', 'promo_redemption'].includes(e.kind));
@@ -208,7 +231,7 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
       async putManualEntryIfAbsent() { throw Error('Read-only composition'); }
      }
     });
-    const result = await adapter.syncAndReconcile(actor, {entitlements: [{id: b.id, accountId: b.accountIdentity, category: b.category, label: b.title, startsAt: b.cycleStart, expiresAt: b.expiresAt, perOrderLimitCents: b.perOrderCapCents, maxRedemptions: b.maxRedemptions}]});
+    const result = await adapter.syncAndReconcile(actor, {entitlements: [{id: b.id, accountId: b.accountIdentity, category: b.category, label: b.title.slice(0, 120), startsAt: b.cycleStart, expiresAt: b.expiresAt, perOrderLimitCents: b.perOrderCapCents, maxRedemptions: b.maxRedemptions}]});
     if (!result.ok) throw new BenefitsError('reconciliation_failed', 503);
     const promo = result.entitlements[0];
     redeemed = promo.redeemedValueCents;
@@ -226,7 +249,7 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
   const newestActivity = Math.max(0, ...evidence.filter(e => !e.kind.startsWith('tracker_')).map(e => Date.parse(e.occurredAt)));
   if (confirmation && Date.parse(confirmation.observedAt) >= newestActivity) {
    redeemed = confirmation.redeemedCents;
-   unutilizedValueCents = confirmation.remainingCents === null ? 0 : b.totalValueCents - redeemed - confirmation.remainingCents;
+   if (confirmation.remainingCents !== null) unutilizedValueCents = b.totalValueCents - redeemed - confirmation.remainingCents;
    if (confirmation.status === 'verified_redeemed' || nowMs - Date.parse(confirmation.observedAt) <= DAY) {
     status = confirmation.status;
     remaining = confirmation.remainingCents;
