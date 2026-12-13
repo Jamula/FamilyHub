@@ -1,6 +1,6 @@
 # Uber & Uber Eats Benefits Reconciliation
 
-Status: **Planned / Unmounted adapter (`enabled: false` by default)**  
+Status: **Implemented adapter / Unmounted (`enabled: false` by default); live access unverified**
 Parent epic: [#106](https://github.com/Jamula/FamilyHub/issues/106) · Issue: [#108](https://github.com/Jamula/FamilyHub/issues/108)
 
 This document records the official Uber and Uber Eats authorization and API boundaries for personal credit card benefits tracking, and describes the unmounted `src/benefits/uber.js` adapter.
@@ -13,15 +13,28 @@ Family Hub permits **only official, documented, user-consented APIs** with least
 
 | Capability | Official Consumer API Status | Findings & Limitations |
 |---|---|---|
-| **Uber Cash wallet balance** | **Unsupported** | No public consumer OAuth endpoint exposes a personal Uber Cash balance or wallet ledger. Uber Pay / Wallet APIs are partner payment-provider funding surfaces, not consumer read APIs. |
-| **Expiring card-linked credit grants** (e.g., monthly card Uber Cash) | **Unsupported** | No public consumer endpoint exposes credit grant amounts, card source slots, or expiration timestamps. |
-| **Uber Eats personal order history** | **Unsupported** | Uber Eats APIs (Marketplace, Orders, Menus, Stores) are strictly merchant/restaurant/retail partner surfaces requiring written partner approval. No consumer order-history API exists. |
-| **Uber One membership credits & billing status** | **Unsupported** | No public consumer endpoint exposes Uber One subscription status, renewal dates, or card reimbursement eligibility. |
-| **Uber Rides trip history** | **Limited** (`history` scope, legacy v1.2) | `GET /v1.2/history` returns basic trip metadata (timestamps, city, product ID) without payment-method splits or Uber Cash debits. `GET /v1.2/requests/{request_id}/receipt` is restricted to trips originated by the calling app; Uber explicitly prohibits aggregating receipts across all trips. |
+| **Uber Cash wallet balance** | **Unsupported in this integration** | The investigated public consumer documentation does not establish an authorized personal Uber Cash balance or wallet-ledger read capability. Do not treat other payment or partner surfaces as consumer read access. |
+| **Expiring card-linked credit grants** (e.g., monthly card Uber Cash) | **Unsupported in this integration** | The investigated public consumer documentation does not establish read access to credit grant amounts, card source slots, or expiration timestamps. |
+| **Uber Eats personal order history** | **Unsupported in this integration** | Official Eats Marketplace APIs manage partner stores, menus and orders; access may require written approval. This does not establish personal consumer order-history access. |
+| **Uber One membership credits & billing status** | **Unsupported in this integration** | The investigated public consumer documentation does not establish read access to Uber One subscription status, renewal dates, or card reimbursement eligibility. |
+| **Uber Rides trip history** | **Limited documentation; live access unverified** (`history` scope, legacy v1.2) | Official scopes describe historical trip times, product type and city information, not wallet funding splits. The API overview references history, but its endpoint reference currently redirects to general ride-request documentation. `request_receipt` is privileged, restricted to app-originated rides, and explicitly prohibits aggregating receipt information. Receipt-reference URLs currently return 404; no receipt or history endpoint was called. |
 | **Uber for Business Receipts API** | **Excluded** | `/business/trips/{trip_id}/receipt` and `/business/orders/{order_id}/receipt` cover organization/company profiles only; personal rides and personal Eats orders are excluded. |
-| **Authorized email receipts** | **Supported fallback** | Owner-authorized email receipts (supplied by an explicitly consented upstream mail connector) contain Uber/Uber Eats totals, Uber Cash applied, card amount charged (including `$0.00` card charge on fully wallet-funded orders), and Uber One renewals. |
+| **Authorized email receipts** | **Supported adapter fallback; connector not activated** | Owner-authorized, normalized receipts supplied by an explicitly consented upstream connector can provide totals and funding evidence when present. Do not assume every receipt includes an Uber Cash/card split, a `$0.00` card-charge field, or membership evidence. Missing funding evidence must remain unverified. |
 | **Posted financial transactions & statement credits** | **Supported fallback** | Supplied by the financial reconciliation layer ([#111](https://github.com/Jamula/FamilyHub/issues/111)). Matches card-issuer statement credits and posted card charges, but **cannot observe fully wallet-funded Uber Cash redemptions**. |
 | **Manual balance confirmation** | **Supported fallback** | Explicit owner-confirmed snapshot of current Uber Cash balance, expiring credit balance, expiry timestamp, and optional per-entitlement confirmation, with bounded freshness decay. |
+
+### Official evidence and availability limits
+
+Public documentation checked on 2026-12-12:
+
+- [Riders API overview](https://developer.uber.com/docs/riders/references/api) describes OAuth and references legacy history and receipt interfaces.
+- [OAuth scopes and restrictions](https://developer.uber.com/docs/riders/guides/scopes) defines `history`, `history_lite`, and privileged `request_receipt`; receipt aggregation is explicitly disallowed.
+- [Eats Marketplace introduction](https://developer.uber.com/docs/eats/introduction) describes partner store/menu/order management and possible written approval, not personal account history.
+- The [v1.2 history reference](https://developer.uber.com/docs/riders/references/api/v1.2/history-get) redirected to the general ride-request introduction. The [v1 receipt reference](https://developer.uber.com/docs/riders/references/api/v1/requests-request_id-receipt-get) and [investigated v1.2 receipt reference](https://developer.uber.com/docs/riders/references/api/v1.2/requests-request_id-receipt-get) returned 404.
+
+These findings do not prove universal API absence or endpoint retirement, and do not verify this application's entitlement, consumer coverage, or production access. Unsupported capabilities remain unsupported unless an official, permitted, least-privilege read path is separately established. Do not request ride-booking scopes to work around receipt restrictions.
+
+The injected `accountClient` contract accepts `getWalletSnapshot`, `getOrderHistory`, and `getMembershipStatus` for isolated adapter tests or a future reviewed integration. `inspectCapabilities().directApiConfigured` means at least one of those methods is configured (including a membership-only client); inspection never invokes providers and is **not** evidence of API support. Static consumer capability classifications stay unchanged. `reconcile()` evaluates each injected response independently, including explicit unsupported responses and failures. Synthetic `supported: true` responses test reconciliation, not live Uber availability.
 
 ---
 
@@ -76,4 +89,5 @@ Before any future activation:
 - Keep all benefit reconciliation strictly **owner-only** behind verified Cloudflare Access / host authorization (`benefits:uber:read`, `benefits:uber:manual_confirm`).
 - Never store Uber passwords, session cookies, card numbers, raw receipt bodies, or personal financial records in public source, logs, or telemetry.
 - Require explicit owner consent (`confirmManualBalance: true`) for recording manual balance confirmations, with idempotency keys (`confirmationId`) to prevent duplicate writes on retry.
+- The adapter's retry/conflict cache is in memory only. A future storage implementation must enforce owner-scoped idempotency durably across instances and restarts; mocked concurrency tests do not establish durable storage behavior.
 - Provision reviewed owner-only D1 storage and wire approved upstream connectors ([#111](https://github.com/Jamula/FamilyHub/issues/111), [#112](https://github.com/Jamula/FamilyHub/issues/112)) under a separate, explicitly approved rollout.
