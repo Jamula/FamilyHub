@@ -105,6 +105,10 @@ The factory's future provider adapter must not receive production data or creden
 
 ## Repository map
 
+For scheduled reminders, shared AI quotas and Google reconnect recovery, see
+[background reliability and acceptance](docs/BACKGROUND-RELIABILITY.md). Synthetic
+tests do not establish unattended production delivery or long-term OAuth renewal.
+
 | Path | Responsibility |
 | --- | --- |
 | `AGENTS.md` | Authorization, privacy, testing and operational rules for agents |

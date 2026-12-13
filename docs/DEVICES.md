@@ -25,3 +25,8 @@ On iPhone/iPad the Hub UI directs users to the installed Home Screen app. If a b
 `test/device-client.test.js` uses simulated device APIs and a mocked server for permission denial, unsupported browsers, consent order, subscription lifecycle, explicit test alerts, location rounding/selection and shared-device rejection. `test/push-boundaries.test.js` uses disposable SQLite and mocked push providers for encrypted endpoints, wrong-owner access, device caps, concurrent scheduler delivery, child isolation, service failures and retired endpoints.
 
 No actual device subscription, push request, location acquisition or provider message occurs in these tests. Live family-device acceptance remains open in issue #7 until independently observed or explicitly recorded as user-reported.
+
+For the scheduler's at-most-once push attempts, failure recovery and the separate
+unattended reminder acceptance procedure in issue #9, see
+[background reliability](BACKGROUND-RELIABILITY.md). A provider-accepted push is
+not proof that a device displayed it.
