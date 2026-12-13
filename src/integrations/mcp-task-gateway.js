@@ -16,7 +16,7 @@ const schema=properties=>({type:'object',properties,required:Object.keys(propert
 const textSchema=maxLength=>({type:'string',minLength:1,maxLength,pattern:'\\S'});
 const proposalSchema=schema({
  summary:textSchema(1000),
- sourceReferences:{type:'array',minItems:1,maxItems:5,items:schema({url:{type:'string',minLength:1,maxLength:1000,pattern:'^https://',format:'uri'},title:textSchema(140)})},
+ sourceReferences:{type:'array',minItems:1,maxItems:5,items:schema({url:{type:'string',minLength:1,maxLength:1000,pattern:'^https://'},title:textSchema(140)})},
  uncertainties:{type:'array',maxItems:5,items:textSchema(200)}
 });
 const text=(value,max)=>typeof value==='string'&&[...value].length<=max&&value.trim().length>0;

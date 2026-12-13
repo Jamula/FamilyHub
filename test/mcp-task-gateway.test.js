@@ -78,6 +78,18 @@ test('non-BMP text matches schema code-point limits without bypassing field boun
   }
  }
 });
+test('discovery does not impose an RFC URI format on accepted WHATWG source URLs',async()=>{
+ const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child');
+ const list=await (await f.gateway.handle(makeRequest(signed,'tools/list'))).json();
+ const tool=list.result.tools.find(t=>t.name==='task_propose');
+ assert.equal(Object.hasOwn(tool.inputSchema.properties.result.properties.sourceReferences.items.properties.url,'format'),false);
+ for(const url of ['https://public.example/\u{1f333}','https://public.example/%ZZ']){
+  const args=proposal();args.result.sourceReferences[0].url=url;
+  const response=await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',args));
+  assert.equal(response.status,200);
+  assert.equal(f.calls.at(-1).args.result.sourceReferences[0].url,url);
+ }
+});
 test('invalid sourced results and legacy choices are rejected before backend dispatch',async()=>{
  const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child'),valid=proposal().result;
  const results=[

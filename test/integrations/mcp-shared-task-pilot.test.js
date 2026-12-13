@@ -29,7 +29,7 @@ function open(path){
 }
 // Shared by the request backend and independent SQLite worker connections.
 // No asynchronous operation may run between BEGIN and COMMIT/ROLLBACK.
-function persistProposal(db,member,args,{failAfterWrite=false,failAfterReceipt=false}={}){
+function persistProposal(db,member,args,{failAfterWrite=false,failAfterReceipt=false,afterWrite}={}){
  db.exec('BEGIN IMMEDIATE');
  try{
   const task=db.prepare('SELECT * FROM tasks WHERE id=?').get(args.taskId);
@@ -50,6 +50,7 @@ function persistProposal(db,member,args,{failAfterWrite=false,failAfterReceipt=f
   const updated=db.prepare('UPDATE tasks SET version=version+1,proposal=? WHERE id=? AND version=?')
    .run(JSON.stringify(receipt),task.id,args.expectedVersion);
   if(updated.changes!==1)throw Error('Synthetic concurrent update');
+  afterWrite?.();
   if(failAfterWrite)throw Error('Sensitive synthetic storage diagnostics after update');
   db.prepare('INSERT INTO receipts VALUES(?,?,?,?,?,?)').run(...key,canonical,JSON.stringify(receipt));
   if(failAfterReceipt)throw Error('Sensitive synthetic storage diagnostics after receipt');
@@ -277,39 +278,62 @@ test('competing authenticated requests yield one draft and one stale version wit
 test('independent SQLite worker connections atomically serialize competing writes and duplicate retries',{timeout:15000},async t=>{
  for(const duplicate of [false,true]){
   await t.test(duplicate?'same-key retries':'competing versions',async t=>{
-   const f=await fixture(t),signal=new SharedArrayBuffer(4),gate=new Int32Array(signal);
-   const workers=[];
-   t.after(async()=>{await Promise.all(workers.map(worker=>worker.terminate()));});
-   const starts=Array.from({length:2},(_,i)=>{
+   const signal=new SharedArrayBuffer(12),gate=new Int32Array(signal),workers=[];
+   t.after(async()=>{
+    Atomics.store(gate,1,1);Atomics.notify(gate,1);
+    Atomics.store(gate,2,1);Atomics.notify(gate,2);
+    await Promise.all(workers.map(worker=>worker.terminate()));
+   });
+   const f=await fixture(t);let blocked=false;
+   // Only an observed SQLITE_BUSY releases the first writer's open transaction.
+   const results=await Promise.all(Array.from({length:2},(_,i)=>{
     const worker=new Worker(`
      const {workerData,parentPort}=require('node:worker_threads');
      const {DatabaseSync}=require('node:sqlite');
      const persistProposal=${persistProposal.toString()};
-     const db=new DatabaseSync(workerData.path);db.exec('PRAGMA busy_timeout=5000');
-     parentPort.postMessage({ready:true});Atomics.wait(new Int32Array(workerData.signal),0,0);
-     try{parentPort.postMessage({result:persistProposal(db,workerData.member,workerData.args)});}
+     const db=new DatabaseSync(workerData.path),gate=new Int32Array(workerData.signal);
+     db.exec('PRAGMA busy_timeout=0');
+     try{
+      let result;
+      if(workerData.index===0){
+       result=persistProposal(db,workerData.member,workerData.args,{afterWrite(){
+        Atomics.store(gate,0,1);Atomics.notify(gate,0);
+        Atomics.wait(gate,1,0);
+       }});
+       Atomics.store(gate,2,1);Atomics.notify(gate,2);
+      }else{
+       Atomics.wait(gate,0,0);
+       let busy=false;
+       try{persistProposal(db,workerData.member,workerData.args);}
+       catch(error){if(error.errcode!==5)throw error;busy=true;}
+       if(!busy)throw Error('Second writer was not blocked by the open transaction');
+       parentPort.postMessage({blocked:true});
+       Atomics.wait(gate,2,0);
+       result=persistProposal(db,workerData.member,workerData.args);
+      }
+      parentPort.postMessage({result});
+     }
      finally{db.close();}
-    `,{eval:true,workerData:{path:f.path,signal,
+    `,{eval:true,workerData:{path:f.path,signal,index:i,
      member:{id:'fictional-child-a',role:'child',clientId:'client-one'},
      args:proposed(duplicate?'same-key':`request-${i}`)}});
     workers.push(worker);
-    let ready;
-    const started=new Promise(resolve=>{ready=resolve;});
-    const result=new Promise((resolve,reject)=>{
+    return new Promise((resolve,reject)=>{
      let value;
-     worker.on('message',message=>{if(message.ready)ready();else value=message.result;});
-     worker.on('error',error=>{ready();reject(error);});
+     worker.on('message',message=>{
+      if(message.blocked){
+       blocked=true;
+       Atomics.store(gate,1,1);Atomics.notify(gate,1);
+      }else value=message.result;
+     });
+     worker.on('error',reject);
      worker.on('exit',code=>{
-      ready();
       if(code!==0||!value)reject(Error(`Synthetic worker exited ${code} without a successful response`));
       else resolve(value);
      });
     });
-    return {started,result};
-   });
-   await Promise.all(starts.map(s=>s.started));
-   Atomics.store(gate,0,1);Atomics.notify(gate,0);
-   const results=await Promise.all(starts.map(s=>s.result));
+   }));
+   assert.equal(blocked,true);
    assert.equal(results.filter(r=>r.ok).length,duplicate?2:1);
    if(duplicate)assert.deepEqual(results[0].receipt,results[1].receipt);
    else assert.equal(results.filter(r=>r.error==='Version conflict').length,1);
