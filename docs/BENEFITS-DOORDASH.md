@@ -3,8 +3,12 @@
 Parent epic: [#106](https://github.com/Jamula/FamilyHub/issues/106) · Issue: [#110](https://github.com/Jamula/FamilyHub/issues/110)
 
 This document records the investigation of supported DoorDash account access for
-DashPass promotions and describes the unmounted, default-off adapter implemented
+DashPass promotions and describes the default-off adapter implemented
 in `src/benefits/doordash.js`.
+
+The [manual-first integration](BENEFITS.md) reuses its promo-unit reconciliation
+with owner-imported sanitized entries and no provider callbacks. Live consumer
+access remains unavailable; routes and persistence are implemented but inactive.
 
 ## 1. Investigation of supported DoorDash APIs
 
@@ -132,9 +136,10 @@ with `status: unverified` and never alter promo counts.
 
 ## 4. Security, privacy, and operational boundaries
 
-- **Default-off & unmounted:** `createDoorDashBenefitsAdapter()` defaults to
+- **Default-off:** `createDoorDashBenefitsAdapter()` defaults to
   `enabled: false`. When disabled, it returns `503` without invoking `authorize`,
-  providers, or storage. `src/worker.js` does not import or mount it.
+  providers, or storage. The Worker only reaches its manual reconciliation through
+  the separately gated owner-private composition, never a live provider.
 - **Fail-closed authorization:** Every enabled method calls `await authorize(actor, action)`
   and requires strict boolean `true`; any falsy value or exception returns `403`.
 - **Requested-account boundary:** Entitlement `accountId` values define the
@@ -162,13 +167,13 @@ behavior, not a working live provider connection or durable storage.
 
 ## 5. Remaining live / manual prerequisites
 
-No Worker route, D1 migration, OAuth client, email read scope, credential, or
-production deployment is enabled by this change. Before any future live rollout:
+The manual-first route and unapplied additive migration are implemented. No OAuth
+client, email read scope, credential, deployment or activation was performed.
+Before any future live rollout:
 
-1. Explicit owner approval for mounting routes and selecting a persistence schema
-   (additive D1 migration for sanitized manual fallback entries and sync metadata).
-2. Wiring owner-only Cloudflare Access / Family Hub policy authorization into
-   the `authorize` callback.
+1. Explicit owner approval for the concrete rollout and reviewed additive migration.
+2. Independent review of the owner-only Access and persistence wiring, with
+   deployed-version and private behavior verification after activation.
 3. Optional user-consented read-only receipt source integration (e.g., scoped
    Gmail receipt filter parser) if receipt automation is desired beyond manual
    fallback, reviewed separately under least-privilege scopes.

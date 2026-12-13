@@ -1,0 +1,89 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {normalizeImport, emptyState, composeBenefits, applyConfirmation, normalizeSettings, normalizeProfile} from '../src/benefits/composition.js';
+import {NOW, OWNER, benefit, evidence} from './benefits-fixtures.js';
+
+function state(benefits = [benefit()], entries = [], extra = {}) {
+ return {...emptyState(), dataset: normalizeImport({benefits, evidence: entries}, NOW), profile: normalizeProfile({subscriptions: ['streamco'], habitMerchants: ['uber', 'lyft', 'doordash']}), ...extra};
+}
+test('composition preserves confirmed financial amounts, tracker drift and unknown partial remainders', async () => {
+ const base = state(undefined, [evidence('posted_charge', 1500), evidence('posted_credit', 1500), evidence('tracker_unused', 0)]);
+ let view = await composeBenefits(base, OWNER, NOW);
+ assert.equal(view.items[0].status, 'verified_redeemed'); assert.equal(view.items[0].remainingValueCents, 0); assert.equal(view.items[0].syncDrift, true);
+ assert.equal(view.totalsByCurrency.USD.redeemedCents, 1500);
+ const partial = state(undefined, [evidence('posted_charge', 1500), evidence('posted_credit', 500)]);
+ view = await composeBenefits(partial, OWNER, NOW);
+ assert.equal(view.items[0].status, 'unverified'); assert.equal(view.items[0].redeemedValueCents, 500); assert.equal(view.items[0].remainingValueCents, null);
+ assert.equal(view.totalsByCurrency.USD.verifiedRemainingCents, 0);
+ for (const entries of [[], [evidence('pending_charge', 1500)], [evidence('posted_charge', 1500)]]) {
+  const [item] = (await composeBenefits(state(undefined, entries), OWNER, NOW)).items;
+  assert.equal(item.status, 'unverified'); assert.equal(item.remainingValueCents, null);
+ }
+});
+test('manual confirmations are period-bound, conservative when stale, and distinguish partial and complete', async () => {
+ let s = state();
+ s = applyConfirmation(s, {benefitId: 'ben-one', status: 'verified_unused', redeemedCents: 500, observedAt: new Date(NOW).toISOString()}, NOW);
+ let view = await composeBenefits(s, OWNER, NOW);
+ assert.equal(view.items[0].remainingValueCents, 1000); assert.equal(view.totalsByCurrency.USD.verifiedRemainingCents, 1000);
+ view = await composeBenefits(s, OWNER, NOW + 86400001);
+ assert.equal(view.items[0].remainingValueCents, null); assert.equal(view.items[0].redeemedValueCents, 500);
+ s = applyConfirmation(s, {benefitId: 'ben-one', status: 'verified_redeemed', redeemedCents: 1500, observedAt: new Date(NOW + 100).toISOString()}, NOW + 100);
+ assert.equal((await composeBenefits(s, OWNER, NOW + 86400002)).items[0].status, 'verified_redeemed');
+ assert.throws(() => applyConfirmation(s, {benefitId: 'ben-one', status: 'verified_unused', redeemedCents: 0, observedAt: new Date(NOW).toISOString()}, NOW), /stale_confirmation/);
+ for (const patch of [{benefitId: 'missing'}, {status: 'verified_redeemed', redeemedCents: 1}, {redeemedCents: 1501}, {observedAt: '2026-11-01T00:00:00Z'}, {observedAt: '2027-01-01T00:00:00Z'}]) {
+  assert.throws(() => applyConfirmation(state(), {benefitId: 'ben-one', status: 'verified_unused', redeemedCents: 0, observedAt: new Date(NOW).toISOString(), ...patch}, NOW));
+ }
+ await assert.rejects(composeBenefits(s, {id: 'child', role: 'child'}, NOW), /owner_required/);
+});
+test('account aliases collapse duplicate sightings but preserve currency, card and promotion entitlements', async () => {
+ const one = benefit();
+ const s = state([one, {...one, id: 'ben-copy', accountIdentity: 'acct-old'}, {...one, id: 'ben-cad', currency: 'CAD'}, {...one, id: 'ben-other-card', accountIdentity: 'acct-two'}, {...one, id: 'ben-other-promo', promotionTermsKey: 'another-promo'}]);
+ s.dataset = normalizeImport({benefits: s.dataset.benefits, accountAliases: {'acct-old': 'acct-one'}}, NOW);
+ let view = await composeBenefits(s, OWNER, NOW);
+ assert.equal(view.items.length, 4); assert.equal(view.items.find(i => i.id === one.id).duplicateCount, 1);
+ assert.deepEqual(Object.keys(view.totalsByCurrency).sort(), ['CAD', 'USD']);
+ assert.throws(() => normalizeImport({benefits: [one, {...one, id: 'copy', totalValueCents: 1600}]}, NOW), /conflicting_entitlement/);
+ const caseDistinct = state([one, {...one, id: 'case-card', accountIdentity: 'ACCT-ONE'}, {...one, id: 'case-terms', promotionTermsKey: 'MONTHLY-MEMBERSHIP'}]);
+ assert.equal((await composeBenefits(caseDistinct, OWNER, NOW)).items.length, 3);
+ assert.equal((await composeBenefits(state([benefit({accountIdentity: 'A'.repeat(80), promotionTermsKey: 'B'.repeat(80)})]), OWNER, NOW)).items.length, 1);
+});
+test('fully wallet-funded rides, promo forfeiture and informational cash never inflate remaining grants', async () => {
+ const wallet = benefit({entitlementType: 'wallet_credit', provider: 'uber', merchant: 'uber'});
+ let view = await composeBenefits(state([wallet], [evidence('wallet_redemption', 1500, {subtotalCents: 1500, cardChargedCents: 0})]), OWNER, NOW);
+ assert.equal(view.items[0].status, 'verified_redeemed'); assert.equal(view.items[0].remainingValueCents, 0);
+ const dash = benefit({entitlementType: 'promo_credit', provider: 'doordash', merchant: 'doordash', category: 'non_restaurant', totalValueCents: 2000, perOrderCapCents: 1000, maxRedemptions: 2});
+ view = await composeBenefits(state([dash], [evidence('promo_redemption', 650, {subtotalCents: 650, cardChargedCents: 0}), evidence('promo_redemption', 1000, {referenceId: 'order-two', subtotalCents: 1000, cardChargedCents: 0})]), OWNER, NOW);
+ assert.equal(view.items[0].redeemedValueCents, 1650); assert.equal(view.items[0].unutilizedValueCents, 350); assert.equal(view.items[0].status, 'verified_redeemed');
+ const cash = benefit({id: 'cash', provider: 'lyft', merchant: 'lyft', entitlementType: 'wallet_cash', expiresAt: null, totalValueCents: 5000});
+ view = await composeBenefits(state([cash]), OWNER, NOW);
+ assert.equal(view.items[0].informational, true); assert.deepEqual(view.totalsByCurrency, {});
+ const ride = benefit({provider: 'lyft', merchant: 'lyft', entitlementType: 'promo_credit'});
+ view = await composeBenefits(state([ride], [evidence('promo_redemption', 500, {subtotalCents: 500, cardChargedCents: 0})]), OWNER, NOW);
+ assert.equal(view.items[0].status, 'unverified'); assert.equal(view.items[0].redeemedValueCents, 500);
+});
+test('tracker suggestions stay likely and stale/conflicting data cannot prove unused', async () => {
+ const recent = evidence('tracker_unused', 0, {occurredAt: new Date(NOW).toISOString()});
+ const s = state(undefined, [recent]);
+ assert.equal((await composeBenefits(s, OWNER, NOW)).items[0].status, 'likely_unused');
+ assert.equal((await composeBenefits(s, OWNER, NOW + 86400001)).items[0].status, 'unverified');
+ assert.equal((await composeBenefits(state(undefined, [recent, evidence('posted_charge', 1500)]), OWNER, NOW)).items[0].status, 'unverified');
+});
+test('strict import validation rejects malformed, unsafe and self-authorizing evidence atomically', () => {
+ const one = benefit();
+ for (const patch of [{currency: 'usd'}, {accountIdentity: '4111111111111111'}, {title: 'card 4111-1111-1111-1111'}, {cycleStart: '2026-02-30T00:00:00Z'}, {cycleEnd: '2026-12-01T00:00:00Z'}, {expiresAt: null}, {provider: 'scraper'}, {totalValueCents: 1.1}, {cadence: 'weekly'}, {maxRedemptions: 0}, {ownerId: 'someone'}]) assert.throws(() => normalizeImport({benefits: [{...one, ...patch}]}, NOW));
+ assert.throws(() => normalizeImport({benefits: [one, one]}, NOW));
+ assert.throws(() => normalizeImport({benefits: [one], accountAliases: {a: 'b', b: 'c'}}, NOW));
+ assert.throws(() => normalizeImport({benefits: [one], evidence: [{...evidence('posted_credit', 1500), authoritative: true}]}, NOW));
+ assert.throws(() => normalizeImport({benefits: [one], evidence: [evidence('posted_credit', 1500), evidence('posted_credit', 500)]}, NOW));
+ assert.throws(() => normalizeImport({benefits: [one], evidence: [evidence('posted_credit', 1500, {benefitId: 'another'})]}, NOW));
+ assert.throws(() => normalizeImport({benefits: [one], evidence: [evidence('posted_credit', 1500, {occurredAt: '2027-01-02T00:00:00Z'})]}, NOW));
+ assert.throws(() => normalizeImport({benefits: [benefit({cycleStart: '2027-01-01T00:00:00Z', cycleEnd: '2027-02-01T00:00:00Z'})], evidence: [evidence('tracker_unused', 0, {occurredAt: new Date(NOW).toISOString()})]}, NOW), /invalid_tracker_window/);
+ assert.equal(normalizeImport({benefits: [one], evidence: [evidence('posted_credit', 1500), evidence('posted_credit', 1500)]}, NOW).evidence.length, 1);
+ assert.throws(() => normalizeSettings({timeZone: 'Unknown/Place'}));
+ assert.throws(() => normalizeSettings({enabled: 'true'}));
+ assert.throws(() => normalizeSettings({daysBeforeExpiry: 0}));
+ assert.throws(() => normalizeProfile({subscriptions: [{}]}));
+ assert.throws(() => normalizeImport({benefits: [benefit({entitlementType: 'wallet_credit', cadence: {unexpected: true}})]}, NOW), /invalid_benefit/);
+ const normalized = normalizeImport({benefits: [one]}, NOW);
+ assert.deepEqual(normalizeImport(JSON.parse(JSON.stringify(normalized)), NOW), normalized);
+});

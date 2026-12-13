@@ -1,0 +1,250 @@
+# Private card benefits: manual-first integration
+
+Epic [#106](https://github.com/Jamula/FamilyHub/issues/106). This candidate wires
+owner-private HTTP APIs, a dashboard, encrypted D1 persistence, exact-review
+consent and opt-in private reminders. **It is not deployed or activated.**
+`BENEFITS_ENABLED` must equal the string `true`; it remains absent/off in the
+committed runtime configuration. No live financial/provider connection exists.
+
+## Owner workflow and evidence
+
+After a separately approved activation, the owner can open **Advanced > Private
+card benefits**, add a manual benefit or replace the dataset with normalized JSON,
+review the exact change, and explicitly save it. A manual addition also uses a
+complete dataset replacement: **all previous confirmations are cleared**. Keep
+corrections/evidence in the reviewed import, then reconfirm current balances.
+Preferences and reminder settings are preserved by imports.
+
+The four statuses are `verified_redeemed` (exhausted, zero remaining),
+`verified_unused` (fresh explicit owner confirmation of remaining value),
+`likely_unused` (fresh positive tracker suggestion without conflicting activity),
+and `unverified` (unknown remaining balance). Confirmation/unused tracker
+freshness is 24 hours; historical completed redemptions remain recorded.
+Confirmed partial redemption can coexist with an unknown remainder. Unknown,
+expired, irrelevant and informational balances never inflate available totals.
+Totals stay grouped by currency; there is no exchange-rate conversion.
+
+**All imported evidence is owner-attested, not independently provider-verified.**
+Selecting a provider label does not connect it, establish complete financial
+coverage or grant authority. Posted charges without reimbursement, pending
+charges and absent card activity do not prove unused benefits. A tracker still
+showing unused after full redemption produces a drift warning, not a remote write.
+Use only existing subscriptions/habits; the dashboard never purchases anything.
+
+Statement/membership records reuse financial reconciliation. Lyft receipt
+interpretation, Uber funding classification and DoorDash promo-unit accounting
+reuse existing domain helpers. For DoorDash, a smaller discounted order consumes
+one unit and forfeits its unused cap: a $6.50 redemption of a $10 unit records
+$6.50 redeemed and $3.50 forfeited, not $10 redeemed. Manual promo confirmations
+require explicit remaining cents representing whole remaining units.
+
+Non-expiring purchased/gift wallet cash is `wallet_cash`, with `expiresAt: null`.
+It is informational, never an additional expiring grant or reminder candidate.
+Do not import pooled wallet totals as additional expiring grants. Wallet/promo
+evidence must identify its exact entitlement; automatic pooled-wallet allocation
+and raw receipt/email ingestion are not exposed by this manual-first API.
+
+## Normalized import contract
+
+The envelope is `{benefits: [...], evidence: [...], accountAliases: {...}}`;
+`evidence` and `accountAliases` default to empty. Maximum request size is
+**256 KiB**, including JSON/review envelope, and **500 combined benefit,
+evidence and alias records** before duplicate collapse. Entire malformed batches
+are rejected, never truncated. Unknown fields, authority/owner overrides,
+credentials and raw card-number patterns are rejected. Do not submit raw
+statements, email bodies, addresses, screenshots or provider identifiers.
+
+Identifiers are case-sensitive opaque strings of at most 80 ASCII letters,
+digits, underscores or hyphens, beginning with a letter. Prototype-related names
+are forbidden. Use fictional/local labels, not account numbers. Aliases map one
+physical representation to one canonical account; chains/cycles are rejected.
+Identical same-account/terms/type/currency/cycle sightings collapse without
+summing grants. Conflicting definitions reject the import. Distinct card accounts,
+promotion terms, currencies and entitlement mechanisms stay separate.
+
+| Benefit field | Contract |
+| --- | --- |
+| `id`, `accountIdentity`, `promotionTermsKey` | Required opaque identifiers |
+| `cardLabel`, `title` | Required trimmed text, at most 160 characters |
+| `merchant`, `category` | Trimmed text, at most 80 characters; case-folded; category defaults to `general` |
+| `provider` | `manual` (default), `cardpointers`, `uber`, `lyft`, `doordash`; labels only |
+| `entitlementType` | `statement_credit`, `membership_credit`, `wallet_credit`, `promo_credit`, `wallet_cash` |
+| `totalValueCents`, `currency` | Integer 0-100000000 and explicit uppercase three-letter code |
+| `cycleStart`, `cycleEnd` | Strict UTC ISO instants with seconds, optional milliseconds; half-open window |
+| `expiresAt` | Defaults to cycle end; must fall after start and at/before end; null only for cash |
+| `cadence` | `monthly` (default) or `annual`; statement/membership windows must match |
+| `minimumSpendCents` | Integer cents, default 0; extra-spend offers are excluded |
+| `perOrderCapCents`, `maxRedemptions` | Optional cap; units default 1, maximum 100 |
+
+Statement/membership windows currently require exact UTC calendar months/years.
+Other grants may use explicit windows. DoorDash promos require `restaurant` or
+`non_restaurant`, a positive cap, and total value equal to cap times unit count.
+Explicit expiry instants are authoritative, not inferred from a selected timezone.
+
+Evidence fields are `referenceId`, `benefitId`, `kind`, `amountCents` (default 0),
+`occurredAt`, and optional `subtotalCents`, `cardChargedCents`, `linkedChargeId`.
+Kinds are `posted_charge`, `posted_credit`, `pending_charge`, `refund`,
+`wallet_redemption`, `promo_redemption`, `tracker_unused`, `tracker_redeemed`.
+Timestamps cannot be future-dated; tracker observations cannot precede the target
+cycle. Wallet/promo records require subtotal and card
+amount, occur within the benefit's expiry window, and cannot target statement
+mechanisms. Financial records cannot target wallet/promo mechanisms.
+Identical references collapse; conflicting reuse, including reassignment to a
+different benefit, rejects the batch. Remove superseded same-reference entries
+when correcting a complete snapshot.
+
+Example (synthetic only; an import preview replaces the whole dataset):
+
+```json
+{
+  "benefits": [{
+    "id": "membership-dec",
+    "accountIdentity": "card-a",
+    "cardLabel": "Synthetic card",
+    "title": "Monthly membership",
+    "merchant": "streamco",
+    "promotionTermsKey": "membership",
+    "entitlementType": "membership_credit",
+    "totalValueCents": 1500,
+    "currency": "USD",
+    "cycleStart": "2026-12-01T00:00:00Z",
+    "cycleEnd": "2027-01-01T00:00:00Z"
+  }],
+  "evidence": [],
+  "accountAliases": {}
+}
+```
+
+## HTTP and durable consent
+
+All routes require the Worker's verified Access identity and owner role before
+benefit storage/body processing. Responses are `no-store`; mutations require
+same-origin JSON and exact method allowlists.
+
+| Route | Request / result |
+| --- | --- |
+| `GET /api/benefits` | Composed view, normalized dataset and current version |
+| `GET /api/benefits/notices` | At most 100 generic private notices, newest first |
+| `POST /api/benefits/preview` | `{action, payload, expectedVersion}`; no persistence; encrypted ten-minute review token |
+| `POST /api/benefits/commit` | `{reviewToken, payload, requestId, confirmExactAction: true}` |
+| `POST /api/benefits/notices/acknowledge` | `{noticeId}` scoped to the current owner |
+
+Preview actions are `import`, `confirm` and `settings`. Confirmation payloads
+contain `benefitId`, `status` (`verified_unused`, `verified_redeemed`, `unverified`),
+`redeemedCents`, `observedAt` and optional `remainingCents`. They bind the exact
+entitlement/cycle and cannot overwrite a newer observation. A settings payload is
+`{profile, reminders}`: profile lists are `subscriptions`, `habitMerchants`,
+`habitCategories`, `mutedMerchants`, `mutedCategories`; reminder fields are
+`enabled`, `timeZone`, `daysBeforeExpiry`, `monthEndLeadDays`,
+`minRemainingValueCents`. Omitted settings/profile fields reset to their defaults.
+
+Commit binds actor, action, exact payload digest, expiry and expected version.
+Use one UUID request ID per reviewed action and retain it across ambiguous retries.
+A durable matching receipt can replay after review expiry; changed contents/token
+with a reused request ID conflict. A `409` version conflict requires reloading
+and reviewing the current dataset, not force-saving. Re-preview after an expired
+review that never committed. Storage/configuration failures return explicit `503`
+errors; never assume a failed response proves no write occurred.
+
+Migration `0010_benefits.sql` creates separate owner-scoped state, request receipts
+and notices, with atomic version-conditional writes and durable deduplication.
+State/preferences/confirmations and request receipts use existing AES-GCM vault
+primitives (`GOOGLE_VAULT_KEY`) with distinct owner/version/request associated data.
+This reuses encryption configuration, **not Google account access**. Owner IDs,
+versions, request IDs, reminder opt-in, generic notice IDs/times and acknowledgment
+metadata are not encrypted; benefit details are never shared-room records.
+
+## Private reminders and browser privacy
+
+Reminders default off. Explicit persisted opt-in plus a relevant, unexpired,
+fresh confirmed/likely balance is required. Days/lead windows are 1-31
+(default 5), minimum remaining value defaults to 100 cents, timezone to `UTC`.
+An IANA timezone controls local month-end; expiry remains the explicit source
+instant. Forfeited promo cents are unavailable and do not meet value thresholds.
+Concurrent scheduler ticks insert at most one notice per owner/entitlement/expiry,
+rechecking state version and opt-in atomically before insertion. Revocation or
+dataset edits stop stale plans. Existing notices remain available for review.
+
+Delivery is a fixed generic message in the dedicated owner-private page only.
+There is no shared chat, push, email, calendar event, provider message or external
+write. Scheduler failures emit fixed metadata without financial content.
+The browser verifies identity before and after financial requests, discards late
+responses after identity changes, clears sensitive UI/inputs when hidden, and
+uses text rendering rather than HTML injection. It uses no browser persistence,
+financial URL parameters, diagnostic capture or feedback integration.
+
+## Verification and rollout boundary
+
+Synthetic tests cover exact consent/replay, optimistic conflicts, cross-owner
+denial, encrypted SQLite storage, separate-thread write races, reminder revocation
+and deduplication, browser identity/visibility races, accounting, and actual local
+workerd/D1 entry-to-reminder behavior. Automated results do not prove live
+provider compatibility or real-user acceptance. See the change's validation
+record for measured coverage and platform/baseline failures; full pinned CI
+and independent current-head review remain required before merge.
+
+### Implementation validation record
+
+These are local, uncommitted candidate measurements on baseline
+`3f717875642fbdba526cfa5ebe04116ed1fa6597`, using pinned Node 26.12.1.
+The complete benefits selection passed **152 tests with zero skips**, including
+actual local workerd/D1 HTTP behavior and independent-thread SQLite races.
+`npm run build` passed asset generation and the Wrangler **dry-run only**.
+
+Focused source coverage (line / branch / function):
+
+| Component | Line | Branch | Function |
+| --- | --- | --- | --- |
+| `public/benefits.js` | 100% | 92.17% | 97.06% |
+| `src/benefits/api.js` | 98.96% | 93.26% | 100% |
+| `src/benefits/composition.js` | 100% | 94.44% | 98.04% |
+| `src/benefits/storage.js` | 100% | 100% | 100% |
+| `src/benefits/reminders.js` | 100% | 95% | 85.71% |
+| `src/benefits/dashboard.js` | 98.85% | 96.12% | 98.61% |
+| All selected benefits source | 98.78% | 93.42% | 97.66% |
+
+Reproduce the focused report in PowerShell:
+
+```powershell
+$tests = (Get-ChildItem test -Filter 'benefits-*.test.js').FullName
+node --test --experimental-test-coverage --test-coverage-include=src/benefits/*.js --test-coverage-include=public/benefits.js $tests
+```
+
+**The full CI gate is not passing.** `npm run ci -- --coverage` passes its
+syntax phase but cannot launch bare `npm` through the existing Windows
+`spawnSync(..., {shell: false})` runner (`ENOENT`). Running
+`npm run test:coverage` directly produced **631 tests: 588 passed, 41 failed,
+2 skipped**. Forty failures were also reproduced against unchanged HEAD:
+deployment npm spawning, factory/MCP SQLite cleanup permissions, symlink
+permissions, and feedback-client VM imports. The final parallel run additionally
+had a synthetic loopback MCP authorization failure; its three-test file passed
+when rerun alone on both candidate and unchanged HEAD. That intermittent failure
+remains unexplained, not silently counted as passing. Two Chromium consent
+checks were skipped; real-browser consent acceptance remains unverified locally.
+No benefits tests failed.
+
+The failed full run reported **98.38% lines, 92.82% branches, 96.34% functions**
+for executed repository source. This is observational coverage, not a passing
+suite or proof of the complete source inventory: never-loaded modules, VM/browser
+instrumentation and child processes have limits described in [CI/CD](CICD.md).
+The unchanged CardPointers library measured **88.75% branch coverage** in the
+focused run, below the 90% critical-component target; that existing gap is not
+remediated by this slice. No coverage target or deployment gate was weakened.
+
+No live provider discovery, credentials, subscription, deployment, remote
+migration or additional spending is authorized by this implementation.
+CardPointers MCP sync and all provider writes remain unavailable in this route.
+The provider-specific documents describe library contracts and historical
+capability research, not newly verified live integrations.
+
+A separate owner-approved rollout must:
+
+1. Recheck exact heads, unresolved review feedback, required checks and the
+   existing deployment validation gate; never bypass a failed gate.
+2. Inspect schema metadata and apply only the missing reviewed additive migration;
+   verify vault configuration presence without revealing or replacing values.
+3. Activate the flag only within the approved scope, preserving Access policy,
+   existing aliases and credentials. Reminders still require the owner's review.
+4. Verify deployed source/version and owner/non-owner behavior with harmless
+   synthetic records. Report merge, deployment, configuration and live acceptance
+   separately. Disabling the flag stops access/scheduling without deleting data.

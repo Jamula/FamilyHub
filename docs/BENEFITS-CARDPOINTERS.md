@@ -8,6 +8,12 @@ authorized redemption-update module. The production Worker (`src/worker.js`)
 does not import or invoke it, and this change creates no route, credential,
 OAuth flow, D1 migration, or live network call.
 
+The separate [manual-first benefits dashboard](BENEFITS.md) now accepts a strict
+normalized dataset with optional tracker observations labeled owner-attested.
+It does not invoke this service, accept arbitrary CLI exports, connect MCP or
+mark anything redeemed in CardPointers. Its own unapplied migration and
+default-off routes do not establish CardPointers entitlement or live acceptance.
+
 ## 1. Official capability investigation
 
 ### Supported read paths
