@@ -66,6 +66,12 @@ function assertSafeId(value, field) {
   return value;
 }
 
+function assertAccountInScope(accountId, requestedAccountIds) {
+  if (!requestedAccountIds.has(accountId)) {
+    throw new Error('Account outside requested scope');
+  }
+}
+
 function assertNonNegativeCents(value, field) {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new Error(`Invalid ${field}`);
@@ -583,7 +589,7 @@ function resolveEntitlementSummary({
 }) {
   const windowState = getWindowState(entitlement, currentTime);
 
-  // DoorDash enforces one DashPass promo per order and caps discount at both
+  // Model one entitlement allocation per order and cap its discount at both
   // perOrderLimitCents and order subtotal (excluding taxes, fees, and tip).
   // Prioritize explicitly attributed orders so earlier untagged excess orders
   // cannot displace a tagged redemption, then restore chronological ordering.
@@ -913,6 +919,7 @@ export function createDoorDashBenefitsAdapter({
 
     let entitlements;
     let cardTransactions;
+    let requestedAccountIds;
     try {
       entitlements = input.entitlements.map(normalizeEntitlement);
       const seenIds = new Set();
@@ -920,9 +927,11 @@ export function createDoorDashBenefitsAdapter({
         if (seenIds.has(entitlement.id)) throw new Error('Duplicate entitlement id');
         seenIds.add(entitlement.id);
       }
+      requestedAccountIds = new Set(entitlements.map(e => e.accountId));
       cardTransactions = (input.cardTransactions || []).map(normalizeCardTransaction);
       const seenTxIds = new Set();
       for (const tx of cardTransactions) {
+        if (tx.accountId !== null) assertAccountInScope(tx.accountId, requestedAccountIds);
         if (seenTxIds.has(tx.id)) throw new Error('Duplicate card transaction id');
         seenTxIds.add(tx.id);
       }
@@ -931,7 +940,7 @@ export function createDoorDashBenefitsAdapter({
     }
 
     const currentTime = parseTimestamp(now(), 'now');
-    const accountIds = [...new Set(entitlements.map(e => e.accountId))];
+    const accountIds = [...requestedAccountIds];
     const minStart = Math.min(...entitlements.map(e => e.startsAt));
     const maxEnd = Math.max(...entitlements.map(e => e.expiresAt));
 
@@ -942,6 +951,7 @@ export function createDoorDashBenefitsAdapter({
         throw new Error('Malformed store response');
       }
       manualEntries = rawManualEntries.map(normalizeManualEntry);
+      for (const entry of manualEntries) assertAccountInScope(entry.accountId, requestedAccountIds);
     } catch {
       return Object.freeze({ ok: false, status: 503, error: 'Benefits store unavailable' });
     }
@@ -967,12 +977,14 @@ export function createDoorDashBenefitsAdapter({
         const normalizedRedemptions = snapshot.redemptions.map(item =>
           normalizeRedemption(item, EVIDENCE_SOURCES.DIRECT_API)
         );
+        for (const order of normalizedRedemptions) assertAccountInScope(order.accountId, requestedAccountIds);
         if (snapshot.confirmedAccountIds !== undefined && !Array.isArray(snapshot.confirmedAccountIds)) {
           throw new Error('Malformed direct snapshot');
         }
         const confirmedAccounts = snapshot.confirmedAccountIds === undefined
           ? accountIds
           : snapshot.confirmedAccountIds.map(id => assertSafeId(id, 'confirmedAccountIds[]'));
+        for (const accountId of confirmedAccounts) assertAccountInScope(accountId, requestedAccountIds);
         directRedemptions = normalizedRedemptions;
         for (const accountId of confirmedAccounts) {
           directAccountStates.set(accountId, { ok: true, fetchedAt });
@@ -1011,12 +1023,14 @@ export function createDoorDashBenefitsAdapter({
         const normalizedReceipts = result.receipts.map(item =>
           normalizeRedemption(item, EVIDENCE_SOURCES.RECEIPT)
         );
+        for (const order of normalizedReceipts) assertAccountInScope(order.accountId, requestedAccountIds);
         if (result.syncedAccountIds !== undefined && !Array.isArray(result.syncedAccountIds)) {
           throw new Error('Malformed receipt response');
         }
         const syncedAccounts = result.syncedAccountIds === undefined
           ? accountIds
           : result.syncedAccountIds.map(id => assertSafeId(id, 'syncedAccountIds[]'));
+        for (const accountId of syncedAccounts) assertAccountInScope(accountId, requestedAccountIds);
         receiptRedemptions = normalizedReceipts;
         for (const accountId of syncedAccounts) {
           receiptSyncByAccount.set(accountId, syncedAt);

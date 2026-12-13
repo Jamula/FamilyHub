@@ -54,7 +54,9 @@ test('signed client plus exact owner grant reads real task schema through MCP tr
  for(const v of values){assert.equal(v.ok,true);assert.deepEqual(Object.keys(v.task).sort(),['approval','details','id','provenance','status','title','version']);}
  assert.equal((await call(f,await f.sign({client_id:'client-b'}))).ok,false);
  assert.equal((await f.gateway.handle(request(token,'tools/call','task_read',{taskId:task,clientId:'client-b'}))).status,400);
- assert.equal((await f.gateway.handle(request(token,'tools/call','task_propose',{taskId:task,requestId:'x',expectedVersion:1,option:'park-a'}))).status,400);
+ assert.equal((await f.gateway.handle(request(token,'tools/call','task_propose',{taskId:task,requestId:'x',expectedVersion:1,result:{
+  summary:'Fictional sourced draft',sourceReferences:[{url:'https://public.example/park',title:'Synthetic source'}],uncertainties:[]
+ }}))).status,400);
 });
 test('unattested client identity, forged token and invalid scope never reach task storage',async t=>{
  const f=await fixture(t),other=await generateKeyPair('ES256');
