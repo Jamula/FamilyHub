@@ -69,20 +69,20 @@ These are allowed outcome labels, not observed results. Use **not run** for ever
 
 | Field | Public value |
 | --- | --- |
-| Pilot date | Date only, if the owner wants it recorded |
-| Client capability | Supported / blocked; no account or plan identifier |
+| Pilot date | Not run / date only, if the owner wants it recorded |
+| Client capability | Not run / supported / blocked; no account or plan identifier |
 | Participant checks | One anonymous label per participant — not run / pass / blocked; no names or emails |
-| Task/proposal receipt | Pass / blocked; do not include IDs or contents |
-| Source, author, audience, version readback | Pass / blocked |
-| Owner approval boundary | Pass / blocked |
-| Duplicate retry and stale-write behavior | Pass / blocked |
+| Task/proposal receipt | Not run / pass / blocked; do not include IDs or contents |
+| Source, author, audience, version readback | Not run / pass / blocked |
+| Owner approval boundary | Not run / pass / blocked |
+| Duplicate retry and stale-write behavior | Not run / pass / blocked |
 | Cross-client retrieval | Not run / pass / blocked; distinguish same-product cross-member proof from verified cross-product proof |
-| Private-room denial | Pass / blocked; no private request or response text |
-| Setup/adoption friction | Not run / resolved and independently retested / blocked; no account-specific findings |
+| Private-room denial | Not run / pass / blocked; no private request or response text |
+| Setup/adoption friction | Not run / none observed / resolved and independently retested / blocked; no account-specific findings |
 | Second workflow | Not run / unassisted pass / assisted attempt requiring repeat / blocked |
-| Elapsed time and owner interventions | Per-workflow aggregate duration and troubleshooting count; count normal owner reviews separately |
+| Elapsed time and owner interventions | Not run / per-workflow aggregate duration and troubleshooting count; count normal owner reviews separately |
 | Developer assistance | Not run / none / assisted; never label an assisted repeat unassisted |
-| Owner usefulness decision | Pending / accepted / not accepted; explicit owner decision, not inferred from completion |
+| Owner usefulness decision | Not run / pending / accepted / not accepted; explicit owner decision, not inferred from completion |
 | Unexpected cost, message, booking or permission change | Not run / none / incident; details go to the restricted owner record |
 
 Never attach screenshots, private trip itineraries, participant emails, OAuth tokens, private AI conversations, personal records, diagnostic payloads, or source permission exports to this issue. A blank template or a mock-provider test is not live acceptance.
