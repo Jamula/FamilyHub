@@ -379,13 +379,7 @@ export function normalizeAccountIdentity(card) {
  return null;
 }
 
-export function normalizePromotionKey(offer) {
- if (!offer || typeof offer !== 'object' || recordHasPan(offer, OFFER_PAN_FIELDS)) return null;
- const merchant = normalizeToken(firstText(offer, ['merchant', 'program'], 120));
- const title = normalizeToken(firstText(offer, ['title', 'benefit'], 160));
- if (!merchant && !title) return null;
- const offerType = normalizeToken(firstText(offer, ['offerType', 'type'], 40)) || 'standard';
- const cadence = canonicalCadence(firstText(offer, ['cadence'], 40));
+function normalizeOfferWindow(offer) {
  const periodKey = deriveOfferPeriodKey(offer) || 'open';
  const startRaw = safeDateText(offer, ['periodStart'], 40) || '';
  const endRaw = safeDateText(offer, ['expiration', 'expiresAt'], 40) || '';
@@ -393,6 +387,17 @@ export function normalizePromotionKey(offer) {
  const endSec = parseBoundarySeconds(endRaw, true);
  const startBound = startSec !== null ? String(startSec) : startRaw;
  const endBound = endSec !== null ? String(endSec) : endRaw;
+ return { periodKey, startBound, endBound };
+}
+
+export function normalizePromotionKey(offer) {
+ if (!offer || typeof offer !== 'object' || recordHasPan(offer, OFFER_PAN_FIELDS)) return null;
+ const merchant = normalizeToken(firstText(offer, ['merchant', 'program'], 120));
+ const title = normalizeToken(firstText(offer, ['title', 'benefit'], 160));
+ if (!merchant && !title) return null;
+ const offerType = normalizeToken(firstText(offer, ['offerType', 'type'], 40)) || 'standard';
+ const cadence = canonicalCadence(firstText(offer, ['cadence'], 40));
+ const { periodKey, startBound, endBound } = normalizeOfferWindow(offer);
  const windowBound = (startBound || endBound) ? `win:${startBound}..${endBound}` : '';
  const valueCents = toCents(offer, 'valueCents', 'value');
  const minSpendCents = toCents(offer, 'minSpendCents', 'minSpend');
@@ -699,7 +704,7 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
 
  const byEntitlement = new Map();
  const normalizedOffers = [];
- const capsBySourceOffer = new Map();
+ const termsBySourceOffer = new Map();
  let duplicateCount = 0;
  let droppedInvalidCount = 0;
 
@@ -716,28 +721,55 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
   }
 
   const sourceOfferId = firstText(raw, ['id', 'offerId'], 128);
+  const { periodKey, startBound, endBound } = normalizeOfferWindow(raw);
   const sourceKey = sourceOfferId
-   ? JSON.stringify([account.stableAccountId, normalizePromotionKey({ ...raw, capMode: undefined }), sourceOfferId])
+   ? JSON.stringify([account.stableAccountId, sourceOfferId, periodKey, startBound, endBound])
    : null;
   if (sourceKey) {
-   if (!capsBySourceOffer.has(sourceKey)) capsBySourceOffer.set(sourceKey, new Set());
+   if (!termsBySourceOffer.has(sourceKey)) {
+    termsBySourceOffer.set(sourceKey, {
+     caps: new Set(), amounts: new Set(), minimums: new Set(), limits: new Set(), identities: new Set(),
+     valueCents: null, minSpendCents: null, maxTimes: null
+    });
+   }
+   const terms = termsBySourceOffer.get(sourceKey);
    const capMode = canonicalCapMode(raw.capMode);
-   if (capMode !== 'unspecified') capsBySourceOffer.get(sourceKey).add(capMode);
+   if (capMode !== 'unspecified') terms.caps.add(capMode);
+   for (const [centsKey, dollarKey, knownValues, select] of [
+    ['valueCents', 'value', terms.amounts, Math.min],
+    ['minSpendCents', 'minSpend', terms.minimums, Math.max]
+   ]) {
+    if ([raw[centsKey], raw[dollarKey]].some(value => typeof value === 'number' && Number.isFinite(value) && value >= 0)) {
+     const value = toCents(raw, centsKey, dollarKey);
+     knownValues.add(value);
+     terms[centsKey] = select(terms[centsKey] ?? value, value);
+    }
+   }
+   const maxTimes = firstNonNegNumber(raw, ['maxTimes', 'max_times'], 0);
+   if (maxTimes > 0) {
+    terms.limits.add(maxTimes);
+    terms.maxTimes = Math.max(terms.maxTimes ?? maxTimes, maxTimes);
+   }
+   terms.identities.add(normalizePromotionKey({
+    ...raw, capMode: undefined, valueCents: 0, minSpendCents: 0, maxTimes: 0, max_times: 0
+   }));
   }
-  normalizedOffers.push({ raw, account, promotionKey, sourceOfferId, sourceKey });
+  normalizedOffers.push({ raw, account, sourceOfferId, sourceKey });
  }
 
  for (const entry of normalizedOffers) {
   const { raw, account, sourceOfferId, sourceKey } = entry;
-  const sourceCaps = capsBySourceOffer.get(sourceKey);
-  const capConflict = sourceCaps?.size > 1;
+  const terms = termsBySourceOffer.get(sourceKey);
+  const capConflict = terms && [terms.caps, terms.amounts, terms.minimums, terms.limits, terms.identities]
+   .some(values => values.size > 1);
   const capMode = capConflict ? 'unspecified'
-   : sourceCaps?.size === 1 ? [...sourceCaps][0] : canonicalCapMode(raw.capMode);
-  const promotionKey = capMode === canonicalCapMode(raw.capMode)
-   ? entry.promotionKey : normalizePromotionKey({ ...raw, capMode });
+   : terms?.caps.size === 1 ? [...terms.caps][0] : canonicalCapMode(raw.capMode);
+  const valueCents = terms?.valueCents ?? toCents(raw, 'valueCents', 'value');
+  const minSpendCents = terms?.minSpendCents ?? toCents(raw, 'minSpendCents', 'minSpend');
+  const maxTimes = terms?.maxTimes ?? firstNonNegNumber(raw, ['maxTimes', 'max_times'], 0);
+  const promotionKey = capConflict ? `promo:conflict:${sourceKey}`
+   : normalizePromotionKey({ ...raw, capMode, valueCents, minSpendCents, maxTimes });
   const entitlementId = `${account.stableAccountId}::${promotionKey}`;
-  const valueCents = toCents(raw, 'valueCents', 'value');
-  const minSpendCents = toCents(raw, 'minSpendCents', 'minSpend');
   const cardPointersStatus = normalizeOfferStatus(raw);
   const syncedAt = firstTimestamp(raw, ['syncedAt', 'updatedAt', 'addedDate', 'added_date']);
   const redeemedDate = firstText(raw, ['redeemedDate', 'redeemed_date'], 40) || null;
@@ -749,7 +781,6 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
   const cadence = canonicalCadence(firstText(raw, ['cadence'], 40));
   const totalUsed = firstNonNegNumber(raw, ['totalUsed', 'total_used'], 0);
   const totalAvailable = firstNonNegNumber(raw, ['totalAvailable', 'total_available'], 1);
-  const maxTimes = firstNonNegNumber(raw, ['maxTimes', 'max_times'], 0);
 
   const existing = byEntitlement.get(entitlementId);
   if (!existing) {
@@ -788,11 +819,13 @@ export function deduplicateOffers(rawOffers = [], cards = []) {
    existing.sourceOfferIds.push(sourceOfferId);
   }
   const isFresher = syncedAt !== null && (existing.syncedAt === null || syncedAt >= existing.syncedAt);
+  if (isFresher || (syncedAt === null && existing.syncedAt === null)) {
+   existing.totalUsed = Math.max(existing.totalUsed, totalUsed);
+   existing.totalAvailable = Math.max(existing.totalAvailable, totalAvailable);
+  }
   if (isFresher) {
    existing.syncedAt = syncedAt;
    existing.cardPointersStatus = cardPointersStatus;
-   existing.totalUsed = Math.max(existing.totalUsed, totalUsed);
-   existing.totalAvailable = Math.max(existing.totalAvailable, totalAvailable);
    if (redeemedDate) existing.redeemedDate = redeemedDate;
    if (periodStart) existing.periodStart = periodStart;
    if (expiration) existing.expiration = expiration;
@@ -1527,11 +1560,33 @@ export function createCardPointersMcpAdapter({
   throw Error('Invalid CardPointers MCP adapter configuration: invalid timeoutMs');
  }
 
- async function cancelLateBody(response) {
+ async function cancelBody(body) {
   try {
-   if (typeof response?.body?.cancel === 'function') await response.body.cancel();
+   if (typeof body?.cancel === 'function') await body.cancel();
   } catch {
-   console.warn('CardPointers late response body cancellation failed');
+   console.warn('CardPointers response body cancellation failed');
+  }
+ }
+
+ async function readResponseJSON(response, abortPromise, checkActive) {
+  if (typeof response?.body?.getReader !== 'function') return response.json();
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+   for (;;) {
+    checkActive();
+    const { done, value } = await Promise.race([reader.read(), abortPromise]);
+    checkActive();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+   }
+   return JSON.parse(text + decoder.decode());
+  } catch (error) {
+   void cancelBody(reader);
+   throw error;
+  } finally {
+   reader.releaseLock();
   }
  }
 
@@ -1593,22 +1648,32 @@ export function createCardPointersMcpAdapter({
     try {
      checkActive();
     } catch (error) {
-     void cancelLateBody(response);
+     void cancelBody(response?.body);
      throw error;
     }
     return response;
    });
    const response = await Promise.race([pendingFetch, abortPromise]);
-   checkActive();
+   try {
+    checkActive();
+   } catch (error) {
+    void cancelBody(response?.body);
+    throw error;
+   }
    if (response.status === 401 || response.status === 403) {
+    void cancelBody(response?.body);
     return { ok: false, reason: 'authentication_failed', statusCode: response.status, entitlementRequired: false };
    }
    if (!response.ok) {
-    return { ok: false, reason: 'provider_http_error', statusCode: response.status, entitlementRequired: false };
+    void cancelBody(response?.body);
+    return {
+     ok: false, reason: 'provider_http_error', statusCode: response.status, entitlementRequired: false,
+     ...(response.status >= 500 && response.status < 600 ? unknownOutcome() : {})
+    };
    }
    let payload;
    try {
-    payload = await Promise.race([response.json(), abortPromise]);
+    payload = await Promise.race([readResponseJSON(response, abortPromise, checkActive), abortPromise]);
    } catch {
     checkActive();
     return { ok: false, reason: 'invalid_provider_response', entitlementRequired: false, ...unknownOutcome() };

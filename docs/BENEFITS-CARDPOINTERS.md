@@ -81,12 +81,16 @@ OAuth flow, D1 migration, or live network call.
     unverified rather than being treated as fully reimbursed. Promotion and
     entitlement IDs change for explicitly cap-tagged offers; existing keys
     without explicit cap semantics remain unchanged.
-  - Sightings of the same source offer ID on the same account and promotion
-    window coalesce before cap-based deduplication. A single known cap mode
-    supplies an omitted mode on another sighting. Contradictory explicit modes
-    collapse into one flagged entitlement (`capConflict: true`), reconciled as
+  - Sightings of the same source offer ID on the same account and canonical
+    validity window coalesce before promotion-term deduplication. Known amounts,
+    spending minimums, use limits, and cap modes supply omitted terms on other
+    sightings. Conflicting explicit terms collapse into one source-scoped flagged
+    entitlement (`capConflict: true`), with an identity distinct from genuinely
+    unspecified promotions and other conflicting source offers, reconciled as
     `unverified` with `drift: 'conflicting_cap_terms'` and no actionable remainder.
-    Distinct source offers with different cap terms remain distinct.
+    Distinct accounts/windows and distinct source offers with different cap
+    terms remain distinct. When duplicate sightings both lack freshness
+    timestamps, known use counts merge by maximum rather than input order.
 
 ## 3. Reconciliation states, confidence, and evidence
 
@@ -130,7 +134,8 @@ Otherwise it returns `outcome: 'manual_required'` with manual steps.
   replay without re-calling the provider; reusing an `idempotencyKey` with a
   different target returns `outcome: 'conflict'`. Definitively failed or
   undispatched writes remain retryable. A dispatched write with a timeout, abort,
-  transport failure, or unreadable acknowledgement returns `outcome: 'failed'`,
+  transport failure, HTTP 5xx response, or unreadable acknowledgement returns
+  `outcome: 'failed'`,
   `outcomeUnknown: true`, and manual fallback instructions. Its receipt is
   retained for the service instance: the same payload replays uncertainty and a
   different target conflicts rather than dispatching again. Unknown receipts
@@ -142,9 +147,12 @@ Otherwise it returns `outcome: 'manual_required'` with manual steps.
   signal. Timers and caller listeners are cleaned up; late dependency results
   cannot turn a timed-out/cancelled request into success. A monotonic elapsed-time
   check also enforces the deadline when synchronous stages delay the timer.
-  Late fetch response bodies are cancelled; cancellation failures produce only
-  a fixed, privacy-safe warning. Local cancellation does not prove a remote
-  operation stopped, and no automatic write retry is added.
+  Late fetch bodies and responses discarded by a post-fetch cancellation are
+  cancelled. Streaming responses use an owned reader that is cancelled and
+  unlocked on timeout, abort, or read failure, even if injected fetch ignores
+  abort; `json()`-only test adapters remain supported. Cancellation failures
+  produce only a fixed, privacy-safe warning. Local cancellation does not prove
+  a remote operation stopped, and no automatic write retry is added.
 
 ## 5. Remaining live prerequisites (not performed by this change)
 

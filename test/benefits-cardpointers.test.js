@@ -359,8 +359,127 @@ test('same provider offer coalesces incomplete caps and flags conflicting caps',
  }
 });
 
+test('source sightings resolve omitted terms before detecting conflicts', () => {
+ const cards = deduplicateCards([
+  { id: 'card-a', accountId: 'account-a', bank: 'Synthetic Bank', card: 'Synthetic Card' }
+ ]).cards;
+ const base = {
+  id: 'same-offer', cardId: 'card-a', merchant: 'Synthetic Membership', title: 'Membership Credit',
+  cadence: 'monthly', periodKey: '2026-12', valueCents: 1500, minSpendCents: 1000, capMode: 'per_use', maxTimes: 2
+ };
+ for (const [other, conflict] of [
+  [{ ...base, valueCents: 3000, capMode: 'total', maxTimes: undefined }, true],
+  [{ ...base, maxTimes: 3, minSpendCents: 2000 }, true],
+  [{ ...base, minSpendCents: 0 }, true],
+  [{ ...base, valueCents: undefined, minSpendCents: undefined, capMode: undefined, maxTimes: undefined }, false]
+ ]) {
+  let first;
+  for (const offers of [[base, other], [other, base]]) {
+   const deduped = deduplicateOffers(offers, cards);
+   assert.equal(deduped.entitlements.length, 1);
+   assert.equal(deduped.duplicateCount, 1);
+   assert.equal(!!deduped.entitlements[0].capConflict, conflict);
+   assert.equal(deduped.entitlements[0].valueCents, 1500);
+   assert.equal(deduped.entitlements[0].minSpendCents, Math.max(1000, other.minSpendCents ?? 1000));
+   const result = reconcileEntitlements({ cards, entitlements: deduped.entitlements, now: fixedNow });
+   if (conflict) {
+    assert.equal(result.entitlements[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+    assert.equal(result.entitlements[0].drift, 'conflicting_cap_terms');
+    assert.equal(result.entitlements[0].remainingAmountCents, 0);
+   } else {
+    assert.equal(deduped.entitlements[0].maxTimes, 2);
+    assert.equal(result.totals.totalEntitlementCents, 3000);
+   }
+   if (first) assert.deepEqual(deduped, first);
+   first = deduped;
+  }
+ }
+});
+
+test('source conflicts stay distinct from genuinely unspecified promotions', () => {
+ const cards = deduplicateCards([
+  { id: 'card-a', accountId: 'account-a', bank: 'Synthetic Bank', card: 'Synthetic Card' }
+ ]).cards;
+ const base = {
+  id: 'offer-a', cardId: 'card-a', merchant: 'Synthetic Membership', title: 'Membership Credit',
+  periodKey: '2026-12', valueCents: 1500, status: 'active'
+ };
+ const offers = [{ ...base, capMode: 'per_use' }, { ...base, capMode: 'total' }, { ...base, id: 'offer-b' }];
+ const freshness = evaluateSourceFreshness({ fetchedAt: NOW_EPOCH, now: fixedNow, authoritative: true });
+ let first;
+ for (const ordered of [offers, [...offers].reverse()]) {
+  const deduped = deduplicateOffers(ordered, cards);
+  assert.equal(deduped.entitlements.length, 2);
+  assert.equal(deduped.duplicateCount, 1);
+  const result = reconcileEntitlements({
+   cards, entitlements: deduped.entitlements, now: fixedNow,
+   cardPointersFreshness: freshness, financialFreshness: freshness
+  });
+  const conflictId = deduped.entitlements.find(ent => ent.sourceOfferIds.includes('offer-a')).entitlementId;
+  const unspecifiedId = deduped.entitlements.find(ent => ent.sourceOfferIds.includes('offer-b')).entitlementId;
+  const conflict = result.entitlements.find(ent => ent.entitlementId === conflictId);
+  const unspecified = result.entitlements.find(ent => ent.entitlementId === unspecifiedId);
+  assert.equal(conflict.status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(conflict.remainingAmountCents, 0);
+  assert.equal(unspecified.status, RECONCILIATION_STATUS.VERIFIED_UNUSED);
+  assert.equal(unspecified.remainingAmountCents, 1500);
+  assert.equal(result.totals.totalRemainingCents, 1500);
+  if (first) assert.deepEqual(deduped, first);
+  first = deduped;
+ }
+});
+
+test('source grouping preserves distinct accounts and canonical validity windows', () => {
+ const cards = deduplicateCards([
+  { id: 'card-a', accountId: 'account-a', bank: 'Synthetic Bank', card: 'Synthetic Card' },
+  { id: 'card-b', accountId: 'account-b', bank: 'Synthetic Bank', card: 'Synthetic Card' }
+ ]).cards;
+ const base = {
+  id: 'same-offer', cardId: 'card-a', merchant: 'Synthetic Membership', title: 'Membership Credit',
+  periodKey: '2026-12', periodStart: '2026-12-01', expiration: '2026-12-31',
+  valueCents: 1500, capMode: 'per_use', maxTimes: 2
+ };
+ const offers = [
+  base,
+  { ...base, periodStart: '2026-12-01T00:00:00Z', expiration: undefined, expiresAt: '2026-12-31T23:59:59Z', maxTimes: undefined },
+  { ...base, cardId: 'card-b' },
+  { ...base, periodKey: '2027-01', periodStart: '2027-01-01', expiration: '2027-01-31' }
+ ];
+ let first;
+ for (const ordered of [offers, [...offers].reverse()]) {
+  const deduped = deduplicateOffers(ordered, cards);
+  assert.equal(deduped.entitlements.length, 3);
+  assert.equal(deduped.duplicateCount, 1);
+  assert.ok(deduped.entitlements.every(ent => !ent.capConflict && ent.maxTimes === 2));
+  const identities = deduped.entitlements.map(ent => ent.entitlementId);
+  if (first) assert.deepEqual(identities, first);
+  first = identities;
+ }
+});
+
+test('timestamp-less sightings merge known use counts in either order', () => {
+ const cards = deduplicateCards([
+  { id: 'card-a', accountId: 'account-a', bank: 'Synthetic Bank', card: 'Synthetic Card' }
+ ]).cards;
+ const base = {
+  id: 'same-offer', cardId: 'card-a', merchant: 'Synthetic Membership', title: 'Membership Credit',
+  periodKey: '2026-12', valueCents: 1500
+ };
+ const complete = { ...base, capMode: 'per_use', totalAvailable: 2, totalUsed: 1 };
+ let first;
+ for (const ordered of [[base, complete], [complete, base]]) {
+  const deduped = deduplicateOffers(ordered, cards);
+  assert.equal(deduped.entitlements.length, 1);
+  assert.equal(deduped.entitlements[0].totalAvailable, 2);
+  assert.equal(deduped.entitlements[0].totalUsed, 1);
+  assert.equal(reconcileEntitlements({ cards, entitlements: deduped.entitlements }).totals.totalEntitlementCents, 3000);
+  if (first) assert.deepEqual(deduped, first);
+  first = deduped;
+ }
+});
+
 test('unknown dispatched writes retain their key after fetch or body interruption', async t => {
- for (const stage of ['fetch', 'body']) {
+ for (const stage of ['fetch', 'body', 'stream']) {
   for (const interruption of ['timeout', 'abort']) {
    await t.test(`${stage} ${interruption}`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -368,6 +487,8 @@ test('unknown dispatched writes retain their key after fetch or body interruptio
     const stalled = Promise.withResolvers();
     const reached = Promise.withResolvers();
     let writeCalls = 0;
+    let streamingBody;
+    let cancellations = 0;
     const mock = makeMockMcpFetch({
      tools: [{ name: 'synthetic_write' }],
      writeHandler() {
@@ -375,6 +496,15 @@ test('unknown dispatched writes retain their key after fetch or body interruptio
       if (stage === 'fetch') {
        reached.resolve();
        return stalled.promise;
+      }
+      if (stage === 'stream') {
+       streamingBody = new ReadableStream({
+        pull() {
+         if (streamingBody.locked) reached.resolve();
+        },
+        cancel() { cancellations++; }
+       });
+       return new Response(streamingBody);
       }
       return {
        ok: true, status: 200,
@@ -406,12 +536,18 @@ test('unknown dispatched writes retain their key after fetch or body interruptio
     const caller = new AbortController();
     const pending = service.updateRedemption({ ...request('redeemed'), signal: caller.signal });
     await reached.promise;
+    if (stage === 'stream') assert.equal(streamingBody.locked, true);
     if (interruption === 'timeout') t.mock.timers.tick(20);
     else caller.abort();
     const failed = await pending;
     assert.equal(failed.outcome, WRITE_OUTCOME.FAILED);
     assert.equal(failed.outcomeUnknown, true);
     assert.equal(failed.reason, interruption === 'timeout' ? 'timeout' : 'aborted');
+    if (stage === 'stream') {
+     await new Promise(setImmediate);
+     assert.equal(cancellations, 1);
+     assert.equal(streamingBody.locked, false);
+    }
     const replay = await service.updateRedemption(request('redeemed'));
     assert.equal(replay.replayed, true);
     assert.equal(replay.outcomeUnknown, true);
@@ -459,13 +595,83 @@ test('late fetch bodies are cancelled and cancellation failures are reported', a
    await new Promise(setImmediate);
    assert.equal(cancellations, 1);
    assert.equal(warning.mock.callCount(), rejects ? 1 : 0);
-   if (rejects) assert.deepEqual(warning.mock.calls[0].arguments, ['CardPointers late response body cancellation failed']);
+   if (rejects) assert.deepEqual(warning.mock.calls[0].arguments, ['CardPointers response body cancellation failed']);
   });
  }
 });
 
+test('post-race cancellation cancels the obtained unlocked response', async () => {
+ const caller = new AbortController();
+ let cancellations = 0;
+ const body = new ReadableStream({ cancel() { cancellations++; } });
+ const response = new Response(body);
+ const adapter = createCardPointersMcpAdapter({
+  getAccessToken: () => 'synthetic-token',
+  fetchImpl: () => Promise.resolve(response).then(value => {
+   queueMicrotask(() => queueMicrotask(() => caller.abort()));
+   return value;
+  })
+ });
+ const result = await adapter.discoverCapabilities({ signal: caller.signal });
+ assert.equal(result.reason, 'aborted');
+ assert.equal(result.available, false);
+ assert.equal(cancellations, 1);
+ assert.equal(body.locked, false);
+});
+
+test('owned response readers report cancellation failures and decode split UTF-8', async t => {
+ await t.test('cancellation failure releases the reader with a safe warning', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(performance, 'now', () => 0);
+  const warning = t.mock.method(console, 'warn', () => {});
+  const reached = Promise.withResolvers();
+  let cancellations = 0;
+  const body = new ReadableStream({
+   pull() {
+    if (body.locked) reached.resolve();
+   },
+   cancel() {
+    cancellations++;
+    throw Error('synthetic private provider detail');
+   }
+  });
+  const adapter = createCardPointersMcpAdapter({
+   getAccessToken: () => 'synthetic-token', timeoutMs: 20, fetchImpl: () => new Response(body)
+  });
+  const pending = adapter.discoverCapabilities();
+  await reached.promise;
+  t.mock.timers.tick(20);
+  assert.equal((await pending).reason, 'timeout');
+  await new Promise(setImmediate);
+  assert.equal(cancellations, 1);
+  assert.equal(body.locked, false);
+  assert.equal(warning.mock.callCount(), 1);
+  assert.deepEqual(warning.mock.calls[0].arguments, ['CardPointers response body cancellation failed']);
+ });
+ await t.test('split UTF-8 BOM matches Response.json semantics', async () => {
+  const bytes = new TextEncoder().encode('\uFEFF' + JSON.stringify({
+   result: { tools: OFFICIAL_READ_TOOLS.map(name => ({ name })) }
+  }));
+  const body = new ReadableStream({
+   start(controller) {
+    controller.enqueue(bytes.slice(0, 1));
+    controller.enqueue(bytes.slice(1, 2));
+    controller.enqueue(bytes.slice(2));
+    controller.close();
+   }
+  });
+  const adapter = createCardPointersMcpAdapter({
+   getAccessToken: () => 'synthetic-token', fetchImpl: () => new Response(body)
+  });
+  const result = await adapter.discoverCapabilities();
+  assert.equal(result.available, true);
+  assert.equal(result.readSupported, true);
+  assert.equal(body.locked, false);
+ });
+});
+
 test('write uncertainty distinguishes pre-dispatch failures from lost acknowledgements', async t => {
- for (const failure of ['pre-dispatch', 'invalid-json', 'network']) {
+ for (const failure of ['pre-dispatch', 'invalid-json', 'invalid-stream-json', 'network', 'http-502']) {
   await t.test(failure, async () => {
    let tokenCalls = 0;
    let writeCalls = 0;
@@ -477,6 +683,8 @@ test('write uncertainty distinguishes pre-dispatch failures from lost acknowledg
      if (writeCalls === 1 && failure === 'invalid-json') {
       return { ok: true, status: 200, json() { throw Error('synthetic unreadable acknowledgement'); } };
      }
+     if (writeCalls === 1 && failure === 'invalid-stream-json') return new Response('{not-json');
+     if (writeCalls === 1 && failure === 'http-502') return new Response('synthetic server error', { status: 502 });
      return mcpJsonResponse({ result: { structuredContent: { receiptId: 'synthetic-receipt' } } });
     }
    });
@@ -500,7 +708,9 @@ test('write uncertainty distinguishes pre-dispatch failures from lost acknowledg
    };
    const first = await service.updateRedemption(request);
    assert.equal(first.ok, false);
-   assert.equal(first.reason, failure === 'pre-dispatch' ? 'missing_credentials' : failure === 'invalid-json' ? 'invalid_provider_response' : 'network_error');
+   assert.equal(first.reason, failure === 'pre-dispatch' ? 'missing_credentials'
+    : failure.startsWith('invalid-') ? 'invalid_provider_response'
+     : failure === 'http-502' ? 'provider_http_error' : 'network_error');
    assert.equal(first.outcomeUnknown, failure === 'pre-dispatch' ? undefined : true);
    const second = await service.updateRedemption(request);
    assert.equal(second.ok, failure === 'pre-dispatch');
@@ -508,6 +718,11 @@ test('write uncertainty distinguishes pre-dispatch failures from lost acknowledg
    if (failure !== 'pre-dispatch') {
     assert.equal(second.replayed, true);
     assert.equal(second.outcomeUnknown, true);
+    const conflict = await service.updateRedemption({
+     ...request, targetStatus: 'active', consent: { ...request.consent, targetStatus: 'active' }
+    });
+    assert.equal(conflict.outcome, WRITE_OUTCOME.CONFLICT);
+    assert.equal(writeCalls, 1);
    }
   });
  }
@@ -1239,7 +1454,7 @@ test('authorized redemption writes require explicit consent, coalesce concurrent
     await new Promise(resolve => { releaseWrite.push(resolve); });
    }
    if (failNextWrite) {
-    return new Response('upstream error', { status: 502 });
+    return new Response('request rejected', { status: 400 });
    }
    return mcpJsonResponse({
     jsonrpc: '2.0',
@@ -1313,7 +1528,7 @@ test('authorized redemption writes require explicit consent, coalesce concurrent
  consentThrows = false;
  assert.equal(writeCalls.length, 0);
 
- // 2. Transient provider write failure returns failed + manual fallback and does NOT poison retry
+ // 2. Definitive provider rejection returns failed + manual fallback and remains retryable
  failNextWrite = true;
  const failedWrite = await service.updateRedemption({
   actor,
@@ -1323,6 +1538,8 @@ test('authorized redemption writes require explicit consent, coalesce concurrent
  });
  assert.equal(failedWrite.ok, false);
  assert.equal(failedWrite.outcome, WRITE_OUTCOME.FAILED);
+ assert.equal(failedWrite.reason, 'provider_http_error');
+ assert.equal(failedWrite.outcomeUnknown, undefined);
  assert.equal(failedWrite.manualFallback.required, true);
  assert.equal(writeCalls.length, 1);
 
