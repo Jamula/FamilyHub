@@ -58,6 +58,26 @@ test('sourced proposal boundaries and discovery describe the same bounded envelo
  assert.equal((await f.gateway.handle(makeRequest(signed,'tools/call','task_propose',minimal))).status,200);
  assert.deepEqual(f.calls.map(c=>c.args),[args,longest,minimal]);
 });
+test('non-BMP text matches schema code-point limits without bypassing field bounds',async()=>{
+ const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child');
+ for(const [field,limit,set] of [
+  ['summary',1000,(result,value)=>{result.summary=value;}],
+  ['title',140,(result,value)=>{result.sourceReferences[0].title=value;}],
+  ['uncertainty',200,(result,value)=>{result.uncertainties=[value];}],
+  ['url',1000,(result,value)=>{result.sourceReferences[0].url=value;}]
+ ]){
+  for(const extra of [0,1]){
+   const args=proposal(),prefix=field==='url'?'https://public.example/':'';
+   set(args.result,prefix+'\u{1f333}'.repeat(limit-prefix.length+extra));
+   const request=makeRequest(signed,'tools/call','task_propose',args);
+   assert.ok((await request.clone().arrayBuffer()).byteLength<8192,field);
+   const before=f.calls.length,response=await f.gateway.handle(request);
+   assert.equal(response.status,extra?400:200,`${field}: ${limit+extra} code points`);
+   assert.equal(f.calls.length,before+(extra?0:1),field);
+   if(!extra)assert.deepEqual(f.calls.at(-1).args,args);
+  }
+ }
+});
 test('invalid sourced results and legacy choices are rejected before backend dispatch',async()=>{
  const f=await fixture(),signed=await jwt(f.privateKey,'fictional-child'),valid=proposal().result;
  const results=[

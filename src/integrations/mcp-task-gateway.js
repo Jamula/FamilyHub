@@ -19,7 +19,7 @@ const proposalSchema=schema({
  sourceReferences:{type:'array',minItems:1,maxItems:5,items:schema({url:{type:'string',minLength:1,maxLength:1000,pattern:'^https://',format:'uri'},title:textSchema(140)})},
  uncertainties:{type:'array',maxItems:5,items:textSchema(200)}
 });
-const text=(value,max)=>typeof value==='string'&&value.length<=max&&value.trim().length>0;
+const text=(value,max)=>typeof value==='string'&&[...value].length<=max&&value.trim().length>0;
 function validSourceReference(reference){
  if(!exact(reference,['url','title'])||!text(reference.title,140)||!text(reference.url,1000)||!reference.url.startsWith('https://')||/[\u0000-\u0020\\]/.test(reference.url))return false;
  // Syntax only: the trusted backend must establish source suitability/access.
