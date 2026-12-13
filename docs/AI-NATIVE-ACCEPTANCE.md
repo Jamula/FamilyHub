@@ -83,7 +83,7 @@ These are allowed outcome labels, not observed results. Use **not run** for ever
 | Elapsed time and owner interventions | Per-workflow aggregate duration and troubleshooting count; count normal owner reviews separately |
 | Developer assistance | Not run / none / assisted; never label an assisted repeat unassisted |
 | Owner usefulness decision | Pending / accepted / not accepted; explicit owner decision, not inferred from completion |
-| Unexpected cost, message, booking or permission change | None / incident; details go to the restricted owner record |
+| Unexpected cost, message, booking or permission change | Not run / none / incident; details go to the restricted owner record |
 
 Never attach screenshots, private trip itineraries, participant emails, OAuth tokens, private AI conversations, personal records, diagnostic payloads, or source permission exports to this issue. A blank template or a mock-provider test is not live acceptance.
 
