@@ -2,15 +2,16 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {privateAI} from '../src/private-ai.js';
 import {validateReminder,reminderAPI,deliverDue} from '../src/reminders.js';
 import {accessToken,seal,open,googleAPI} from '../src/google.js';
+import {people} from '../src/policy.js';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync,readdirSync} from 'node:fs';
 import {api} from '../src/worker.js';
-const owner={email:'cjamula@gmail.com',role:'owner'},child={email:'iyanah.j11@gmail.com',role:'child'};
+const owner={email:people.cyrus.email,role:'owner'},child={email:people.iyanah.email,role:'child'};
 const googleConfig={GOOGLE_ENABLED:'true',GOOGLE_CLIENT_ID:'test-client',GOOGLE_CLIENT_SECRET:'test-secret',GOOGLE_VAULT_KEY:'test-key'};
 const req=(path,body)=>new Request('https://hub.test/api/'+path,{method:'POST',headers:{origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify(body)});
 test('private AI rejects family roles and missing consent before record access',async()=>{
  let reads=0;const read=async()=>{reads++;};
- for(const u of [child,{email:'anhaita.jamula@gmail.com',role:'parent'}])assert.equal((await privateAI(req('private-ai',{}),{},u,read)).status,403);
+ for(const u of [child,{email:people.anhaita.email,role:'parent'}])assert.equal((await privateAI(req('private-ai',{}),{},u,read)).status,403);
  assert.equal((await privateAI(req('private-ai',{question:'hello',recordId:'one'}),{},owner,read)).status,400);assert.equal(reads,0);
 });
 test('private AI rejects disabled Google before accessing a private record or AI',async()=>{
@@ -37,7 +38,8 @@ test('reminders require owner, explicit room visibility, future offset and bound
  assert.equal((await reminderAPI(req('reminders',{}),{},child)).status,403);
  const now=Date.now(),p={room:'parents',content:'Synthetic reminder',due:new Date(now+60000).toISOString(),confirmRoomVisibility:true};assert.equal(validateReminder(p,now).room,'parents');
  for(const patch of [{room:'other'},{confirmRoomVisibility:false},{due:'2026-11-01T10:00:00'},{due:new Date(now-1).toISOString()},{content:'x'.repeat(501)}])assert.throws(()=>validateReminder({...p,...patch},now));
- let statements=[];await deliverDue({DB:{prepare(s){statements.push(s);return {bind(){return {};}}},async batch(s){assert.equal(s.length,2);}}});assert.match(statements[0],/INSERT OR IGNORE/);assert.match(statements[1],/EXISTS/);
+ let statements=[];await deliverDue({DB:{prepare(s){statements.push(s);return {bind(){return {};}}},async batch(s){assert.equal(s.length,4);}}});assert.match(statements[0],/INSERT OR IGNORE/);assert.match(statements[1],/EXISTS/);
+ assert.match(statements[2],/^DELETE FROM push_deliveries WHERE notice LIKE 'reminder:parking:%' AND/);assert.match(statements[3],/^DELETE FROM notifications WHERE id LIKE 'reminder:parking:%' AND/);
 });
 test('expired access token refreshes encrypted credentials without widening scopes',async()=>{
  const originalFetch=globalThis.fetch;const env={GOOGLE_ENABLED:'true',GOOGLE_VAULT_KEY:btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))),GOOGLE_CLIENT_ID:'synthetic-client',GOOGLE_CLIENT_SECRET:'synthetic-secret'};
