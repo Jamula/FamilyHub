@@ -302,6 +302,13 @@ the focused composition suite now passes **14 tests**, and the complete benefits
 selection passes **174 tests with zero skips**. Selected source measures
 **98.98% lines, 93.87% branches and 97.55% functions**.
 
+The remote branch concurrently incorporated newer `main` commits. After a
+normal merge preserving that work, the complete benefits selection passed
+**224 tests with zero skips**, including the allocation regressions.
+Selected source measured **99.00% lines, 93.94% branches and 97.58% functions**.
+CardPointers measured **89.53% branch coverage**, still below the existing
+90% component target; that independent gap is not remediated by this correction.
+
 No live provider discovery, credentials, subscription, deployment, remote
 migration or additional spending is authorized by this implementation.
 CardPointers MCP sync and all provider writes remain unavailable in this route.
