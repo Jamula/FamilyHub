@@ -139,6 +139,32 @@ test('early-expiry credits cannot exceed eligible net charges or reuse prior all
  assert.equal(item.redeemedValueCents, 1000); assert.equal(item.status, 'unverified');
  assert.equal(item.pendingValueCents, 0);
 });
+test('early-expiry allocation reserves linked charges before distributing unlinked credits', async () => {
+ const b = benefit({totalValueCents: 1000, expiresAt: '2026-12-15T00:00:00Z'});
+ const item = (await composeBenefits(state([b], [
+  evidence('posted_charge', 500, {referenceId: 'first-charge', occurredAt: '2026-12-10T00:00:00Z'}),
+  evidence('posted_charge', 500, {referenceId: 'second-charge', occurredAt: '2026-12-11T00:00:00Z'}),
+  evidence('posted_credit', 500, {referenceId: 'unlinked-credit', occurredAt: '2026-12-12T00:00:00Z'}),
+  evidence('posted_credit', 500, {referenceId: 'linked-credit', occurredAt: '2026-12-13T00:00:00Z', linkedChargeId: 'first-charge'})
+ ]), OWNER, NOW)).items[0];
+ assert.equal(item.redeemedValueCents, 1000);
+ assert.equal(item.pendingValueCents, 0);
+ assert.equal(item.status, 'verified_redeemed');
+ assert.equal(item.remainingValueCents, 0);
+});
+test('early-expiry reserved allocation cannot move an unlinked credit onto a later charge', async () => {
+ const b = benefit({totalValueCents: 1000, expiresAt: '2026-12-15T00:00:00Z'});
+ const item = (await composeBenefits(state([b], [
+  evidence('posted_charge', 500, {referenceId: 'first-charge', occurredAt: '2026-12-10T00:00:00Z'}),
+  evidence('posted_credit', 500, {referenceId: 'unlinked-credit', occurredAt: '2026-12-11T00:00:00Z'}),
+  evidence('posted_charge', 500, {referenceId: 'second-charge', occurredAt: '2026-12-12T00:00:00Z'}),
+  evidence('posted_credit', 500, {referenceId: 'linked-credit', occurredAt: '2026-12-13T00:00:00Z', linkedChargeId: 'first-charge'})
+ ]), OWNER, NOW)).items[0];
+ assert.equal(item.redeemedValueCents, 500);
+ assert.equal(item.pendingValueCents, 500);
+ assert.equal(item.status, 'unverified');
+ assert.equal(item.remainingValueCents, null);
+});
 test('DoorDash accepts the full public title limit without truncating the dashboard title', async () => {
  const title = 'Synthetic promotion '.padEnd(160, 'x');
  const b = benefit({title, provider: 'doordash', merchant: 'doordash', category: 'non_restaurant', entitlementType: 'promo_credit', totalValueCents: 2000, perOrderCapCents: 1000, maxRedemptions: 2});

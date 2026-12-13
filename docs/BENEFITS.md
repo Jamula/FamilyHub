@@ -39,7 +39,9 @@ interpretation, Uber funding classification and DoorDash promo-unit accounting
 reuse existing domain helpers. An explicit statement expiry before calendar
 cycle end excludes later charges; later credits must have an eligible earlier
 charge. Credit attribution is bounded by eligible reconciled net charges and
-prior allocations; an unsupported credit remains unverified. Historical redeemed
+prior allocations. Explicitly linked credits reserve their charge capacity before
+unlinked credits are distributed, and each credit can use only charges posted
+at or before that credit. An unsupported credit remains unverified. Historical redeemed
 and forfeited promo value survives freshness expiry and an unknown manual remainder,
 while uncertain remaining balances become unknown.
 For DoorDash, a smaller discounted order consumes
@@ -287,12 +289,18 @@ promo titles, invalid funding/definitions, evidence-derived forfeiture and
 exclusive month-end boundaries. These reproduced failures before their fixes.
 The approved form and keyboard-focus behavior are preserved.
 
-The complete benefits selection now passes **172 tests with zero skips**,
+The second corrected benefits selection passed **172 tests with zero skips**,
 including local workerd/D1 and independent-thread concurrency. Selected source
 measures **98.98% lines, 93.86% branches and 97.55% functions**.
 The dry-run build passed; local canonical `npm run ci` passed syntax checks but
 again failed at the existing Windows `spawnSync npm ENOENT` launcher.
 The existing CardPointers branch-coverage limitation remains unchanged.
+
+The linked-credit allocation correction adds the reported mixed linked/unlinked
+case and a negative posting-time case. The reported case failed before the fix;
+the focused composition suite now passes **14 tests**, and the complete benefits
+selection passes **174 tests with zero skips**. Selected source measures
+**98.98% lines, 93.87% branches and 97.55% functions**.
 
 No live provider discovery, credentials, subscription, deployment, remote
 migration or additional spending is authorized by this implementation.

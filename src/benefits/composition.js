@@ -200,7 +200,9 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
     // Reuse reconciled net charges, including refunds, without reusing their credit capacity.
     const charges = match.evidence.postedCharges.map(c => ({...c, availableCents: c.netAmountCents}));
     redeemed = 0;
-    for (const credit of match.evidence.postedCredits) {
+    // Reserve explicit targets before flexible credits, retaining posting-time eligibility below.
+    const credits = [...match.evidence.postedCredits].sort((a, b) => Number(Boolean(b.linkedChargeId)) - Number(Boolean(a.linkedChargeId)));
+    for (const credit of credits) {
      const eligible = charges.filter(c => c.postedAt <= credit.postedAt && (!credit.linkedChargeId || c.id === credit.linkedChargeId));
      if (credit.allocatedCents > eligible.reduce((sum, c) => sum + c.availableCents, 0)) continue;
      let unallocated = credit.allocatedCents;
