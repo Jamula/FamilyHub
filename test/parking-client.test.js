@@ -4,7 +4,6 @@ import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
 import {catalog,now,report} from './parking-fixture.js';
 const source=readFileSync(new URL('../public/parking.js',import.meta.url),'utf8');
-const storageKey='familyhub-parking-pending';
 const saved=()=>({id:crypto.randomUUID(),zoneCode:'50123',vehicleId:'sedan',status:'active',revision:3,startedAt:now,expiresAt:now+3600000,totalCostCents:450,currency:'USD'});
 async function client({storage=new Map(),intercept,sessions=[]}={}){
  const elements={},requests=[],all=[];
