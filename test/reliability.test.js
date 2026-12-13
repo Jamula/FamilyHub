@@ -2,7 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {privateAI} from '../src/private-ai.js';
 import {validateReminder,reminderAPI,deliverDue} from '../src/reminders.js';
 import {accessToken,seal,open,googleAPI} from '../src/google.js';
-import {people} from '../src/policy.js';
+import {member,people} from '../src/policy.js';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync,readdirSync} from 'node:fs';
 import {api} from '../src/worker.js';
@@ -100,4 +100,29 @@ test('disabled AI and quota storage failure never invoke a provider through eith
  await assert.rejects(api(req('chat',{content:'Synthetic'}),f.env,quotaOwner),/synthetic quota unavailable/);
  await assert.rejects(privateAI(req('private-ai',privateQuestion),f.env,owner,syntheticRecord),/synthetic quota unavailable/);
  assert.equal(calls,0);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM messages').get().n,0);
+});
+
+test('private AI requires literal consent and valid selected inputs before any record or quota access',async()=>{
+ const user=member(people.cyrus.email);let reads=0,queries=0,dispatches=0;
+ const env={...googleConfig,AI_ENABLED:'true',DB:{prepare(){queries++;throw Error('must not reserve quota');}},AI:{run(){dispatches++;}}};
+ const valid={recordId:'synthetic-selected',question:'Synthetic question?',confirmPrivateAI:true};
+ const invalid=[{confirmPrivateAI:undefined},{confirmPrivateAI:false},{confirmPrivateAI:'true'},{confirmPrivateAI:1},{recordId:''},{recordId:42},{question:''},{question:'   '},{question:42},{question:'x'.repeat(1501)}];
+ for(const patch of invalid)assert.equal((await privateAI(req('private-ai',{...valid,...patch}),env,user,async()=>{reads++;return {content:'Synthetic record'};})).status,400);
+ assert.deepEqual({reads,queries,dispatches},{reads:0,queries:0,dispatches:0});
+});
+test('private AI enforces exact question and document limits before provider dispatch',async()=>{
+ const user=member(people.cyrus.email),sent=[];let reservations=0;
+ const env={...googleConfig,AI_ENABLED:'true',DB:{prepare(){reservations++;return {bind:()=>({first:async()=>({calls:1})})};}},AI:{async run(_model,prompt){sent.push(JSON.parse(prompt.messages[1].content));return {response:'Synthetic bounded answer'};}}};
+ const body={recordId:'synthetic-selected',question:'q'.repeat(1500),confirmPrivateAI:true};
+ const selected={title:'Synthetic bounded record',sourceId:'synthetic-source',modified:'v1',content:'x'.repeat(20000)};
+ assert.equal((await privateAI(req('private-ai',body),env,user,async()=>selected)).status,200);
+ assert.equal(sent.length,1);assert.equal(sent[0].question,body.question);assert.equal(sent[0].document.content,selected.content);assert.equal(reservations,1);
+ assert.equal((await privateAI(req('private-ai',body),env,user,async()=>({...selected,content:selected.content+'x'}))).status,413);
+ assert.equal(sent.length,1);assert.equal(reservations,1);
+});
+test('private AI provider failures expose no source text or question in errors',async()=>{
+ const user=member(people.cyrus.email),question='Synthetic private question marker',content='Synthetic private document marker';let calls=0;
+ const env={...googleConfig,AI_ENABLED:'true',DB:{prepare:()=>({bind:()=>({first:async()=>({calls:1})})})},AI:{async run(){calls++;throw Error(content+' '+question);}}};
+ const response=await privateAI(req('private-ai',{recordId:'synthetic-selected',question,confirmPrivateAI:true}),env,user,async()=>({title:'Synthetic',sourceId:'synthetic-source',modified:'v1',content}));
+ assert.equal(response.status,503);assert.equal(calls,1);const text=await response.text();assert.equal(text.includes(content),false);assert.equal(text.includes(question),false);assert.match(text,/No shared message was saved/);
 });

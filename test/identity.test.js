@@ -9,6 +9,7 @@ import {seal,open,accessToken,googleRoleAllowed,readPrivateRecord} from '../src/
 import {actionAPI,digest,validateAction} from '../src/actions.js';
 import {pushAPI} from '../src/push.js';
 import {reminderAPI} from '../src/reminders.js';
+import {diagnosticMetadata,storeDiagnostic} from '../src/telemetry.js';
 
 const aliases=JSON.stringify({'owner.alias@example.test':'cyrus','adult.alias@example.test':'anhaita','child.alias@example.test':'iyanah'});
 const resolve=email=>directory(aliases).resolve(email);
@@ -18,7 +19,7 @@ function fixture(){
  const sql=new DatabaseSync(':memory:');
  for(const name of readdirSync(new URL('../migrations/',import.meta.url)).sort())sql.exec(readFileSync(new URL('../migrations/'+name,import.meta.url),'utf8'));
  const DB={prepare(query){
-  function bound(args=[]){return {query,args,first:async()=>sql.prepare(query).get(...args)??null,all:async()=>({results:sql.prepare(query).all(...args)}),run:async()=>sql.prepare(query).run(...args)};}
+  function bound(args=[]){return {query,args,first:async()=>sql.prepare(query).get(...args)??null,all:async()=>({results:sql.prepare(query).all(...args)}),run:async()=>{const result=sql.prepare(query).run(...args);return {...result,success:true,meta:{changes:Number(result.changes)}};}};}
   return {...bound(),bind:(...args)=>bound(args)};
  },async batch(statements){
   sql.exec('BEGIN');try{const results=statements.map(s=>sql.prepare(s.query).run(...s.args));sql.exec('COMMIT');return results;}catch(e){sql.exec('ROLLBACK');throw e;}
@@ -167,4 +168,20 @@ test('real JWT verification resolves aliases and denies forged, revoked, unknown
   assert.equal(sql.prepare("SELECT count(*) AS n FROM messages WHERE content='Synthetic'").get().n,0);
   assert.equal((await worker.fetch(retry,{...env,AI_ENABLED:'true',AI:ai})).status,200);assert.equal(modelCalls,1);
  }finally{globalThis.fetch=original;sql.close();}
+});
+
+test('alias deletion uses canonical ownership and records only safe attempt metadata',async()=>{
+ const {sql,env}=fixture();env.GOOGLE_ENABLED='false';env.TELEMETRY_ENABLED='true';
+ const content='Synthetic private deletion content',title='Synthetic private deletion title',question='Synthetic private deletion question';
+ sql.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content) VALUES(?,?,?,?,?)').run('synthetic-delete-id',people.cyrus.email,'synthetic-delete-source',title,await seal(env,{content},'record:'+people.cyrus.email+':synthetic-delete-source'));
+ const request=req('google/delete',{recordId:'synthetic-delete-id',confirmPrivateDelete:true,title,question});
+ try{
+  await auditIdentity(request.clone(),env,owner);
+  const rows=sql.prepare('SELECT * FROM identity_audit').all();assert.equal(rows.length,1);assert.equal(rows[0].route,'/api/google/delete');assert.equal(rows[0].member_id,owner.id);assert.equal(rows[0].sign_in_email,owner.signInEmail);
+  const response=await api(request,env,owner);assert.equal(response.status,200);assert.equal(sql.prepare('SELECT count(*) AS n FROM private_records').get().n,0);
+  const diagnostic=diagnosticMetadata(request,env,{id:crypto.randomUUID(),status:404,duration:1});
+  assert.equal(diagnostic.route,'/api/google/delete');await storeDiagnostic(env,diagnostic);
+  const persisted=JSON.stringify({audit:rows,diagnostics:sql.prepare('SELECT * FROM diagnostics').all()});
+  for(const secret of [content,title,question,'synthetic-delete-id','synthetic-delete-source'])assert.equal(persisted.includes(secret),false);
+ }finally{sql.close();}
 });

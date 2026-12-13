@@ -1,4 +1,15 @@
 const $=id=>document.getElementById(id);let room='family',me,approxLocation=null,drafts={family:'',parents:''},refreshVersion=0,switchingRoom=false,pendingActions=0,sessionLocked=false;
+let privateVersion=0,recordListVersion=0;const privateReadouts=[];
+function clearPrivate({selection=false,question=false}={}){
+ ++privateVersion;$('private-ai-consent').checked=false;$('private-answer').replaceChildren();
+ for(const readout of privateReadouts)readout.textContent='';privateReadouts.length=0;
+ if(selection)$('private-record').value='';if(question)$('private-question').value='';
+}
+function clearRecordList(){
+ ++recordListVersion;clearPrivate({selection:true});$('record-results').replaceChildren();$('private-record').replaceChildren(new Option('Choose an imported record',''));$('private-record').value='';
+}
+$('private-record').addEventListener('change',()=>clearPrivate());
+$('private-question').addEventListener('input',()=>clearPrivate());
 // Replace the legacy static notice before owner reminder controls become visible.
 const reminderNotice=$('reminders')?.querySelector?.('p');
 if(reminderNotice)reminderNotice.textContent='Reminders appear in the selected room. Subscribed members of that room may also receive a generic push alert without private details. No email is sent. Due reminders are checked every 15 minutes when the scheduled trigger is configured, and whenever someone opens a room.';
@@ -7,7 +18,7 @@ const calendarZone=new Intl.DateTimeFormat('en-US',{timeZone:'America/Los_Angele
 function calendarBoundary(value){if(!/^\d{4}-\d{2}-\d{2}$/.test(value))throw Error('Choose valid start and end dates.');const [year,month,day]=value.split('-').map(Number),target=Date.UTC(year,month-1,day),date=new Date(target);if(date.getUTCFullYear()!==year||date.getUTCMonth()!==month-1||date.getUTCDate()!==day)throw Error('Choose valid start and end dates.');let instant=target;for(let i=0;i<3;i++){const parts=Object.fromEntries(calendarZone.formatToParts(new Date(instant)).filter(p=>p.type!=='literal').map(p=>[p.type,Number(p.value)])),local=Date.UTC(parts.year,parts.month-1,parts.day,parts.hour,parts.minute,parts.second),adjustment=target-local;instant+=adjustment;if(!adjustment)break;}return new Date(instant).toISOString();}
 const sessionNotice='Your sign-in changed or expired. Reload this page to verify your account. If you submitted an external action, check its result before retrying.';
 function lockSession(){
- if(sessionLocked)return;sessionLocked=true;++refreshVersion;me=undefined;room='family';drafts={family:'',parents:''};approxLocation=null;
+ if(sessionLocked)return;sessionLocked=true;++refreshVersion;clearRecordList();clearPrivate({question:true});me=undefined;room='family';drafts={family:'',parents:''};approxLocation=null;
  const panel=document.createElement('main');panel.className='app-shell';const heading=document.createElement('h1');heading.textContent='Verify your sign-in';
  const notice=document.createElement('p');notice.id='error';notice.textContent=sessionNotice;
  const reload=document.createElement('button');reload.type='button';reload.textContent='Reload and verify account';reload.onclick=()=>window.location.reload();
@@ -50,7 +61,7 @@ async function switchRoom(nextRoom){
   const snapshot=await loadRoom(nextRoom);
   // Commit audience, draft and rendered conversation together, only after all reads succeed.
   drafts[room]=$('content').value;room=nextRoom;$('content').value=drafts[room]||'';
-  $('attach-location').checked=false;$('private-answer').replaceChildren();$('private-question').value='';$('private-ai-consent').checked=false;
+  $('attach-location').checked=false;clearPrivate({question:true});
   renderRoom(snapshot);
  }finally{switchingRoom=false;}
 }
@@ -61,13 +72,32 @@ $('compose').onsubmit=e=>{e.preventDefault();act(async()=>{try{const content=$('
 $('propose').onclick=()=>act(async()=>{const content=$('content').value.trim();if(!content)throw Error('Describe the exact proposed action.');await call('propose',{content});$('content').value='';drafts[room]='';await refresh();});
 act(async()=>{me=await call('me');$('identity').textContent='Welcome, '+me.name+' · '+me.role;$('parents').hidden=me.role==='child';$('status').textContent=me.aiEnabled?'Your coordinator is ready.':'Coordinator activation pending.';await refresh();if(me.role==='owner'){$('google').hidden=false;$('actions').hidden=false;$('reminders').hidden=false;$('advanced-tab').hidden=false;document.querySelectorAll('[data-owner]').forEach(e=>e.hidden=false);await googleStatus();await listActions();await listReminders();}});
 
-async function googleStatus(){const state=await call('google/status');$('google-state').textContent=state.connected?('Google connected · '+((state.scopes||'').includes('gmail.send')?'calendar/email permissions granted':'read only')):'Google '+(state.configured?'ready to authorize':'setup pending');$('google-connect').disabled=!state.configured;$('google-disconnect').disabled=!state.connected;if(state.connected){await listRecords();}}
+async function googleStatus(){const state=await call('google/status');$('google-state').textContent=state.connected?('Google connected · '+((state.scopes||'').includes('gmail.send')?'calendar/email permissions granted':'read only')):'Google '+(state.configured?'ready to authorize':'setup pending');$('google-connect').disabled=!state.configured;$('google-disconnect').disabled=!state.connected;await listRecords();}
 $('google-connect').onclick=()=>act(async()=>{const r=await call('google/connect',{});window.location.assign(r.authorizationUrl);});
-$('google-disconnect').onclick=()=>act(async()=>{await call('google/disconnect',{});await googleStatus();});
+$('google-disconnect').onclick=()=>act(async()=>{clearRecordList();await call('google/disconnect',{});await googleStatus();});
 $('google-calendar').onclick=()=>act(async()=>{const start=$('calendar-start').value,end=$('calendar-end').value;if(!start||!end)throw Error('Choose start and end dates.');const r=await call('google/calendar&start='+encodeURIComponent(calendarBoundary(start))+'&end='+encodeURIComponent(calendarBoundary(end)));$('calendar-results').replaceChildren();for(const e of r.events)$('calendar-results').append(p((e.start.dateTime||e.start.date)+' · '+e.summary));if(!r.events.length)$('calendar-results').append(p('No events in this window.'));if(r.moreAvailable)$('calendar-results').append(p('More events exist; shorten the date window.'));});
 $('google-import').onclick=()=>act(async()=>{if(!$('import-consent').checked)throw Error('Confirm this document’s private import first.');const r=await call('google/import',{fileId:$('drive-file').value.trim(),confirmPrivateImport:true});await listRecords();$('import-consent').checked=false;});
 
-async function listRecords(){const rows=await call('google/records');$('record-results').replaceChildren();$('private-record').replaceChildren(new Option('Choose an imported record',''));for(const row of rows){$('private-record').append(new Option(row.title,row.id));const button=document.createElement('button');button.type='button';button.textContent='Read privately: '+row.title;button.onclick=()=>act(async()=>{const r=await call('google/record&id='+encodeURIComponent(row.id));const text=p(r.content);text.style.whiteSpace='pre-wrap';$('record-results').append(text);});$('record-results').append(button);}}
+async function listRecords(){
+ clearRecordList();const version=recordListVersion,rows=await call('google/records');if(sessionLocked||version!==recordListVersion)return;
+ $('record-results').append(p('Hub copies remain after disconnect. You can delete them here even when Google is disabled; the Google source stays unchanged.'));
+ for(const row of rows){
+  $('private-record').append(new Option(row.title,row.id));
+  const button=document.createElement('button');button.type='button';button.textContent='Read privately: '+row.title;
+  button.onclick=()=>act(async()=>{const generation=privateVersion,r=await call('google/record&id='+encodeURIComponent(row.id));if(generation!==privateVersion||sessionLocked)return;const text=p(r.content);text.style.whiteSpace='pre-wrap';privateReadouts.push(text);$('record-results').append(text);});
+  const label=document.createElement('label'),check=document.createElement('input');check.type='checkbox';
+  label.append(check,document.createTextNode(' Delete only the Hub copy of '+row.title+'. Leave the Google source unchanged.'));
+  const remove=document.createElement('button');remove.type='button';remove.textContent='Delete Hub copy: '+row.title;
+  remove.onclick=()=>act(async()=>{
+   $('drive-status').textContent='';
+   const confirmed=check.checked;check.checked=false;if(!confirmed)throw Error('Confirm deleting this record’s Hub copy first.');
+   clearPrivate({selection:true});await call('google/delete',{recordId:row.id,confirmPrivateDelete:true});
+   clearRecordList();$('drive-status').textContent='Hub copy deleted. The Google source is unchanged.';
+   try{await listRecords();}catch{throw Error('Hub copy deleted, but the record list could not refresh. Reload before another action.');}
+  });
+  $('record-results').append(button,label,remove);
+ }
+}
 
 $('google-verify').onclick=()=>act(async()=>{const r=await call('google/verify');$('drive-status').textContent=r.foldersChecked+' folders verified. '+r.note;});
 
@@ -75,11 +105,18 @@ $('authorize-actions').onclick=()=>act(async()=>{const r=await call('google/conn
 $('action-propose').onclick=()=>act(async()=>{const kind=$('action-kind').value;const payload=kind==='calendar'?{title:$('action-title').value,description:$('action-body').value,start:$('action-start').value,end:$('action-end').value,confirmFamilyVisibility:$('family-visibility').checked}:{subject:$('action-title').value,body:$('action-body').value,to:[...document.querySelectorAll('.recipient:checked')].map(e=>e.value)};await call('actions/propose',{kind,payload});await listActions();});
 async function listActions(){const rows=await call('actions');$('action-list').replaceChildren();for(const a of rows){const box=document.createElement('article');box.append(p(a.kind+' · '+a.state+' · expires '+new Date(a.expires).toLocaleString()));const content=document.createElement('pre');content.style.whiteSpace='pre-wrap';content.textContent=JSON.stringify(JSON.parse(a.payload),null,2);box.append(content);if(a.state==='pending'){const label=document.createElement('label');const check=document.createElement('input');check.type='checkbox';label.append(check,document.createTextNode(' I approve this exact action and its recipients/visibility.'));const b=document.createElement('button');b.type='button';b.textContent='Approve and execute exact action';b.onclick=()=>act(async()=>{if(!check.checked)throw Error('Review and confirm this exact action first.');try{await call('actions/execute',{id:a.id,digest:a.digest,confirmExactAction:true});}finally{await listActions();}});box.append(label,b);}$('action-list').append(box);}}
 
-$('private-ask').onclick=()=>act(async()=>{ $('private-answer').replaceChildren();if(!$('private-ai-consent').checked)throw Error('Confirm sending this selected document and question to Cloudflare AI.');const recordId=$('private-record').value,question=$('private-question').value.trim();if(!recordId||!question)throw Error('Choose a record and enter a question.');try{const r=await call('private-ai',{recordId,question,confirmPrivateAI:true});$('private-answer').append(p(r.answer),p('Source: '+r.source.title+' · modified '+r.source.modified+' · https://drive.google.com/file/d/'+r.source.id+'/view'),p(r.note));}finally{$('private-ai-consent').checked=false;}});
+$('private-ask').onclick=()=>act(async()=>{
+ const confirmed=$('private-ai-consent').checked,recordId=$('private-record').value,question=$('private-question').value.trim();
+ $('private-ai-consent').checked=false;$('private-answer').replaceChildren();const generation=++privateVersion;
+ if(!confirmed)throw Error('Confirm sending this selected document and question to Cloudflare AI.');
+ if(!recordId||!question)throw Error('Choose a record and enter a question.');
+ const r=await call('private-ai',{recordId,question,confirmPrivateAI:true});if(generation!==privateVersion||sessionLocked)return;
+ $('private-answer').append(p(r.answer),p('Source: '+r.source.title+' · modified '+r.source.modified+' · https://drive.google.com/file/d/'+r.source.id+'/view'),p(r.note));
+});
 $('reminder-create').onclick=()=>act(async()=>{await call('reminders',{room:$('reminder-room').value,content:$('reminder-content').value,due:$('reminder-due').value,confirmRoomVisibility:$('reminder-consent').checked});$('reminder-content').value='';$('reminder-consent').checked=false;await listReminders();});
 async function listReminders(){const rows=await call('reminders');$('reminder-list').replaceChildren();for(const r of rows){const box=document.createElement('article');box.append(p(r.content),p(r.room+' · '+new Date(r.due).toLocaleString()+' · '+r.state));if(r.state==='pending'){const b=document.createElement('button');b.type='button';b.textContent='Cancel reminder';b.onclick=()=>act(async()=>{await call('reminders/cancel',{id:r.id});await listReminders();});box.append(b);}$('reminder-list').append(box);}}
 
-function showView(view){if(view==='advanced'&&me?.role!=='owner')return;for(const key of ['chat','planner','settings','advanced'])$('view-'+key).hidden=key!==view;document.querySelectorAll('[data-view]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.view===view)));if(view!=='advanced'){$('private-answer').replaceChildren();$('private-question').value='';$('private-ai-consent').checked=false;}if(view==='chat'||view==='planner')refresh().catch(e=>{$('error').textContent=e.message;});}
+function showView(view){if(view==='advanced'&&me?.role!=='owner')return;for(const key of ['chat','planner','settings','advanced'])$('view-'+key).hidden=key!==view;document.querySelectorAll('[data-view]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.view===view)));if(view!=='advanced')clearPrivate({question:true});if(view==='chat'||view==='planner')refresh().catch(e=>{$('error').textContent=e.message;});}
 document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>showView(b.dataset.view));
 $('enable-location').onclick=()=>deviceAct('enable-location',async()=>{if(!navigator.geolocation)throw Error('This browser does not support location.');$('location-state').textContent='Waiting for this device’s permission…';await new Promise((resolve,reject)=>navigator.geolocation.getCurrentPosition(pos=>{approxLocation=pos.coords.latitude.toFixed(2)+', '+pos.coords.longitude.toFixed(2)+' (approximate; measured '+new Date().toLocaleTimeString()+')';$('location-state').textContent='Location ready. Approximate coordinates stay on this page until you attach them to a message.';$('location-attach-label').hidden=false;resolve();},err=>{$('location-state').textContent=err.code===1?'Location permission is blocked. Allow location in this site’s browser settings to try again.':'Location unavailable. Try again when your device has a signal.';reject(Error('Location was not obtained.'));},{enableHighAccuracy:false,maximumAge:60000,timeout:10000}));});
 $('clear-location').onclick=()=>{approxLocation=null;$('attach-location').checked=false;$('location-attach-label').hidden=true;$('location-state').textContent='Location cleared from this page. Browser permission can be revoked in site settings.';};

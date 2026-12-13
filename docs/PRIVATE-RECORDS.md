@@ -1,0 +1,135 @@
+# Owner-only private records
+
+Private records are separate from both shared rooms. Only the canonical owner,
+including an approved alias for that same identity, can import, list, read,
+delete or ask about them. Another adult does not inherit this access.
+
+## Import, read and consent
+
+- Import accepts an explicitly selected Google Doc or plain-text file under an
+  existing approved Drive root, with confirmation for that import. Downloads are
+  limited to 64,000 bytes. It checks access, ancestry, supported type and explicit
+  download restrictions before downloading, then rechecks access, ancestry,
+  type and source modification time before storing anything.
+- Document content is encrypted with AES-GCM associated data bound to its
+  canonical owner and source ID. Record titles, source IDs and timestamps are
+  metadata, not encrypted content. Listing exposes metadata only to the owner.
+- Reads and private AI questions recheck current Google access, ancestry,
+  restrictions and source modification time before decrypting. Changed sources
+  require a new confirmed import. Google being disabled or disconnected blocks
+  content reads, imports and private AI.
+- Each AI submission requires selecting one record, entering a question and
+  checking consent to send that record/question to Cloudflare Workers AI. Editing
+  either input, refreshing the record list or leaving Advanced clears consent
+  and obsolete private output. Submission consumes consent before validation or
+  network access, including on failure; retries require fresh confirmation.
+- Questions are limited to 1,500 characters and selected content to 20,000
+  characters for AI. Only the selected document and question are sent. There
+  are no action tools, other-record retrieval or paid provider fallback.
+- Document content, questions and answers are not written to shared room
+  messages, notifications or diagnostics. Answers remain on the private page;
+  late responses are discarded after the relevant inputs/view are invalidated.
+
+Checks describe point-in-time authorization, not a transaction with Drive.
+Google permission changes after the last check cannot be atomically coupled to
+local persistence or provider dispatch.
+
+## Delete a Hub copy
+
+In **Advanced**, confirm the checkbox identifying the particular record and
+choose **Delete Hub copy**. This atomically deletes only that owner's imported
+row. The Google source, unrelated records and connection credentials are
+unchanged. No Google request is needed, and metadata listing/deletion remains
+available when Google is disabled or disconnected.
+
+`POST /api/google/delete` requires same-origin JSON with
+`{recordId, confirmPrivateDelete: true}`. A successful deletion returns 200;
+an absent or differently owned record returns 404 without disclosing ownership.
+Concurrent attempts yield one successful deletion and an unavailable result for
+the other. Storage failure is an error, not deletion success.
+
+The browser clears cached content, answer, selection and consent, then refreshes
+the list. If refresh fails after deletion, it reports deletion success separately
+and requires reloading rather than offering stale read/delete controls.
+Disconnect clears displayed private data but retains Hub copies until explicitly
+deleted. It does not erase the Google source.
+
+Deletion prevents subsequent lookups. It cannot recall a read/provider request
+already in flight, remove data already delivered to another tab, or erase content
+already sent to the AI provider. An uncertain/lost response is not proof of
+deletion; refresh the list before deciding whether another action is needed.
+This operation is application-row removal, not a claim about backup retention or
+provider retention.
+
+## Automated and live evidence are different
+
+The repository's synthetic tests exercise encrypted import/read, owner and alias
+boundaries, wrong encryption associated data, source revocation/change,
+download restrictions, import-time changes, explicit consent, provider/quota and
+storage failures, deletion ordering, stale browser responses and shared-history
+isolation. Providers are mocked and storage is local/in-memory.
+
+| Acceptance check | Automated evidence | Live/manual status |
+| --- | --- | --- |
+| Select a harmless document within an approved root | Synthetic Google Doc/plain-text import fixtures | Owner selection and authenticated Hub import still required |
+| Validate access, ancestry and source version | Rejected import/read/AI cases, including changes during download | Verify deployed behavior using only the selected harmless document |
+| Encrypted owner-only storage and other-role denial | Ciphertext/AAD checks, actual route denials and alias tests | Owner retrieval and member denial still require restricted acceptance |
+| Exact per-record, per-question consent | Browser invalidation and literal server confirmation tests | Owner must review and confirm the actual question separately |
+| No shared-room persistence | Shared-table and sanitized-diagnostic assertions | Restricted synthetic-marker check after authorized request still required |
+| Revocation, source changes, disabled integration and deletion | Mocked failure cases and local cleanup/deletion tests | Remaining live cases need separately scoped operational approval |
+
+Passing tests or CI do not close [issue #8](https://github.com/Jamula/FamilyHub/issues/8).
+Merged code, deployed source verification and real owner acceptance must be
+reported separately.
+
+## Owner-run live acceptance checklist
+
+This is a procedure, not authorization to execute it. Obtain concrete owner
+approval of the document, operations and intended deployment first. Do not read
+production secrets, unrelated family records, private conversations or account
+exports to perform a coding task.
+
+1. Verify the deployed source/version includes the reviewed changes. Preserve
+   Cloudflare Access, member restrictions, existing credentials and approved
+   roots. Confirm the provider entitlement, usage controls and $0 additional
+   spending. If free/included availability cannot be verified, do not send an
+   AI request. Do not change credentials, deployment or feature flags merely to
+   enable this checklist.
+2. The owner selects or prepares one harmless synthetic document in an existing
+   approved root. Include only a made-up marker and public-safe facts. Do not use
+   financial, medical, identity, payment, family-chat or private-AI material.
+   Historical mention of a test document does not authorize accessing it now.
+   Keep its link, private root IDs and content out of the public issue.
+3. In the authenticated Hub, confirm current source access and ancestry, approve
+   that document's import, then read the imported copy. Within the approved
+   operational scope, verify storage/encryption metadata for that synthetic row
+   only; do not dump the database, ciphertext or unrelated records. Verify that
+   non-owner roles cannot list, read, import, delete or use private AI.
+4. Verify no AI request occurs without confirmation. Check consent, then change
+   the question or selection and confirm it resets. Only after the owner reviews
+   the exact selected record/question, obtain fresh confirmation for that one
+   AI request. Do not dispatch a second request automatically on failure.
+5. After the separately authorized request, verify the answer is private and no
+   synthetic marker/question/answer was added to either shared history. Limit
+   any permitted inspection to the synthetic run's records; do not read family
+   conversation content to collect evidence.
+6. Exercise source edits, source removal/trashed state and revoked access only
+   through explicitly approved operations on the synthetic fixture. Reads/AI
+   must reject stale or inaccessible sources. Do not revoke a real shared
+   credential or change sharing/access policies as an incidental test. Record
+   cases not covered by the operational approval as pending.
+7. Test disabled-integration behavior only if the concrete rollout authorizes
+   the configuration change and restoration. Content access must fail while
+   metadata listing and confirmed Hub-copy deletion remain available.
+   Otherwise retain the mocked result and mark live configuration testing pending.
+8. Delete the synthetic Hub copy through its explicit confirmation; verify its
+   next lookup fails and its Google source remains unchanged. Removal of the
+   synthetic Google fixture itself is a separate owner action. Do not delete
+   any unrelated record or automatically disconnect the owner's connection.
+9. Record the tested revision, synthetic case labels, pass/fail results and
+   remaining checks without document contents, private IDs, account mappings,
+   tokens, screenshots or raw diagnostics. Keep the issue open while any
+   acceptance item remains unverified.
+
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for pinned CI, measured coverage,
+review and publication requirements.

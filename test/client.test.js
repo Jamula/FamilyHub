@@ -7,7 +7,7 @@ const app=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
 const html=await readFile(new URL('../public/index.html',import.meta.url),'utf8');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 function deferred(){let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};}
-async function client(person={name:'Owner',role:'owner',aiEnabled:true}){
+async function client(person={name:'Owner',role:'owner',aiEnabled:true},initialIntercept=null){
  const all=[],elements={},listeners={},intervals=[],requests=[];
  class Element{
   constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.style={};this.attributes={};this.events={};this.value='';this.checked=false;this.disabled=false;this.hidden=false;this._text='';all.push(this);}
@@ -24,14 +24,14 @@ async function client(person={name:'Owner',role:'owner',aiEnabled:true}){
  const tabs=['chat','planner','settings','advanced'].map(view=>{const el=new Element('button');el.dataset.view=view;return el;});
  const body=new Element('body');body.append(...Object.values(elements));
  const document={body,visibilityState:'visible',getElementById:id=>elements[id],createElement:tag=>new Element(tag),createTextNode:text=>String(text),querySelectorAll:selector=>selector==='button'?all.filter(e=>e.tag==='button'):selector==='[data-view]'?tabs:[],addEventListener:(name,fn)=>{listeners[name]=fn;}};
- let intercept=null,currentPerson=person,messages={family:[{author:'Family',content:'Family current'}],parents:[{author:'Parent',content:'Parents current'}]},approvals={family:[],parents:[]};
+ let intercept=initialIntercept,currentPerson=person,messages={family:[{author:'Family',content:'Family current'}],parents:[{author:'Parent',content:'Parents current'}]},approvals={family:[],parents:[]};
  const response=value=>new Response(JSON.stringify(value),{headers:{'content-type':'application/json'}});
- const sandbox={document,window:{location:{reload(){}}},navigator:{},Intl,Date,URL,Option:class extends Element{},setInterval:fn=>{intervals.push(fn);},fetch:async(url,options={})=>{
+ const sandbox={document,window:{location:{reload(){}}},navigator:{},Intl,Date,URL,Option:class extends Element{constructor(text,value){super('option');this.textContent=text;this.value=value;}},setInterval:fn=>{intervals.push(fn);},fetch:async(url,options={})=>{
   const u=new URL(url,'https://hub.test'),entry={path:u.pathname,room:u.searchParams.get('room'),body:options.body?JSON.parse(options.body):undefined,options};requests.push(entry);
   const overridden=await intercept?.(entry);if(overridden)return overridden;
   const route=u.pathname.slice(5);return response(route==='me'?currentPerson:route==='google/status'?{configured:false,connected:false}:route==='messages'?messages[entry.room]:route==='approvals'?approvals[entry.room]:[]);
  }};
- vm.runInNewContext(app+'\n;globalThis.hooks={refresh,calendarBoundary,getRoom:()=>room};',sandbox);
+ vm.runInNewContext(app+'\n;globalThis.hooks={refresh,calendarBoundary,listRecords,getRoom:()=>room};',sandbox);
  for(let i=0;i<8;i++)await tick();
  return {elements,reminderNotice,document,tabs,listeners,intervals,requests,response,messages,approvals,hooks:sandbox.hooks,setIntercept(fn){intercept=fn;},setPerson(value){currentPerson=value;},draft(text){elements.content.value=text;elements.content.events.input();},switchRoom:room=>elements[room].onclick()};
 }
@@ -136,4 +136,134 @@ test('reminder scheduling explains the selected-room audience and generic push b
  assert.doesNotMatch(c.reminderNotice.textContent,/do not send.*push/i);
  assert.equal(c.elements['reminder-create'].textContent,'Schedule reminder');
  assert.equal(c.requests.some(r=>r.path==='/api/reminders'&&r.body),false);
+});
+
+function descendants(element){return [element,...element.children.filter(x=>typeof x!=='string').flatMap(descendants)];}
+function buttonNamed(c,label){const found=descendants(c.elements['record-results']).find(el=>el.tag==='button'&&el.textContent===label);assert.ok(found,'Missing observable control: '+label);return found;}
+async function changeInput(c,id,value,event='input'){const el=c.elements[id];el.value=value;await (el.events[event]||el['on'+event])?.({target:el});}
+async function privateClient(connected=true){
+ let rows=[{id:'record-blue',title:'Synthetic blue project'},{id:'record-green',title:'Synthetic green project'}];
+ const c=await client(undefined,r=>{
+  if(r.path==='/api/google/status')return Response.json({configured:connected,connected});
+  if(r.path==='/api/google/records')return Response.json(rows);
+  if(r.path==='/api/private-ai')return Response.json({answer:'Synthetic private answer',source:{title:'Synthetic blue project',id:'synthetic-source',modified:'version-1'},note:'Owner only'});
+  if(r.path==='/api/google/record')return Response.json({content:'Synthetic private record text'});
+  if(r.path==='/api/google/delete'){rows=rows.filter(row=>row.id!==r.body.recordId);return Response.json({deleted:true});}
+  if(r.path==='/api/google/disconnect')return Response.json({disconnected:true});
+ });
+ c.tabs.find(t=>t.dataset.view==='advanced').onclick();
+ return c;
+}
+async function prepareQuestion(c){await changeInput(c,'private-record','record-blue','change');await changeInput(c,'private-question','When is the blue project due?');c.elements['private-ai-consent'].checked=true;}
+function deletionControls(c,title='Synthetic blue project'){
+ const button=buttonNamed(c,'Delete Hub copy: '+title);
+ const label=descendants(c.elements['record-results']).find(el=>el.tag==='label'&&el.textContent.includes(title)&&descendants(el).some(child=>child.tag==='input'&&child.type==='checkbox'));
+ assert.ok(label,'Explicit per-record confirmation must identify the Hub copy title');
+ return {button,check:descendants(label).find(el=>el.tag==='input'&&el.type==='checkbox')};
+}
+
+for(const [caseId,id,value,event] of [['record-selection','private-record','record-green','change'],['question-edit','private-question','What about the green project?','input']]){
+ test('private AI input changes invalidate consent and prevent dispatch: '+caseId,async()=>{
+  const c=await privateClient();await prepareQuestion(c);c.elements['private-answer'].textContent='Obsolete private answer';
+  await changeInput(c,id,value,event);
+  assert.equal(c.elements['private-ai-consent'].checked,false);assert.equal(c.elements['private-answer'].textContent,'');
+  await c.elements['private-ask'].onclick();assert.equal(c.requests.filter(r=>r.path==='/api/private-ai').length,0);
+ });
+}
+test('private AI consumes consent on validation failure and requires a fresh check for retry',async()=>{
+ const c=await privateClient();await prepareQuestion(c);c.elements['private-question'].value=' ';
+ await c.elements['private-ask'].onclick();assert.equal(c.elements['private-ai-consent'].checked,false);assert.equal(c.requests.filter(r=>r.path==='/api/private-ai').length,0);
+ await changeInput(c,'private-question','When is the blue project due?');await c.elements['private-ask'].onclick();assert.equal(c.requests.filter(r=>r.path==='/api/private-ai').length,0);
+ c.elements['private-ai-consent'].checked=true;await c.elements['private-ask'].onclick();
+ const requests=c.requests.filter(r=>r.path==='/api/private-ai');assert.equal(requests.length,1);assert.deepEqual(requests[0].body,{recordId:'record-blue',question:'When is the blue project due?',confirmPrivateAI:true});
+ assert.equal(c.elements['private-ai-consent'].checked,false);assert.match(c.elements['private-answer'].textContent,/Synthetic private answer/);
+ await c.elements['private-ask'].onclick();assert.equal(c.requests.filter(r=>r.path==='/api/private-ai').length,1);
+});
+test('private AI snapshots the confirmed pair and consumes consent before awaiting a response',async()=>{
+ const c=await privateClient(),gate=deferred();await prepareQuestion(c);
+ c.setIntercept(r=>r.path==='/api/private-ai'?gate.promise:null);
+ const pending=c.elements['private-ask'].onclick();await tick();
+ assert.equal(c.elements['private-ai-consent'].checked,false);
+ const sent=c.requests.filter(r=>r.path==='/api/private-ai');assert.equal(sent.length,1);
+ assert.deepEqual(sent[0].body,{recordId:'record-blue',question:'When is the blue project due?',confirmPrivateAI:true});
+ await changeInput(c,'private-record','record-green','change');await changeInput(c,'private-question','Replacement question?');
+ gate.resolve(c.response({answer:'Obsolete answer',source:{title:'Synthetic',id:'synthetic-source',modified:'v1'},note:'Owner only'}));await pending;
+ assert.equal(c.elements['private-answer'].textContent,'');assert.equal(c.requests.filter(r=>r.path==='/api/private-ai').length,1);
+});
+for(const [caseId,status] of [['provider-unavailable',503],['quota-exhausted',429]]){
+ test('private AI failures consume consent without automatic retry: '+caseId,async()=>{
+  const c=await privateClient();await prepareQuestion(c);
+  c.setIntercept(r=>r.path==='/api/private-ai'?Response.json({error:'Synthetic service denial'},{status}):null);
+  await c.elements['private-ask'].onclick();assert.equal(c.elements['private-ai-consent'].checked,false);assert.match(c.elements.error.textContent,/Synthetic service denial/);
+  await c.elements['private-ask'].onclick();assert.equal(c.requests.filter(r=>r.path==='/api/private-ai').length,1);
+ });
+}
+test('record-list refresh and leaving private view clear consent and private output',async()=>{
+ const c=await privateClient();await prepareQuestion(c);c.elements['private-answer'].textContent='Obsolete private answer';
+ await c.hooks.listRecords();assert.equal(c.elements['private-ai-consent'].checked,false);assert.equal(c.elements['private-record'].value,'');assert.equal(c.elements['private-answer'].textContent,'');
+ await prepareQuestion(c);c.elements['private-answer'].textContent='Another obsolete private answer';
+ c.tabs.find(t=>t.dataset.view==='settings').onclick();assert.equal(c.elements['private-ai-consent'].checked,false);assert.equal(c.elements['private-answer'].textContent,'');
+});
+test('owner can discover offline records and must confirm each Hub-copy deletion separately',async()=>{
+ const c=await privateClient(false);
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/records').length,1);
+ const blue=deletionControls(c),green=deletionControls(c,'Synthetic green project');
+ await blue.button.onclick();assert.equal(c.requests.filter(r=>r.path==='/api/google/delete').length,0);
+ green.check.checked=true;await blue.button.onclick();assert.equal(c.requests.filter(r=>r.path==='/api/google/delete').length,0);
+ await prepareQuestion(c);c.elements['private-answer'].textContent='Obsolete private answer';
+ blue.check.checked=true;await blue.button.onclick();
+ const deleted=c.requests.filter(r=>r.path==='/api/google/delete');assert.equal(deleted.length,1);assert.deepEqual(deleted[0].body,{recordId:'record-blue',confirmPrivateDelete:true});
+ assert.equal(c.elements['private-record'].value,'');assert.equal(c.elements['private-ai-consent'].checked,false);assert.equal(c.elements['private-answer'].textContent,'');
+ assert.equal(descendants(c.elements['record-results']).some(el=>el.tag==='button'&&el.textContent==='Read privately: Synthetic blue project'),false);
+ buttonNamed(c,'Read privately: Synthetic green project');
+ assert.equal(c.requests.some(r=>r.path==='/api/google/disconnect'),false);
+});
+test('successful deletion followed by list failure does not offer a duplicate delete',async()=>{
+ const c=await privateClient(),controls=deletionControls(c);controls.check.checked=true;
+ c.setIntercept(r=>r.path==='/api/google/delete'?Response.json({deleted:true}):r.path==='/api/google/records'?Response.json({error:'Synthetic refresh failure'},{status:503}):null);
+ await controls.button.onclick();
+ const notices=descendants(c.document.body).filter(el=>!['button','label','input','option'].includes(el.tag)).map(el=>el._text).join(' ');
+ assert.match(notices,/deleted|removed/i);
+ assert.match(c.document.body.textContent,/refresh|reload/i);
+ assert.equal(descendants(c.elements['record-results']).some(el=>el.tag==='button'&&el.textContent==='Read privately: Synthetic blue project'),false);
+});
+test('failed deletion preserves the record and reports failure instead of success',async()=>{
+ const c=await privateClient(),controls=deletionControls(c);controls.check.checked=true;
+ c.setIntercept(r=>r.path==='/api/google/delete'?Response.json({error:'Synthetic deletion failure'},{status:502}):null);
+ await controls.button.onclick();assert.match(c.elements.error.textContent,/Synthetic deletion failure/);buttonNamed(c,'Read privately: Synthetic blue project');
+});
+
+for(const operation of ['read','ai'])for(const invalidation of ['question','selection','list','view','delete','disconnect','lock']){
+ test('late private '+operation+' response stays cleared after '+invalidation,async()=>{
+  const c=await privateClient(),gate=deferred();await prepareQuestion(c);
+  const readButton=buttonNamed(c,'Read privately: Synthetic blue project');
+  let controls;if(invalidation==='delete')controls=deletionControls(c);
+  c.setIntercept(r=>{
+   if(r.path===(operation==='ai'?'/api/private-ai':'/api/google/record'))return gate.promise;
+   if(r.path==='/api/google/records')return Response.json(invalidation==='delete'?[]:[{id:'record-blue',title:'Synthetic blue project'}]);
+   if(r.path==='/api/google/delete')return Response.json({deleted:true});
+   if(r.path==='/api/google/disconnect')return Response.json({disconnected:true});
+   if(r.path==='/api/google/status')return Response.json({configured:false,connected:false});
+   return null;
+  });
+  const pending=operation==='ai'?c.elements['private-ask'].onclick():readButton.onclick();await tick();
+  if(invalidation==='question')await changeInput(c,'private-question','A replacement question?');
+  if(invalidation==='selection')await changeInput(c,'private-record','record-green','change');
+  if(invalidation==='list')await c.hooks.listRecords();
+  if(invalidation==='view')c.tabs.find(t=>t.dataset.view==='settings').onclick();
+  if(invalidation==='delete'){controls.check.checked=true;await controls.button.onclick();}
+  if(invalidation==='disconnect')await c.elements['google-disconnect'].onclick();
+  if(invalidation==='lock')c.listeners['hub-session-locked']();
+  gate.resolve(operation==='ai'?c.response({answer:'Late synthetic secret answer',source:{title:'Synthetic',id:'synthetic-source',modified:'v1'},note:'Owner only'}):c.response({content:'Late synthetic secret record'}));
+  await pending;
+  assert.doesNotMatch(c.document.body.textContent,/Late synthetic secret/);
+  if(invalidation!=='lock')assert.equal(c.elements['private-ai-consent'].checked,false);
+  assert.equal(c.requests.some(r=>['/api/chat','/api/propose'].includes(r.path)),false);
+ });
+}
+test('disconnect clears previously rendered private content and selection without deleting Hub copies',async()=>{
+ const c=await privateClient();await prepareQuestion(c);await buttonNamed(c,'Read privately: Synthetic blue project').onclick();await c.elements['private-ask'].onclick();assert.match(c.elements['record-results'].textContent,/Synthetic private record text/);
+ c.elements['private-ai-consent'].checked=true;await c.elements['google-disconnect'].onclick();
+ assert.doesNotMatch(c.document.body.textContent,/Synthetic private record text|Synthetic private answer/);assert.equal(c.elements['private-record'].value,'');assert.equal(c.elements['private-ai-consent'].checked,false);
+ assert.equal(c.requests.some(r=>r.path==='/api/google/delete'),false);
 });
