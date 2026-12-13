@@ -66,14 +66,14 @@ export const CAPABILITY_MATRIX = Object.freeze({
      requiresSubscription: false,
      requiresApproval: false,
      mediaSensitive: false,
-     note: 'Polled metadata only; freshness depends on Blink camera update and polling interval.'
+     note: 'Model-dependent polled metadata; HA excludes Blink Mini sensors and battery status. Exact-model support is not verified here.'
     }),
     [CAPABILITIES.EVENTS_READ]: Object.freeze({
      supported: true,
      requiresSubscription: false,
      requiresApproval: false,
      mediaSensitive: false,
-     note: 'Polled motion/arming event metadata; battery and Blink cloud API rate limits apply.'
+     note: 'Model-dependent polled motion/arming metadata; HA Blink Mini sensor exclusions, camera updates, battery and cloud limits apply.'
     }),
     [CAPABILITIES.MEDIA_STILL]: Object.freeze({
      supported: true,
@@ -104,7 +104,7 @@ export const CAPABILITY_MATRIX = Object.freeze({
      requiresSubscription: true,
      requiresApproval: false,
      mediaSensitive: true,
-     note: 'Cloud clip history requires a Blink subscription and Sync Module pairing verification.'
+     note: 'Playback is denied by this boundary. HA documents clip-saving actions; exact-model storage and subscription requirements remain unverified.'
     }),
     [CAPABILITIES.CONTROL_ARM]: Object.freeze({
      supported: true,
@@ -112,7 +112,7 @@ export const CAPABILITY_MATRIX = Object.freeze({
      requiresApproval: true,
      mediaSensitive: false,
      requiresSyncModuleOrArmableGroup: true,
-     note: 'Arm/disarm requires explicit owner approval and verified Sync Module/Mini pairing.'
+     note: 'System/group arm/disarm requires owner approval and verified pairing; HA cannot individually arm/disarm a paired Mini.'
     }),
     [CAPABILITIES.CONTROL_SIREN]: Object.freeze({
      supported: false,
@@ -170,7 +170,7 @@ export const CAPABILITY_MATRIX = Object.freeze({
      requiresSubscription: false,
      requiresApproval: false,
      mediaSensitive: true,
-     note: 'Ring cloud live-view entity without two-way audio; private and AI-blocked by default.'
+     note: 'Ring cloud live-view entity; this boundary returns private handles, denies two-way audio and blocks AI sharing by default.'
     }),
     [CAPABILITIES.MEDIA_TWO_WAY_AUDIO]: Object.freeze({
      supported: false,
@@ -178,7 +178,7 @@ export const CAPABILITY_MATRIX = Object.freeze({
      requiresSubscription: false,
      requiresApproval: false,
      mediaSensitive: true,
-     note: 'Two-way audio in live view is unsupported by Home Assistant Ring.'
+     note: 'Denied by this boundary; HA documents preview live-view talk with compatible devices, Labs and secure-client prerequisites.'
     }),
     [CAPABILITIES.MEDIA_RECORDING_PLAYBACK]: Object.freeze({
      supported: true,
@@ -215,6 +215,7 @@ export const CAPABILITY_MATRIX = Object.freeze({
   [ROUTES.OFFICIAL_API]: Object.freeze({
    cloudDependent: true,
    pollingSensitive: false,
+   // Stable policy denial, not a claim that Ring lacks public/private developer apps.
    ineligibleReason: 'ring_partner_api_ineligible',
    capabilities: Object.freeze({})
   })

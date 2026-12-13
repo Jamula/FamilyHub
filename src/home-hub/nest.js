@@ -285,7 +285,9 @@ export function normalizeNestDevice(raw) {
       if (normalized) supported.add(normalized);
     }
   }
-  const online = raw.online === false || traits.connectivity?.status === 'OFFLINE' ? false : true;
+  const connectivity = traits.connectivity?.status;
+  const online = (raw.online === undefined || raw.online === true) &&
+    (connectivity === 'ONLINE' || (connectivity === undefined && raw.online === true));
   const model = isSafeEventLabel(raw.model) ? raw.model.trim() : 'unknown';
   const category = isSafeEventLabel(raw.category) && raw.category.trim().length <= 40
     ? raw.category.trim()
@@ -666,10 +668,11 @@ export function createHomeHubNestAdapter({
     throw lastError;
   }
 
-  async function callMutatingProvider(fn, signal) {
+  async function callMutatingProvider(fn, signal, beforeDispatch) {
     let lastError;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
+        await beforeDispatch();
         return await runWithTimeout(fn, signal);
       } catch (err) {
         lastError = err;
@@ -896,7 +899,7 @@ export function createHomeHubNestAdapter({
       const auditBase = { operation: 'execute_control', member, deviceId, room: device.room, command, requestId, provider: spec.provider };
       const isPreDispatchFailure = res =>
         res?.ok === false &&
-        (res.code === 'cancelled' || res.code === 'device_offline' || res.code === 'provider_rejected');
+        ['cancelled', 'device_offline', 'provider_rejected', 'unauthenticated', 'forbidden', 'approval_required'].includes(res.code);
 
       const resolveLocalControl = ({ newlyClaimed = false } = {}) => {
         const localExisting = localControlReceipts.get(requestId);
@@ -1008,6 +1011,32 @@ export function createHomeHubNestAdapter({
         });
       }
 
+      async function revalidateControlAccess() {
+        const requireMemberAndPolicy = async () => {
+          const current = await resolveMember(session);
+          if (!current || current.id !== member.id || current.role !== member.role || current.isAi !== member.isAi) {
+            throw Object.assign(Error('Control identity changed'), { code: 'unauthenticated', preDispatch: true });
+          }
+          if (!(await isAllowed(current, device, 'control', { command, trait: spec.requiredTrait }))) {
+            throw Object.assign(Error('Control access denied'), { code: 'forbidden', preDispatch: true });
+          }
+        };
+        await requireMemberAndPolicy();
+        let stillApproved = false;
+        try {
+          stillApproved = (await verifyApproval({
+            member, device, command, params: normalizedParams, requestId, approval
+          })) === true;
+        } catch {
+          stillApproved = false;
+        }
+        if (!stillApproved) {
+          throw Object.assign(Error('Control approval revoked'), { code: 'approval_required', preDispatch: true });
+        }
+        // Approval checks may wait; do not retain membership or policy across that wait.
+        await requireMemberAndPolicy();
+      }
+
       const run = (async () => {
         try {
           await callMutatingProvider(
@@ -1023,7 +1052,8 @@ export function createHomeHubNestAdapter({
                 },
                 ctx
               ),
-            signal
+            signal,
+            revalidateControlAccess
           );
           const result = Object.freeze({
             ok: true,
@@ -1045,6 +1075,15 @@ export function createHomeHubNestAdapter({
           await emitAudit({ ...auditBase, outcome: 'allowed', code: 'ok' });
           return result;
         } catch (err) {
+          if (err?.preDispatch === true && ['unauthenticated', 'forbidden', 'approval_required'].includes(err.code)) {
+            try {
+              await backingStore.releaseControl(requestId, fingerprint);
+            } catch {
+              // Keep the claim if storage fails; a later call must not redispatch.
+            }
+            await emitAudit({ ...auditBase, outcome: 'denied', code: err.code });
+            return Object.freeze({ ok: false, code: err.code, error: 'Control authorization or approval is no longer valid' });
+          }
           if (err?.preDispatch === true && err?.code === 'cancelled') {
             try {
               await backingStore.releaseControl(requestId, fingerprint);
