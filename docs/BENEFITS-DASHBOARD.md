@@ -1,8 +1,44 @@
 # Benefits Dashboard: Relevance Filtering, Verification & Expiry Reminders
 
-`src/benefits/dashboard.js` provides a default-off, unmounted aggregation, relevance-filtering, expiry-reminder, manual-confirmation, and explicit-consent write module for personal credit card benefits (#112 under epic #106).
+`src/benefits/dashboard.js` provides default-off aggregation, relevance filtering, expiry-reminder planning, manual-confirmation, and explicit-consent write logic for personal credit card benefits (#112 under epic #106).
 
-The production Worker does not import, mount, or invoke this module. It makes zero external network calls, creates no credentials or database migrations, and incurs $0 additional spending.
+The Worker now mounts a **default-off read-only API adapter**, `src/benefits/api.js`. Production configuration does not enable it and no live snapshot loader is wired. The owner-only browser panel lives under **Advanced** and displays the explicit disabled/unavailable state. No provider writes, saved confirmations, notification delivery, credentials, or database migrations are introduced.
+
+## Read-Only UI and API Increment
+
+- `GET /api/benefits` returns the existing domain dashboard view. `POST /api/benefits/preview` accepts only the five reminder settings below and returns `previewOnly: true` and `deliveryEnabled: false`. There is no write, confirmation, scheduling, or dispatch endpoint.
+- The adapter requires an authenticated owner, derives the owner ID from the verified actor, rejects query parameters and client-supplied snapshots/owner IDs, bounds preview requests to 2,048 bytes, and requires same-origin JSON for previews. All responses use `Cache-Control: no-store`.
+- `createBenefitsAPI({enabled, loadSnapshot, now})` accepts a trusted server-side loader for local tests and future reviewed integration. Missing, failed, or malformed loaders report unavailable rather than an empty verified portfolio. Setting `BENEFITS_DASHBOARD_ENABLED` alone is **not** sufficient for live use: the Worker deliberately has no loader.
+- `public/benefits.js` renders financial values and source evidence as text, separates verified, likely, unverified nominal, and expired values, and explains excluded offers. It verifies identity before and after financial reads, discards superseded refreshes, clears data on backgrounding/errors/sign-in changes, and shares the Hub's session-lock boundary.
+- Reminder settings are page-local: enabled, expiry lead days (1-31, default 5), UTC month-end lead days (1-31, default 5), minimum remaining cents (default 100), and inclusion of unverified manual-check previews (default false). Nothing is saved in browser storage. Previews never schedule or deliver reminders.
+- Manual guidance directs the owner to check the provider directly. This increment does **not** implement persisted manual confirmations, provider synchronization, or real reminder delivery; it does not by itself complete #112.
+
+### Synthetic local verification
+
+Use the Node version in `.nvmrc`:
+
+```powershell
+node --test test\benefits-api.test.js test\benefits-client.test.js test\benefits-dashboard.test.js test\benefits-preview.test.js
+node scripts\preview-benefits.mjs
+```
+
+The preview prints a random loopback URL. It serves only synthetic fixtures and the benefits UI; it never imports the production Worker, uses Cloudflare bindings, or connects real accounts. Stop the process after checking the dashboard and preview controls. Do not use production-bound Wrangler configuration for this synthetic harness.
+
+Run `npm run ci -- --coverage` before proposing merge and report actual line/branch coverage and deficits against the contributor standard. Local synthetic verification does not establish live provider or deployed behavior.
+
+### Validation record for the read-only increment
+
+The implementation working tree was exercised with pinned Node `26.12.1`: 30 focused API/client/domain/harness tests passed, the synthetic browser dashboard and preview were inspected, and the asset-generation/Worker dry-run build passed. The generated fallback was also verified to serve `/benefits.js`; generated asset/version files were then restored to their committed placeholders.
+
+| Measured component | Line coverage | Branch coverage |
+|---|---:|---:|
+| Read-only API | 100.00% | 100.00% |
+| Benefits browser client | 100.00% | 93.58% |
+| Existing dashboard domain | 98.84% | 96.31% |
+
+The full coverage command reported 616 tests, 573 passing, 41 failing, and 2 skipped; it is **not green**. Failures are outside the benefits increment: deployment subprocesses cannot spawn `npm` on Windows, unchanged feedback-client tests execute module imports as VM scripts, and other existing filesystem/concurrency/payment tests fail. The full observed report was 98.24% lines and 92.42% branches, but unexecuted files and unnamed VM/subprocess sources are not all represented; this is not proof of complete repository-wide source coverage.
+
+`npm run ci -- --coverage` itself stops at its existing `spawnSync npm ENOENT` boundary. Its syntax/configuration phase completed, and coverage/build stages were run directly rather than claiming CI passed. On this Windows ARM64 host, missing x64 optional build binaries were restored with `npm ci --cpu=x64 --no-audit --no-fund`, and the successful dry run used the installed x64 `ESBUILD_BINARY_PATH`. Install-script approval controls were not changed. Full CI/current-head review remain prerequisites before merge; no live provider or production behavior was verified.
 
 ## Provider-Neutral Composition (#107–#111)
 
@@ -59,8 +95,9 @@ Key safety guarantees:
 
 ## Remaining Integration & Live Prerequisites
 
-Before mounting or activating this module in Family Hub:
+Before activating live benefits in Family Hub:
 1. Integrate reviewed upstream provider adapters and financial reconciliation (#107–#111) into a reviewed `loadSnapshot` composer.
 2. Add reviewed D1 persistence migrations for manual confirmations, reminder delivery ledger, and write idempotency receipts.
-3. Wire verified Cloudflare Access / `src/policy.js` actor resolution and explicit UI consent flows for manual confirmations and supported write actions.
-4. Validate end-to-end behavior in local Wrangler/D1 with synthetic fixtures before any owner-approved production rollout.
+3. Preserve the API's verified Cloudflare Access / `src/policy.js` owner boundary and add exact UI consent flows for persisted manual confirmations and supported write actions.
+4. Add an owner-private delivery path with durable duplicate-run protection; do not route financial reminders to shared family/parents rooms.
+5. Validate end-to-end behavior in local Wrangler/D1 with synthetic fixtures before any separately owner-approved production rollout.

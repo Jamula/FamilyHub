@@ -1,4 +1,5 @@
 import {taskAPI} from './tasks.js';
+import {createBenefitsAPI} from './benefits/api.js';
 import {feedbackAPI} from './feedback.js';
 import {instrumentRequest,instrumentScheduled,diagnosticsAPI,browserDiagnosticsAPI} from './telemetry.js';
 import {pushAPI,publishNotices} from './push.js';
@@ -34,6 +35,7 @@ export async function auditIdentity(request,env,user){
 }
 export async function api(request,env,user,ctx,id){
  const url=new URL(request.url), path=url.pathname;
+ if(path==='/api/benefits'||path.startsWith('/api/benefits/'))return createBenefitsAPI({enabled:env.BENEFITS_DASHBOARD_ENABLED==='true'})(request,user);
  if(path==='/api/tasks'||path.startsWith('/api/tasks/'))return taskAPI(request,env,user);
  if(path==='/api/feedback'||path.startsWith('/api/feedback/'))return feedbackAPI(request,env,user);
  if(path==='/api/diagnostics/browser')return browserDiagnosticsAPI(request,env,user,{id,ctx});
