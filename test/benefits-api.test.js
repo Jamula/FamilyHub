@@ -200,3 +200,27 @@ test('simultaneous requests have isolated snapshots and preserve partial redempt
  assert.ok(results.every(view => view.relevantBenefits[0].remainingValueCents === 1000));
  assert.ok(results.every(view => view.relevantBenefits[0].redeemedValueCents === 500));
 });
+test('a concurrent committed request replays after the first receipt lookup misses', async t => {
+ for (const changed of [false, true]) {
+  const {env, store} = fixture(t), payload = {benefits: [benefit()]}, requestId = crypto.randomUUID();
+  const {data} = await preview(env, 'import', payload);
+  const firstPayload = changed ? {benefits: [benefit({totalValueCents: 1000})]} : payload;
+  const firstReview = changed ? (await preview(env, 'import', firstPayload)).data : data;
+  let firstReceipt = true, committed = false;
+  const interleaved = {...store, async receipt(...args) {
+   if (firstReceipt) { firstReceipt = false; return null; }
+   return store.receipt(...args);
+  }, async load(owner) {
+   if (!committed) {
+    committed = true;
+    assert.equal((await commit(env, firstReview, firstPayload, requestId)).status, 200);
+   }
+   return store.load(owner);
+  }};
+  const response = await benefitsAPI(request('/commit', {payload, reviewToken: data.reviewToken, requestId, confirmExactAction: true}), env, OWNER, {now: () => NOW, store: interleaved});
+  const result = await response.json();
+  assert.equal(response.status, changed ? 409 : 200);
+  if (changed) assert.equal(result.code, 'request_conflict');
+  else { assert.equal(result.replayed, true); assert.equal(result.version, 1); }
+ }
+});

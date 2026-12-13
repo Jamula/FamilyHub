@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {emptyState, normalizeImport, normalizeProfile, applyConfirmation} from '../src/benefits/composition.js';
 import {planPrivateReminders, deliverPrivateBenefitsReminders} from '../src/benefits/reminders.js';
+import {digest} from '../src/benefits/storage.js';
 import {fixture, OWNER, NOW, benefit, evidence} from './benefits-fixtures.js';
 
 function reminderState(nowMs = NOW, overrides = {}) {
@@ -77,4 +78,12 @@ test('timezone month-end boundaries respect local date, DST, leap years and expl
   assert.equal(plan.length, 1, at); assert.equal(plan[0].expiresAt, new Date(expiry).toISOString());
   assert.deepEqual(await planPrivateReminders(state, OWNER.id, Date.parse(expiry)), []);
  }
+});
+test('private notice identities depend on the vault secret rather than guessable benefit metadata', async () => {
+ const state = reminderState(), plan = await planPrivateReminders(state, OWNER.id, NOW), ids = [];
+ const store = {reminderOwners: async () => [OWNER.id], load: async () => ({state, version: 1}), addNotice: async (_owner, _version, id) => { ids.push(id); return true; }};
+ for (const key of ['x', 'x', 'y']) await deliverPrivateBenefitsReminders({BENEFITS_ENABLED: 'true', GOOGLE_VAULT_KEY: btoa(key.repeat(32))}, {now: () => NOW, store});
+ assert.equal(ids[0], ids[1]); assert.notEqual(ids[0], ids[2]);
+ assert.notEqual(ids[0], await digest([OWNER.id, plan[0].benefitDedupeKey, plan[0].expiresAt]));
+ await assert.rejects(deliverPrivateBenefitsReminders({BENEFITS_ENABLED: 'true'}, {now: () => NOW, store}), /Vault not configured/);
 });

@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {generateKeyPair, exportJWK, SignJWT} from 'jose';
-import worker, {deliverScheduled} from '../src/worker.js';
-import {fixture} from './benefits-fixtures.js';
+import worker, {deliverScheduled, auditIdentity} from '../src/worker.js';
+import {fixture, benefit, NOW, OWNER} from './benefits-fixtures.js';
+import {emptyState, normalizeImport, normalizeProfile, applyConfirmation} from '../src/benefits/composition.js';
 
 test('production Worker enforces Access and owner policy before benefits APIs and static page', async t => {
  const {env, db} = fixture(t);
@@ -33,4 +34,25 @@ test('benefits scheduler failure cannot suppress existing scheduled work or leak
  await deliverScheduled(env);
  assert.equal(seen.some(q => q.startsWith('INSERT OR IGNORE INTO notifications')), true);
  assert.equal(seen.some(q => q.startsWith('SELECT owner_id FROM benefits_state')), true);
+});
+test('benefits mutations record only existing identity provenance before processing', async () => {
+ const calls = [], env = {DB: {prepare(sql) { return {bind(...args) { calls.push({sql, args}); return {run: async () => ({success: true})}; }}; }}};
+ for (const path of ['/api/benefits/preview', '/api/benefits/commit', '/api/benefits/notices/acknowledge']) {
+  await auditIdentity(new Request('https://hub.test' + path, {method: 'POST', headers: {origin: 'https://hub.test'}, body: '{"private":"must-not-be-audited"}'}), env, {...OWNER, signInEmail: 'owner@example.test'});
+ }
+ assert.equal(calls.length, 3);
+ assert.doesNotMatch(JSON.stringify(calls), /must-not-be-audited/);
+ assert.deepEqual(calls.map(c => c.args[3]), ['/api/benefits/preview', '/api/benefits/commit', '/api/benefits/notices/acknowledge']);
+});
+test('shared scheduling failure still produces eligible private notices and preserves the original error', async t => {
+ const {env, store} = fixture(t);
+ let state = {...emptyState(), dataset: normalizeImport({benefits: [benefit()]}, NOW), profile: normalizeProfile({subscriptions: ['streamco']})};
+ state.settings.enabled = true;
+ state = applyConfirmation(state, {benefitId: 'ben-one', status: 'verified_unused', redeemedCents: 0, observedAt: new Date(NOW).toISOString()}, NOW);
+ await store.save(OWNER.id, 0, state, 'setup-request', 'setup');
+ const failure = Error('synthetic shared delivery failure');
+ const healthy = env.DB;
+ env.DB = {...healthy, async batch() { throw failure; }};
+ await assert.rejects(deliverScheduled(env, {now: () => NOW}), error => error === failure);
+ assert.equal((await store.notices(OWNER.id)).length, 1);
 });

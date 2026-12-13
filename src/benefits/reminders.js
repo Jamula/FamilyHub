@@ -1,6 +1,17 @@
 import {createBenefitsDashboard} from './dashboard.js';
 import {composeBenefits} from './composition.js';
-import {createBenefitsStore, digest} from './storage.js';
+import {createBenefitsStore} from './storage.js';
+import {unbase64} from '../vault.js';
+
+async function noticeDigest(env, value) {
+ const bytes = unbase64(env.GOOGLE_VAULT_KEY || '');
+ if (bytes.length !== 32) throw Error('Vault not configured');
+ const encoder = new TextEncoder();
+ const material = await crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveKey']);
+ const key = await crypto.subtle.deriveKey({name: 'HKDF', hash: 'SHA-256', salt: encoder.encode('benefits:notices:v1'), info: encoder.encode('deduplication')}, material, {name: 'HMAC', hash: 'SHA-256', length: 256}, false, ['sign']);
+ const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(JSON.stringify(value)));
+ return Array.from(new Uint8Array(signature), byte => byte.toString(16).padStart(2, '0')).join('');
+}
 
 export async function planPrivateReminders(state, ownerId, nowMs) {
  if (!state.settings.enabled) return [];
@@ -30,7 +41,7 @@ export async function deliverPrivateBenefitsReminders(env, {now = () => Date.now
   const {state, version} = await store.load(ownerId);
   const nowMs = now();
   for (const reminder of await planPrivateReminders(state, ownerId, nowMs)) {
-   const noticeId = await digest([ownerId, reminder.benefitDedupeKey, reminder.expiresAt]);
+   const noticeId = await noticeDigest(env, [ownerId, reminder.benefitDedupeKey, reminder.expiresAt]);
    if (await store.addNotice(ownerId, version, noticeId, new Date(nowMs).toISOString())) inserted++;
   }
  }

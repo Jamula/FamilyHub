@@ -170,7 +170,16 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
   let pending = 0, unutilizedValueCents = 0;
   if (['statement_credit', 'membership_credit'].includes(b.entitlementType)) {
    const engine = createBenefitsReconciliationEngine({enabled: true, authorize: async principal => principal.id === actor.id && principal.role === 'owner', now: () => nowMs});
-   const transactions = evidence.filter(e => ['posted_charge', 'posted_credit', 'pending_charge', 'refund'].includes(e.kind)).map(e => ({
+   let financial = evidence.filter(e => ['posted_charge', 'posted_credit', 'pending_charge', 'refund'].includes(e.kind));
+   if (b.expiresAt < b.cycleEnd) {
+    const qualifyingCharges = financial.filter(e => e.kind === 'posted_charge' && e.occurredAt >= b.cycleStart && e.occurredAt < b.expiresAt);
+    financial = financial.filter(e => {
+     if (['posted_charge', 'pending_charge'].includes(e.kind)) return e.occurredAt < b.expiresAt;
+     if (e.kind === 'posted_credit' && e.occurredAt >= b.expiresAt) return qualifyingCharges.some(c => c.occurredAt <= e.occurredAt && (!e.linkedChargeId || e.linkedChargeId === c.referenceId));
+     return true;
+    });
+   }
+   const transactions = financial.map(e => ({
     id: e.referenceId, benefitId: b.id, accountId: b.accountIdentity, amountCents: e.amountCents, merchant: b.merchant,
     type: e.kind === 'posted_credit' ? 'credit' : e.kind === 'refund' ? 'refund' : 'charge', status: e.kind === 'pending_charge' ? 'pending' : 'posted',
     postedAt: e.occurredAt, authorizedAt: e.occurredAt, ...(e.linkedChargeId ? {linkedChargeId: e.linkedChargeId} : {})
@@ -217,14 +226,14 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
   const newestActivity = Math.max(0, ...evidence.filter(e => !e.kind.startsWith('tracker_')).map(e => Date.parse(e.occurredAt)));
   if (confirmation && Date.parse(confirmation.observedAt) >= newestActivity) {
    redeemed = confirmation.redeemedCents;
+   unutilizedValueCents = confirmation.remainingCents === null ? 0 : b.totalValueCents - redeemed - confirmation.remainingCents;
    if (confirmation.status === 'verified_redeemed' || nowMs - Date.parse(confirmation.observedAt) <= DAY) {
     status = confirmation.status;
     remaining = confirmation.remainingCents;
-    unutilizedValueCents = remaining === null ? 0 : b.totalValueCents - redeemed - remaining;
     reason = 'Owner manual confirmation';
    } else { status = 'unverified'; remaining = null; reason = 'Manual confirmation is stale'; }
   }
-  const observedAt = confirmation?.observedAt ?? evidence.map(e => e.occurredAt).sort().at(-1) ?? null;
+  const observedAt = [confirmation?.observedAt, ...evidence.map(e => e.occurredAt)].filter(Boolean).sort().at(-1) ?? null;
   const sourceState = observedAt ? nowMs - Date.parse(observedAt) <= DAY ? 'fresh' : 'stale' : 'unavailable';
   const dashboard = createBenefitsDashboard({enabled: true, resolveActor: async () => actor});
   const normalized = {...b, ownerId: actor.id, entitlementType: b.entitlementType === 'wallet_cash' ? 'wallet_credit' : b.entitlementType, expiresAt: b.expiresAt ?? b.cycleEnd, dedupeKey: key, perOrderCapCents: b.perOrderCapCents ?? undefined};

@@ -14,6 +14,9 @@ review the exact change, and explicitly save it. A manual addition also uses a
 complete dataset replacement: **all previous confirmations are cleared**. Keep
 corrections/evidence in the reviewed import, then reconfirm current balances.
 Preferences and reminder settings are preserved by imports.
+The basic manual form does not capture conditional minimum-spend terms. Use the
+reviewed JSON import with explicit `minimumSpendCents` for those offers; do not
+enter a conditional offer as an unconditional grant.
 
 The four statuses are `verified_redeemed` (exhausted, zero remaining),
 `verified_unused` (fresh explicit owner confirmation of remaining value),
@@ -33,7 +36,11 @@ Use only existing subscriptions/habits; the dashboard never purchases anything.
 
 Statement/membership records reuse financial reconciliation. Lyft receipt
 interpretation, Uber funding classification and DoorDash promo-unit accounting
-reuse existing domain helpers. For DoorDash, a smaller discounted order consumes
+reuse existing domain helpers. An explicit statement expiry before calendar
+cycle end excludes later charges; later credits must have an eligible earlier
+charge. Historical redeemed and forfeited promo value survives freshness expiry,
+while uncertain remaining balances become unknown.
+For DoorDash, a smaller discounted order consumes
 one unit and forfeits its unused cap: a $6.50 redemption of a $10 unit records
 $6.50 redeemed and $3.50 forfeited, not $10 redeemed. Manual promo confirmations
 require explicit remaining cents representing whole remaining units.
@@ -137,6 +144,10 @@ entitlement/cycle and cannot overwrite a newer observation. A settings payload i
 `habitCategories`, `mutedMerchants`, `mutedCategories`; reminder fields are
 `enabled`, `timeZone`, `daysBeforeExpiry`, `monthEndLeadDays`,
 `minRemainingValueCents`. Omitted settings/profile fields reset to their defaults.
+The browser timestamps confirmations from the server view clock plus monotonic
+elapsed time rather than the device wall clock; future-dated records remain
+rejected by the API. A normal expired review discards only that review and keeps
+the authenticated draft available for another preview.
 
 Commit binds actor, action, exact payload digest, expiry and expected version.
 Use one UUID request ID per reviewed action and retain it across ambiguous retries.
@@ -153,6 +164,10 @@ primitives (`GOOGLE_VAULT_KEY`) with distinct owner/version/request associated d
 This reuses encryption configuration, **not Google account access**. Owner IDs,
 versions, request IDs, reminder opt-in, generic notice IDs/times and acknowledgment
 metadata are not encrypted; benefit details are never shared-room records.
+Notice identifiers use HMAC-SHA-256 with a domain-separated HKDF key derived
+from the existing vault key, preventing offline guesses from public hashes.
+Recognized benefit mutations reuse the existing restricted identity-attempt
+audit, without copying financial payloads.
 
 ## Private reminders and browser privacy
 
@@ -172,6 +187,9 @@ The browser verifies identity before and after financial requests, discards late
 responses after identity changes, clears sensitive UI/inputs when hidden, and
 uses text rendering rather than HTML injection. It uses no browser persistence,
 financial URL parameters, diagnostic capture or feedback integration.
+Hidden tabs cannot be re-opened by late commit/acknowledgment refreshes. Private
+notice planning also runs after a shared scheduling failure, while preserving
+the original shared-job error rather than silently swallowing it.
 
 ## Verification and rollout boundary
 
@@ -210,7 +228,7 @@ $tests = (Get-ChildItem test -Filter 'benefits-*.test.js').FullName
 node --test --experimental-test-coverage --test-coverage-include=src/benefits/*.js --test-coverage-include=public/benefits.js $tests
 ```
 
-**The full CI gate is not passing.** `npm run ci -- --coverage` passes its
+**The recorded local Windows CI invocation did not pass.** `npm run ci -- --coverage` passes its
 syntax phase but cannot launch bare `npm` through the existing Windows
 `spawnSync(..., {shell: false})` runner (`ENOENT`). Running
 `npm run test:coverage` directly produced **631 tests: 588 passed, 41 failed,
@@ -221,7 +239,7 @@ had a synthetic loopback MCP authorization failure; its three-test file passed
 when rerun alone on both candidate and unchanged HEAD. That intermittent failure
 remains unexplained, not silently counted as passing. Two Chromium consent
 checks were skipped; real-browser consent acceptance remains unverified locally.
-No benefits tests failed.
+No benefits tests failed in that initial implementation run.
 
 The failed full run reported **98.38% lines, 92.82% branches, 96.34% functions**
 for executed repository source. This is observational coverage, not a passing
@@ -230,6 +248,22 @@ instrumentation and child processes have limits described in [CI/CD](CICD.md).
 The unchanged CardPointers library measured **88.75% branch coverage** in the
 focused run, below the 90% critical-component target; that existing gap is not
 remediated by this slice. No coverage target or deployment gate was weakened.
+
+### Review corrections
+
+Nine focused regressions reproduced defects in the original candidate and now
+pass: hidden mutation completions, expired-review recovery, device clock skew,
+concurrent receipt replay, early statement expiry, historical promo forfeiture
+and observation freshness, secret-derived notice IDs, identity auditing and
+independent private scheduling. The basic manual-form layout is unchanged;
+conditional minimum-spend terms remain supported through reviewed JSON import.
+
+The corrected benefits selection passes **161 tests with no skips**, including
+local workerd/D1 and independent-thread concurrency. Selected source measures
+**98.98% lines, 93.79% branches and 97.68% functions**; the unchanged CardPointers
+branch gap remains. The dry-run build passed. The local pinned CI invocation
+still encounters the existing Windows bare-npm launch failure; these local
+results do not override current-head required checks on GitHub.
 
 No live provider discovery, credentials, subscription, deployment, remote
 migration or additional spending is authorized by this implementation.

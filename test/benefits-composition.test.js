@@ -87,3 +87,32 @@ test('strict import validation rejects malformed, unsafe and self-authorizing ev
  const normalized = normalizeImport({benefits: [one]}, NOW);
  assert.deepEqual(normalizeImport(JSON.parse(JSON.stringify(normalized)), NOW), normalized);
 });
+test('early statement expiry excludes later charges but permits credits for qualifying earlier charges', async () => {
+ const b = benefit({expiresAt: '2026-12-15T00:00:00Z'});
+ for (const linked of [true, false]) {
+  for (const [at, expected] of [['2026-12-14T12:00:00Z', 1500], ['2026-12-15T00:00:00Z', 0], ['2026-12-20T12:00:00Z', 0]]) {
+   const entries = [evidence('posted_charge', 1500, {occurredAt: at}), evidence('posted_credit', 1500, {occurredAt: '2026-12-21T12:00:00Z', ...(linked ? {linkedChargeId: 'ref-posted_charge'} : {})})];
+   const item = (await composeBenefits(state([b], entries), OWNER, NOW)).items[0];
+   assert.equal(item.redeemedValueCents, expected, `${at} linked=${linked}`);
+   if (!expected) { assert.equal(item.status, 'unverified'); assert.equal(item.pendingValueCents, 0); }
+  }
+ }
+ const refunded = (await composeBenefits(state([b], [
+  evidence('posted_charge', 1500, {occurredAt: '2026-12-14T12:00:00Z'}),
+  evidence('posted_credit', 1500, {occurredAt: '2026-12-16T12:00:00Z', linkedChargeId: 'ref-posted_charge'}),
+  evidence('refund', 1500, {occurredAt: '2026-12-20T12:00:00Z', linkedChargeId: 'ref-posted_charge'})
+ ]), OWNER, NOW)).items[0];
+ assert.equal(refunded.redeemedValueCents, 0);
+});
+test('stale manual promo observations preserve historical forfeiture and fresh activity determines source age', async () => {
+ const promo = benefit({provider: 'doordash', merchant: 'doordash', category: 'non_restaurant', entitlementType: 'promo_credit', totalValueCents: 2000, perOrderCapCents: 1000, maxRedemptions: 2});
+ let s = applyConfirmation(state([promo]), {benefitId: promo.id, status: 'verified_unused', redeemedCents: 650, remainingCents: 1000, observedAt: new Date(NOW).toISOString()}, NOW);
+ let item = (await composeBenefits(s, OWNER, NOW + 86400001)).items[0];
+ assert.equal(item.status, 'unverified'); assert.equal(item.remainingValueCents, null);
+ assert.equal(item.redeemedValueCents, 650); assert.equal(item.unutilizedValueCents, 350);
+ s = applyConfirmation(state(), {benefitId: 'ben-one', status: 'verified_unused', redeemedCents: 0, observedAt: '2026-12-20T12:00:00Z'}, NOW);
+ s.dataset = normalizeImport({benefits: [benefit()], evidence: [evidence('posted_charge', 1500, {occurredAt: new Date(NOW).toISOString()}), evidence('posted_credit', 1500, {occurredAt: new Date(NOW).toISOString()})]}, NOW);
+ item = (await composeBenefits(s, OWNER, NOW)).items[0];
+ assert.equal(item.status, 'verified_redeemed'); assert.equal(item.sourceFreshness.state, 'fresh');
+ assert.equal(item.sourceFreshness.observedAt, new Date(NOW).toISOString());
+});
