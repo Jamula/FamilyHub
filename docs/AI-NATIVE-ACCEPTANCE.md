@@ -93,5 +93,5 @@ Issue #37 can be accepted only when each participant has completed one useful co
 
 Record the owner's usefulness decision explicitly, including whether unresolved friction prevents expansion. There is no prescribed speed or intervention-count threshold: actual durations and interventions inform the owner's decision, but completing the steps never implies acceptance. Keep the issue open while that decision is pending or any intended participant remains blocked.
 
-Passing CI, merging the integration, observing a deployment, using one person's account, or completing a website self-check does not satisfy these criteria. If any required client or participant is blocked, keep #37 open and record the missing capability or sanitized pass/block status. The final decision to accept usefulness belongs to the owner and participants.
+Passing CI, merging the integration, observing a deployment, using one person's account, or completing a website self-check does not satisfy these criteria. If any required client or participant is blocked, keep #37 open and record the missing capability or sanitized pass/block status. The final decision to accept usefulness belongs to the owner, informed by participant feedback.
 
