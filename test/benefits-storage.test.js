@@ -70,6 +70,37 @@ test('private notice insertion rechecks opt-in and snapshot version atomically a
  assert.deepEqual(await store.reminderOwners(), []);
  assert.equal(await store.addNotice(OWNER.id, 2, 'after-revoke', '2026-12-28T00:00:00Z'), false);
 });
+test('acknowledging bounded stable notice pages exposes all pending notices without crossing owners', async t => {
+ const db = new DatabaseSync(':memory:'); t.after(() => db.close());
+ db.exec(readFileSync(new URL('../migrations/0011_benefits.sql', import.meta.url), 'utf8'));
+ const store = createBenefitsStore({DB: wrapDatabase(db)});
+ const insert = db.prepare('INSERT INTO benefits_notices(owner_id,notice_id,created) VALUES(?,?,?)');
+ for (const owner of [OWNER.id, 'another-owner']) {
+  db.prepare('INSERT INTO benefits_state(owner_id,version,ciphertext) VALUES(?,0,?)').run(owner, 'synthetic');
+  for (let i = 204; i >= 0; i--) insert.run(owner, `notice-${String(i).padStart(3, '0')}`, '2026-12-28T00:00:00Z');
+ }
+ insert.run(OWNER.id, 'older-notice', '2026-12-27T00:00:00Z');
+ const first = await store.notices(OWNER.id);
+ assert.equal(first.length, 100);
+ assert.deepEqual(first.map(n => n.id), Array.from({length: 100}, (_, i) => `notice-${String(i).padStart(3, '0')}`));
+ assert.deepEqual(await store.notices(OWNER.id), first);
+ await store.acknowledge('another-owner', first[0].id);
+ assert.equal((await store.notices(OWNER.id))[0].acknowledged, false);
+ const reviewed = new Set();
+ for (const count of [100, 100, 6]) {
+  const page = await store.notices(OWNER.id);
+  assert.equal(page.length, 100);
+  const pending = page.filter(n => !n.acknowledged);
+  assert.equal(pending.length, count);
+  assert.ok(page.slice(0, count).every(n => !n.acknowledged));
+  for (const notice of pending) { assert.equal(reviewed.has(notice.id), false); reviewed.add(notice.id); }
+  await Promise.all(pending.map(n => store.acknowledge(OWNER.id, n.id)));
+ }
+ assert.equal(reviewed.size, 206);
+ assert.ok(reviewed.has('older-notice'));
+ assert.ok((await store.notices(OWNER.id)).every(n => n.acknowledged));
+ assert.equal((await store.notices('another-owner')).filter(n => !n.acknowledged).length, 100);
+});
 test('unavailable vault, missing schema, and malformed D1 responses fail closed', async t => {
  const {env, store} = fixture(t);
  await assert.rejects(createBenefitsStore({...env, GOOGLE_VAULT_KEY: ''}).save(OWNER.id, 0, emptyState(), 'request', 'fp'), /Vault not configured/);

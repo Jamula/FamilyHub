@@ -55,7 +55,7 @@ export function createBenefitsStore(env) {
    return assertResult(result) === 1;
   },
   async notices(owner) {
-   const result = await db.prepare('SELECT notice_id,created,acknowledged FROM benefits_notices WHERE owner_id=? ORDER BY created DESC LIMIT 100').bind(owner).all();
+   const result = await db.prepare('SELECT notice_id,created,acknowledged FROM benefits_notices WHERE owner_id=? ORDER BY acknowledged ASC,created DESC,notice_id ASC LIMIT 100').bind(owner).all();
    if (result.success !== true || !Array.isArray(result.results)) throw new BenefitsError('benefits_storage_unavailable', 503);
    return result.results.map(row => ({id: row.notice_id, created: row.created, acknowledged: row.acknowledged === 1, message: 'A private benefits review is ready. Check existing plans; no purchase is necessary.'}));
   },

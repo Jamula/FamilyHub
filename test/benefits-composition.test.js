@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {normalizeImport, emptyState, composeBenefits, applyConfirmation, normalizeSettings, normalizeProfile} from '../src/benefits/composition.js';
+import {normalizeImport, emptyState, composeBenefits, applyConfirmation, normalizeSettings, normalizeProfile, benefitKey} from '../src/benefits/composition.js';
 import {NOW, OWNER, benefit, evidence} from './benefits-fixtures.js';
 
 function state(benefits = [benefit()], entries = [], extra = {}) {
@@ -185,4 +185,94 @@ test('invalid statement definitions are rejected before producing non-finite rec
   const s = state([benefit({entitlementType})]); s.dataset.benefits[0].totalValueCents = 0;
   await assert.rejects(composeBenefits(s, OWNER, NOW), /invalid_statement_benefit/);
  }
+});
+test('non-string currencies are rejected with and without Lyft redemption evidence', () => {
+ for (const currency of [['USD'], {toString: () => 'USD'}, 123, null]) {
+  for (const entries of [[], [evidence('promo_redemption', 500, {subtotalCents: 500, cardChargedCents: 0})]]) {
+   assert.throws(() => normalizeImport({benefits: [benefit({currency, provider: 'lyft', merchant: 'lyft', entitlementType: 'promo_credit'})], evidence: entries}, NOW), /invalid_benefit/);
+  }
+ }
+});
+test('wallet and promotion evidence must match the entitlement mechanism', async () => {
+ for (const [provider, entitlementType, kind, extra] of [
+  ['uber', 'wallet_credit', 'wallet_redemption', {}],
+  ['manual', 'wallet_cash', 'wallet_redemption', {expiresAt: null}],
+  ['lyft', 'wallet_cash', 'wallet_redemption', {expiresAt: null}],
+  ['lyft', 'promo_credit', 'promo_redemption', {}],
+  ['doordash', 'promo_credit', 'promo_redemption', {category: 'restaurant', perOrderCapCents: 1500}]
+ ]) {
+  const b = benefit({provider, merchant: provider, entitlementType, ...extra});
+  const entry = evidence(kind, 1500, {subtotalCents: 1500, cardChargedCents: 0});
+  const wrongKind = kind === 'wallet_redemption' ? 'promo_redemption' : 'wallet_redemption';
+  assert.throws(() => state([b], [{...entry, kind: wrongKind}]), /wrong_evidence_mechanism/, `${provider} ${entitlementType}`);
+  const item = (await composeBenefits(state([b], [entry]), OWNER, NOW)).items[0];
+  assert.equal(item.redeemedValueCents, 1500);
+ }
+});
+test('compact generated keys remain safe, distinct and stable without accepting raw card numbers', async () => {
+ const benefits = ['shop-52', 'shop-53'].map((merchant, index) => benefit({id: `compact-${index}`, entitlementType: 'wallet_credit', accountIdentity: 'a'.repeat(80), promotionTermsKey: 'b'.repeat(80), merchant}));
+ const keys = benefits.map(benefitKey);
+ const view = await composeBenefits(state(benefits), OWNER, NOW);
+ assert.equal(view.items.length, 2);
+ assert.notEqual(keys[0], keys[1]);
+ assert.deepEqual(benefits.map(benefitKey), keys);
+ for (const key of keys) assert.doesNotMatch(key, /\d{13,19}/);
+ assert.throws(() => state([benefit({...benefits[0], merchant: 'shop-4111111111111111'})]), /invalid_text/);
+ assert.throws(() => state([benefit({...benefits[0], accountIdentity: 'a4111111111111111'})]), /invalid_text/);
+});
+test('early-expiry rejected overclaims do not hide later eligible reimbursements', async () => {
+ const b = benefit({expiresAt: '2026-12-15T00:00:00Z'});
+ for (const linked of [false, true]) {
+  for (const refund of [0, 500]) {
+   const entries = [
+    evidence('posted_charge', 1000 + refund, {occurredAt: '2026-12-10T00:00:00Z'}),
+    evidence('posted_credit', 1500, {referenceId: 'overclaim', occurredAt: '2026-12-12T00:00:00Z', ...(linked ? {linkedChargeId: 'ref-posted_charge'} : {})}),
+    evidence('posted_credit', 1000, {referenceId: 'valid-credit', occurredAt: '2026-12-16T00:00:00Z', ...(linked ? {linkedChargeId: 'ref-posted_charge'} : {})}),
+    ...(refund ? [evidence('refund', refund, {occurredAt: '2026-12-20T00:00:00Z', linkedChargeId: 'ref-posted_charge'})] : [])
+   ];
+   const item = (await composeBenefits(state([b], entries), OWNER, NOW)).items[0];
+   assert.equal(item.redeemedValueCents, 1000, `linked=${linked} refund=${refund}`);
+   assert.equal(item.pendingValueCents, 0);
+   assert.equal(item.status, 'unverified');
+   assert.equal(item.remainingValueCents, null);
+  }
+ }
+});
+test('early-expiry linked-first allocation covers the precise unequal-charge example', async () => {
+ const b = benefit({expiresAt: '2026-12-15T00:00:00Z'});
+ const entries = [
+  evidence('posted_charge', 1000, {referenceId: 'large-charge', occurredAt: '2026-12-10T00:00:00Z'}),
+  evidence('posted_charge', 500, {referenceId: 'small-charge', occurredAt: '2026-12-11T00:00:00Z'}),
+  evidence('posted_credit', 500, {referenceId: 'unlinked-credit', occurredAt: '2026-12-12T00:00:00Z'}),
+  evidence('posted_credit', 1000, {referenceId: 'linked-credit', occurredAt: '2026-12-13T00:00:00Z', linkedChargeId: 'large-charge'})
+ ];
+ const item = (await composeBenefits(state([b], entries), OWNER, NOW)).items[0];
+ assert.equal(item.redeemedValueCents, 1500);
+ assert.equal(item.pendingValueCents, 0);
+ assert.equal(item.status, 'verified_redeemed');
+});
+test('early-expiry recovery retains posting eligibility, cross-window ambiguity and the entitlement cap', async () => {
+ const b = benefit({expiresAt: '2026-12-15T00:00:00Z'});
+ const now = Date.parse('2027-01-20T00:00:00Z');
+ const charge = evidence('posted_charge', 1000, {occurredAt: '2026-12-10T00:00:00Z'});
+ const overclaim = evidence('posted_credit', 1500, {referenceId: 'overclaim', occurredAt: '2026-12-12T00:00:00Z'});
+ for (const [at, extra] of [
+  ['2026-12-09T00:00:00Z', []],
+  ['2027-01-16T00:00:00Z', []],
+  ['2026-12-11T00:00:00Z', [evidence('posted_charge', 1000, {referenceId: 'prior-charge', occurredAt: '2026-11-30T00:00:00Z'})]]
+ ]) {
+  const s = {...emptyState(), dataset: normalizeImport({benefits: [b], evidence: [charge, overclaim, evidence('posted_credit', 1000, {referenceId: 'ineligible-credit', occurredAt: at}), ...extra]}, now)};
+  const item = (await composeBenefits(s, OWNER, now)).items[0];
+  assert.equal(item.redeemedValueCents, 0, at);
+  assert.equal(item.pendingValueCents, 1000);
+ }
+ const item = (await composeBenefits(state([b], [
+  {...charge, amountCents: 2000},
+  {...overclaim, occurredAt: '2026-12-09T00:00:00Z'},
+  evidence('posted_credit', 1000, {referenceId: 'valid-one', occurredAt: '2026-12-13T00:00:00Z'}),
+  evidence('posted_credit', 1000, {referenceId: 'valid-two', occurredAt: '2026-12-14T00:00:00Z'})
+ ]), OWNER, NOW)).items[0];
+ assert.equal(item.redeemedValueCents, 1500);
+ assert.equal(item.pendingValueCents, 0);
+ assert.equal(item.status, 'verified_redeemed');
 });

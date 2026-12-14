@@ -41,7 +41,8 @@ cycle end excludes later charges; later credits must have an eligible earlier
 charge. Credit attribution is bounded by eligible reconciled net charges and
 prior allocations. Explicitly linked credits reserve their charge capacity before
 unlinked credits are distributed, and each credit can use only charges posted
-at or before that credit. An unsupported credit remains unverified. Historical redeemed
+at or before that credit. Rejected overclaims cannot consume the grant cap and
+hide later valid credits. An unsupported credit remains unverified. Historical redeemed
 and forfeited promo value survives freshness expiry and an unknown manual remainder,
 while uncertain remaining balances become unknown.
 For DoorDash, a smaller discounted order consumes
@@ -72,6 +73,8 @@ physical representation to one canonical account; chains/cycles are rejected.
 Identical same-account/terms/type/currency/cycle sightings collapse without
 summing grants. Conflicting definitions reject the import. Distinct card accounts,
 promotion terms, currencies and entitlement mechanisms stay separate.
+Generated compact keys use an encoding that cannot create card-number-like digit
+runs; this does not relax validation of imported identifiers or raw card numbers.
 
 | Benefit field | Contract |
 | --- | --- |
@@ -80,7 +83,7 @@ promotion terms, currencies and entitlement mechanisms stay separate.
 | `merchant`, `category` | Trimmed text, at most 80 characters; case-folded; category defaults to `general` |
 | `provider` | `manual` (default), `cardpointers`, `uber`, `lyft`, `doordash`; labels only |
 | `entitlementType` | `statement_credit`, `membership_credit`, `wallet_credit`, `promo_credit`, `wallet_cash` |
-| `totalValueCents`, `currency` | Integer 0-100000000 (positive for statement/membership credits) and explicit uppercase three-letter code |
+| `totalValueCents`, `currency` | Integer 0-100000000 (positive for statement/membership credits) and an explicit uppercase three-letter string code; no coercion |
 | `cycleStart`, `cycleEnd` | Strict UTC ISO instants with seconds, optional milliseconds; half-open window |
 | `expiresAt` | Defaults to cycle end; must fall after start and at/before end; null only for cash |
 | `cadence` | `monthly` (default) or `annual`; statement/membership windows must match |
@@ -100,6 +103,8 @@ Timestamps cannot be future-dated; tracker observations cannot precede the targe
 cycle. Wallet/promo records require subtotal and card
 amount, occur within the benefit's expiry window, and cannot target statement
 mechanisms. Financial records cannot target wallet/promo mechanisms.
+`wallet_redemption` applies only to wallet credit/cash; `promo_redemption`
+applies only to promotion credit. Evidence kinds cannot be interchanged.
 Inconsistent Uber funding splits are invalid input, not service outages.
 The full 160-character title is preserved; DoorDash's internal label uses its
 existing shorter limit without shortening the dashboard title.
@@ -138,7 +143,7 @@ same-origin JSON and exact method allowlists.
 | Route | Request / result |
 | --- | --- |
 | `GET /api/benefits` | Composed view, normalized dataset and current version |
-| `GET /api/benefits/notices` | At most 100 generic private notices, newest first |
+| `GET /api/benefits/notices` | At most 100 generic private notices, unacknowledged first with stable ordering |
 | `POST /api/benefits/preview` | `{action, payload, expectedVersion}`; no persistence; encrypted ten-minute review token |
 | `POST /api/benefits/commit` | `{reviewToken, payload, requestId, confirmExactAction: true}` |
 | `POST /api/benefits/notices/acknowledge` | `{noticeId}` scoped to the current owner |
@@ -191,10 +196,15 @@ instant. Forfeited promo cents are unavailable and do not meet value thresholds.
 Concurrent scheduler ticks insert at most one notice per owner/entitlement/expiry,
 rechecking state version and opt-in atomically before insertion. Revocation or
 dataset edits stop stale plans. Existing notices remain available for review.
+Acknowledging the visible notices exposes older unacknowledged notices without
+changing the page size or adding a pagination interaction.
 
 Delivery is a fixed generic message in the dedicated owner-private page only.
 There is no shared chat, push, email, calendar event, provider message or external
 write. Scheduler failures emit fixed metadata without financial content.
+A private benefits failure makes an otherwise successful scheduled job fail
+with a fixed safe message so scheduled-error diagnostics can record it. If
+shared scheduling also failed, its original error remains authoritative.
 The browser verifies identity before and after financial requests, discards late
 responses after identity changes, clears sensitive UI/inputs when hidden, and
 uses text rendering rather than HTML injection. It uses no browser persistence,
@@ -308,6 +318,24 @@ normal merge preserving that work, the complete benefits selection passed
 Selected source measured **99.00% lines, 93.94% branches and 97.58% functions**.
 CardPointers measured **89.53% branch coverage**, still below the existing
 90% component target; that independent gap is not remediated by this correction.
+
+The latest review correction rejects non-string currencies and mismatched
+redemption mechanisms, preserves existing safe compact keys while encoding
+unsafe digests, and retries capped reconciliation without rejected overclaims.
+It also exposes older pending notices and propagates safe private scheduling
+failures without replacing shared-job errors. The reported unequal-charge
+linked/unlinked case was already correct and now has an exact regression.
+The concurrent base integration retains both parking and benefits routes/assets
+and the additive `0011_benefits.sql` migration.
+
+On integrated baseline `4499df202c048b17830b072692e34c91c49ef045`, the combined
+benefits, parking, push, reminder-delivery and reliability selection passed
+**326 tests with zero skips**. Selected benefits source measured **99.00% lines,
+94.06% branches and 97.60% functions**; composition and storage both reached
+100% measured lines. CardPointers remains at **89.53% branches**, below its
+component target. The dry-run build passed. Canonical pinned `npm run ci`
+passed syntax but again failed to launch tests with `spawnSync npm ENOENT`;
+the full local CI suite did not pass.
 
 No live provider discovery, credentials, subscription, deployment, remote
 migration or additional spending is authorized by this implementation.

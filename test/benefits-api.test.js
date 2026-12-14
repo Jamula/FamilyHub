@@ -256,3 +256,28 @@ test('preview never issues a review whose compact commit envelope exceeds the bo
  assert.ok(commitBytes <= 262144 && commitBytes > 261000);
  assert.equal((await benefitsAPI(request('/commit', envelope), env, OWNER, {now: () => NOW})).status, 200);
 });
+test('invalid currency types and mismatched redemption mechanisms fail import preview without persistence', async t => {
+ const {env, db} = fixture(t);
+ for (const [payload, code] of [
+  [{benefits: [benefit({currency: ['USD']})]}, 'invalid_benefit'],
+  [{benefits: [benefit({currency: ['USD'], provider: 'lyft', merchant: 'lyft', entitlementType: 'promo_credit'})], evidence: [evidence('promo_redemption', 500, {subtotalCents: 500, cardChargedCents: 0})]}, 'invalid_benefit'],
+  [{benefits: [benefit({provider: 'doordash', merchant: 'doordash', category: 'restaurant', entitlementType: 'promo_credit', perOrderCapCents: 1500})], evidence: [evidence('wallet_redemption', 500, {subtotalCents: 500, cardChargedCents: 0})]}, 'wrong_evidence_mechanism']
+ ]) {
+  const response = await benefitsAPI(request('/preview', {action: 'import', payload, expectedVersion: 0}), env, OWNER, {now: () => NOW});
+  assert.equal(response.status, 400);
+  assert.equal((await response.json()).code, code);
+ }
+ assert.equal(db.prepare('SELECT count(*) AS n FROM benefits_state').get().n, 0);
+});
+test('safe compact keys support the full import preview, commit and dashboard flow', async t => {
+ const {env} = fixture(t);
+ const payload = {benefits: [benefit({entitlementType: 'wallet_credit', accountIdentity: 'a'.repeat(80), promotionTermsKey: 'b'.repeat(80), merchant: 'shop-52'})]};
+ const {data} = await preview(env, 'import', payload);
+ assert.equal((await commit(env, data, payload)).status, 200);
+ const response = await benefitsAPI(request(), env, OWNER, {now: () => NOW});
+ assert.equal(response.status, 200);
+ const dashboard = await response.json();
+ assert.equal(dashboard.items.length, 1);
+ assert.equal(dashboard.items[0].merchant, 'shop-52');
+ assert.equal(dashboard.items[0].currency, 'USD');
+});
