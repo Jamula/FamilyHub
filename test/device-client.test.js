@@ -50,6 +50,14 @@ test('location is never acquired in the background and attaches rounded coordina
  await d.send('Next message',false);assert.equal(d.requests.findLast(r=>r.path.startsWith('/api/chat')).body.content,'Next message');
  await d.click('clear-location');await d.send('After clearing',true);assert.equal(d.requests.findLast(r=>r.path.startsWith('/api/chat')).body.content,'After clearing');assert.equal(d.elements['location-attach-label'].hidden,true);assert.equal(d.geoCalls.length,1);
 });
+test('opening Settings clears private input and refreshes notification verification',async()=>{
+ const d=await device({permission:'granted'});await d.click('enable-notifications');
+ assert.match(d.elements['notification-state'].textContent,/Notifications enabled/);
+ d.elements['private-question'].value='Synthetic question';d.elements['private-ai-consent'].checked=true;d.elements['private-answer'].textContent='Synthetic answer';
+ await d.settings();
+ assert.equal(d.elements['private-question'].value,'');assert.equal(d.elements['private-ai-consent'].checked,false);assert.equal(d.elements['private-answer'].textContent,'');
+ assert.match(d.elements['notification-state'].textContent,/verify registration/);
+});
 test('denied or unavailable location sends no coordinates and permits a normal message',async()=>{
  for(const code of [1,2,3]){const d=await device({locationError:code});await d.click('enable-location');assert.match(d.elements['location-state'].textContent,code===1?/blocked/:/unavailable/);assert.match(d.elements.error.textContent,/not obtained/);await d.send('Synthetic message',true);assert.equal(d.requests.findLast(r=>r.path.startsWith('/api/chat')).body.content,'Synthetic message');}
 });

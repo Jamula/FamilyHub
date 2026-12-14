@@ -9,6 +9,7 @@ import {seal,open,accessToken,googleRoleAllowed,readPrivateRecord} from '../src/
 import {actionAPI,digest,validateAction} from '../src/actions.js';
 import {pushAPI} from '../src/push.js';
 import {reminderAPI} from '../src/reminders.js';
+import {diagnosticMetadata,storeDiagnostic} from '../src/telemetry.js';
 
 const aliases=JSON.stringify({'owner.alias@example.test':'cyrus','adult.alias@example.test':'anhaita','child.alias@example.test':'iyanah'});
 const resolve=email=>directory(aliases).resolve(email);
@@ -18,7 +19,7 @@ function fixture(){
  const sql=new DatabaseSync(':memory:');
  for(const name of readdirSync(new URL('../migrations/',import.meta.url)).sort())sql.exec(readFileSync(new URL('../migrations/'+name,import.meta.url),'utf8'));
  const DB={prepare(query){
-  function bound(args=[]){return {query,args,first:async()=>sql.prepare(query).get(...args)??null,all:async()=>({results:sql.prepare(query).all(...args)}),run:async()=>sql.prepare(query).run(...args)};}
+  function bound(args=[]){return {query,args,first:async()=>sql.prepare(query).get(...args)??null,all:async()=>({results:sql.prepare(query).all(...args)}),run:async()=>{const result=sql.prepare(query).run(...args);return {...result,success:true,meta:{changes:Number(result.changes)}};}};}
   return {...bound(),bind:(...args)=>bound(args)};
  },async batch(statements){
   sql.exec('BEGIN');try{const results=statements.map(s=>sql.prepare(s.query).run(...s.args));sql.exec('COMMIT');return results;}catch(e){sql.exec('ROLLBACK');throw e;}
@@ -70,13 +71,13 @@ test('aliases preserve each person\'s role and cannot claim another person\'s pr
 test('existing encrypted credentials and private records work through an alias without rewriting storage',async()=>{
  const {sql,env}=fixture();const key=people.cyrus.email;
  const credentials=await seal(env,{access_token:'synthetic-token',expires:Date.now()+3600000},'google:'+key);
- const record=await seal(env,{content:'Synthetic harmless record'},'record:'+key+':source-test');
+ const record=await seal(env,{content:'Synthetic harmless record',sourceVersion:'1'},'record:'+key+':source-test');
  sql.prepare('INSERT INTO google_connections(owner,credentials,scopes) VALUES(?,?,?)').run(key,credentials,'synthetic');
  sql.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content,source_modified) VALUES(?,?,?,?,?,?)').run('record-test',key,'source-test','Synthetic',record,'version-1');
  assert.equal(await accessToken(env,owner),'synthetic-token');
  const original=globalThis.fetch;
  try{
-  globalThis.fetch=async url=>{assert.match(url,/\/drive\/v3\/files\/source-test\?/);return Response.json({parents:['1uRQtQdhwHUIdCZVneu1mlPIn0zb8KHIw'],modifiedTime:'version-1'});};
+  globalThis.fetch=async url=>{assert.match(url,/\/drive\/v3\/files\/source-test\?/);return Response.json({parents:['1uRQtQdhwHUIdCZVneu1mlPIn0zb8KHIw'],mimeType:'text/plain',modifiedTime:'version-1',version:'1',capabilities:{canDownload:true}});};
   assert.equal((await readPrivateRecord(env,owner,'record-test')).content,'Synthetic harmless record');
   await assert.rejects(readPrivateRecord(env,resolve('child.alias@example.test'),'record-test'),/Owner required/);
  }finally{globalThis.fetch=original;}
@@ -151,7 +152,7 @@ test('real JWT verification resolves aliases and denies forged, revoked, unknown
   for(const path of ['messages?room=parents','briefs?room=parents','approvals?room=parents','notifications?room=parents','google/status','google/records','actions','reminders','private-ai'])assert.equal((await worker.fetch(signedRequest(path,childToken),env)).status,403,path);
   for(const email of ['child.alias@example.test','adult.alias@example.test']){
    const jwt=await sign(email);
-   for(const path of ['actions/propose','actions/execute','reminders','reminders/cancel','private-ai','google/connect','google/import','google/disconnect','approve','feedback/preview','feedback/publish','feedback/reject','feedback/reconcile']){
+   for(const path of ['actions/propose','actions/execute','reminders','reminders/cancel','private-ai','google/connect','google/import','google/delete','google/disconnect','approve','feedback/preview','feedback/publish','feedback/reject','feedback/reconcile']){
     const post=new Request('https://hub.test/api/'+path,{method:'POST',headers:{'Cf-Access-Jwt-Assertion':jwt,origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify({state:'approved',content:'Synthetic',confirmExactAction:true})});
     assert.equal((await worker.fetch(post,env)).status,403,email+': '+path);
    }
@@ -159,6 +160,10 @@ test('real JWT verification resolves aliases and denies forged, revoked, unknown
   // Audit failure must prevent a mutation before any AI or provider call.
   let modelCalls=0;const ai={run(){modelCalls++;return {response:'Synthetic response'};}};
   const failedEnv={...env,AI_ENABLED:'true',AI:ai,DB:{...env.DB,prepare(query){if(query.startsWith('INSERT INTO identity_audit'))throw Error('audit unavailable');return env.DB.prepare(query);}}};
+  sql.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content) VALUES(?,?,?,?,?)').run('synthetic-audit-delete',owner.email,'synthetic-audit-source','Synthetic audit fixture','synthetic-ciphertext');
+  const deletion=new Request('https://hub.test/api/google/delete',{method:'POST',headers:{'Cf-Access-Jwt-Assertion':token,origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify({recordId:'synthetic-audit-delete',confirmPrivateDelete:true})});
+  assert.equal((await worker.fetch(deletion,failedEnv)).status,503);
+  assert.equal(sql.prepare('SELECT encrypted_content FROM private_records WHERE id=?').get('synthetic-audit-delete').encrypted_content,'synthetic-ciphertext');
   const recovery=new Request('https://hub.test/api/feedback/reconcile',{method:'POST',headers:{'Cf-Access-Jwt-Assertion':token,origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify({id:crypto.randomUUID(),issueNumber:73,confirmExistingIssue:true})});
   assert.equal((await worker.fetch(recovery,failedEnv)).status,503,'recovery must fail before storage/provider when identity audit is unavailable');
   const post=new Request('https://hub.test/api/chat',{method:'POST',headers:{'Cf-Access-Jwt-Assertion':token,origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify({content:'Synthetic'})});
@@ -167,4 +172,20 @@ test('real JWT verification resolves aliases and denies forged, revoked, unknown
   assert.equal(sql.prepare("SELECT count(*) AS n FROM messages WHERE content='Synthetic'").get().n,0);
   assert.equal((await worker.fetch(retry,{...env,AI_ENABLED:'true',AI:ai})).status,200);assert.equal(modelCalls,1);
  }finally{globalThis.fetch=original;sql.close();}
+});
+
+test('alias deletion uses canonical ownership and records only safe attempt metadata',async()=>{
+ const {sql,env}=fixture();env.GOOGLE_ENABLED='false';env.TELEMETRY_ENABLED='true';
+ const content='Synthetic private deletion content',title='Synthetic private deletion title',question='Synthetic private deletion question';
+ sql.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content) VALUES(?,?,?,?,?)').run('synthetic-delete-id',people.cyrus.email,'synthetic-delete-source',title,await seal(env,{content},'record:'+people.cyrus.email+':synthetic-delete-source'));
+ const request=req('google/delete',{recordId:'synthetic-delete-id',confirmPrivateDelete:true,title,question});
+ try{
+  await auditIdentity(request.clone(),env,owner);
+  const rows=sql.prepare('SELECT * FROM identity_audit').all();assert.equal(rows.length,1);assert.equal(rows[0].route,'/api/google/delete');assert.equal(rows[0].member_id,owner.id);assert.equal(rows[0].sign_in_email,owner.signInEmail);
+  const response=await api(request,env,owner);assert.equal(response.status,200);assert.equal(sql.prepare('SELECT count(*) AS n FROM private_records').get().n,0);
+  const diagnostic=diagnosticMetadata(request,env,{id:crypto.randomUUID(),status:404,duration:1});
+  assert.equal(diagnostic.route,'/api/google/delete');await storeDiagnostic(env,diagnostic);
+  const persisted=JSON.stringify({audit:rows,diagnostics:sql.prepare('SELECT * FROM diagnostics').all()});
+  for(const secret of [content,title,question,'synthetic-delete-id','synthetic-delete-source'])assert.equal(persisted.includes(secret),false);
+ }finally{sql.close();}
 });

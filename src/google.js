@@ -2,6 +2,7 @@ import {createRemoteJWKSet,jwtVerify} from 'jose';
 const OWNER='cjamula@gmail.com';
 const ROOTS=['1uRQtQdhwHUIdCZVneu1mlPIn0zb8KHIw','1kMxJUnAfzL1ezaVJLHjUxjDwE1i3B9Dp'];
 const CALENDAR='family07651998613531102346@group.calendar.google.com';
+const textTypes=['application/vnd.google-apps.document','text/plain'];
 export const SCOPES=['openid','email','https://www.googleapis.com/auth/drive.readonly','https://www.googleapis.com/auth/calendar.events.readonly'];
 const enc=new TextEncoder(),dec=new TextDecoder();
 const json=(v,s=200)=>new Response(JSON.stringify(v),{status:s,headers:{'content-type':'application/json','cache-control':'no-store'}});
@@ -20,8 +21,12 @@ async function responseJSON(response){if(!response.ok){let data;try{data=await r
 async function tokenRequest(env,body){return responseJSON(await fetch('https://oauth2.googleapis.com/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},redirect:'manual',body:new URLSearchParams({...body,client_id:env.GOOGLE_CLIENT_ID,client_secret:env.GOOGLE_CLIENT_SECRET})}));}
 export async function accessToken(env,user){if(!googleEnabled(env))throw Error('Google authorization is disabled or not configured');const c=await env.DB.prepare('SELECT credentials FROM google_connections WHERE owner=?').bind(user.email).first();if(!c)throw Error('Google not connected');let t=await open(env,c.credentials,'google:'+user.email);if(t.expires<Date.now()+60000){const next=await tokenRequest(env,{grant_type:'refresh_token',refresh_token:t.refresh_token});if(typeof next.access_token!=='string'||!next.access_token.trim()||!Number.isFinite(next.expires_in)||next.expires_in<=0)throw Error('Invalid refreshed credential');t={...t,access_token:next.access_token,expires:Date.now()+next.expires_in*1000};await env.DB.prepare('UPDATE google_connections SET credentials=? WHERE owner=?').bind(await seal(env,t,'google:'+user.email),user.email).run();}return t.access_token;}
 async function googleFetch(token,url){return fetch(url,{headers:{authorization:'Bearer '+token},redirect:'manual'});}
-async function metadata(token,id){return responseJSON(await googleFetch(token,'https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(id)+'?fields=id,name,mimeType,parents,trashed,modifiedTime,capabilities(canDownload),shortcutDetails'));}
+async function metadata(token,id){return responseJSON(await googleFetch(token,'https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(id)+'?fields=id,name,mimeType,parents,trashed,modifiedTime,version,capabilities(canDownload),shortcutDetails'));}
 export async function insideRoots(token,file,lookup=metadata){let nodes=file.parents||[],seen=new Set();for(let depth=0;depth<15&&nodes.length;depth++){const next=[];for(const id of nodes){if(ROOTS.includes(id))return true;if(seen.has(id))continue;seen.add(id);const parent=await lookup(token,id);if(parent.trashed)continue;next.push(...(parent.parents||[]));}nodes=next;}return false;}
+async function sourceAllowed(token,file){return !file.trashed&&file.capabilities?.canDownload===true&&file.mimeType!=='application/vnd.google-apps.shortcut'&&await insideRoots(token,file);}
+const validFileId=id=>typeof id==='string'&&/^[-\w]{10,150}$/.test(id);
+const validDriveVersion=version=>typeof version==='string'&&/^\d+$/.test(version);
+async function importGeneration(env,user,id){try{return (await env.DB.prepare('SELECT COALESCE((SELECT generation FROM private_record_generations WHERE owner=? AND source_id=?),0) AS generation').bind(user.email,id).first()).generation;}catch{throw Object.assign(Error('Hub import snapshot could not be loaded. Reload the page before confirming another import.'),{safeGoogle:true});}}
 async function googleHandler(request,env,user){
  const url=new URL(request.url),path=url.pathname;
  // Every route is owner-only, including metadata and status. No child/parent credential sharing.
@@ -30,7 +35,14 @@ async function googleHandler(request,env,user){
   if(!configured(env))return json({configured:false,connected:false});
   const c=await env.DB.prepare('SELECT scopes,connected FROM google_connections WHERE owner=?').bind(user.email).first();return json({configured:true,connected:!!c,scopes:c?.scopes,connectedAt:c?.connected});
  }
- if(!configured(env))return json({error:'Google authorization is not configured. No records have been accessed.'},503);
+ if(request.method==='GET'&&path==='/api/google/records'){
+  const r=await env.DB.prepare('SELECT id,title,source_id,source_modified,imported FROM private_records WHERE owner=? ORDER BY imported DESC LIMIT 30').bind(user.email).all();return json(r.results);
+ }
+ if(request.method==='GET'&&path==='/api/google/import-generation'){
+  const id=url.searchParams.get('fileId');if(!validFileId(id))return json({error:'Invalid Drive file ID'},400);
+  return json({fileId:id,generation:await importGeneration(env,user,id)});
+ }
+ if(!configured(env)&&!(request.method==='POST'&&path==='/api/google/delete'))return json({error:'Google authorization is not configured. No records have been accessed.'},503);
  const redirectUri=url.origin+'/api/google/callback';
  if(request.method==='GET'&&path==='/api/google/callback'){
   const state=url.searchParams.get('state');if(!state)return json({error:'Missing authorization state'},400);
@@ -56,13 +68,17 @@ async function googleHandler(request,env,user){
  if(request.method==='GET'&&path==='/api/google/record'){
   return json(await readPrivateRecord(env,user,url.searchParams.get('id')));
  }
- if(request.method==='GET'&&path==='/api/google/records'){
-  const r=await env.DB.prepare('SELECT id,title,source_id,source_modified,imported FROM private_records WHERE owner=? ORDER BY imported DESC LIMIT 30').bind(user.email).all();return json(r.results);
- }
  if(request.method!=='POST')return json({error:'Not found'},404);
  if(request.headers.get('origin')!==url.origin)return json({error:'Origin rejected'},403);
  if(!request.headers.get('content-type')?.startsWith('application/json'))return json({error:'JSON required'},415);
  const raw=await request.text();if(raw.length>2000)return json({error:'Request too large'},413);let body;try{body=JSON.parse(raw);}catch{return json({error:'Invalid JSON'},400);}
+ if(!body||typeof body!=='object'||Array.isArray(body))return json({error:'JSON object required'},400);
+ if(path==='/api/google/delete'){
+  if(body.confirmPrivateDelete!==true||typeof body.recordId!=='string'||!/^[-\w]{1,150}$/.test(body.recordId))return json({error:'Choose a record and explicitly confirm deleting its Hub copy'},400);
+  const deleted=await env.DB.prepare('DELETE FROM private_records WHERE id=? AND owner=? RETURNING id').bind(body.recordId,user.email).first();
+  if(!deleted)return json({error:'Record unavailable or already removed'},404);
+  return json({deleted:true,note:'Hub copy deleted. The Google source is unchanged.'});
+ }
  if(path==='/api/google/connect'){
   const state=random(),verifier=random(),nonce=random();await env.DB.prepare('DELETE FROM oauth_states WHERE expires<?').bind(Date.now()).run();await env.DB.prepare('INSERT INTO oauth_states(state_hash,owner,verifier,nonce,expires) VALUES(?,?,?,?,?)').bind(await hash(state),user.email,verifier,nonce,Date.now()+600000).run();
   const requested=body.actions===true?[...SCOPES,'https://www.googleapis.com/auth/calendar.events','https://www.googleapis.com/auth/gmail.send']:SCOPES;
@@ -74,29 +90,36 @@ async function googleHandler(request,env,user){
  }
  if(path==='/api/google/import'){
   if(body.confirmPrivateImport!==true)return json({error:'Explicit private import confirmation required'},400);
-  const id=body.fileId;if(typeof id!=='string'||!/^[-\w]{10,150}$/.test(id))return json({error:'Invalid Drive file ID'},400);
+  const id=body.fileId;if(!validFileId(id))return json({error:'Invalid Drive file ID'},400);
+  const expectedGeneration=body.expectedGeneration;if(!Number.isSafeInteger(expectedGeneration)||expectedGeneration<0)return json({error:'Valid pre-confirmation import generation required'},400);
+  if(await importGeneration(env,user,id)!==expectedGeneration)return json({error:'Hub copy changed before import; no record imported. Confirm a new import before retrying.'},409);
   const token=await accessToken(env,user),file=await metadata(token,id);
-  if(file.trashed||file.mimeType==='application/vnd.google-apps.shortcut'||!await insideRoots(token,file))return json({error:'Choose a direct file inside Family Hub or Parents Private'},403);
+  if(!await sourceAllowed(token,file))return json({error:'Choose a downloadable direct file inside Family Hub or Parents Private'},403);
   // Reject unsupported/binary identity records rather than automatically ingesting them.
-  if(!['application/vnd.google-apps.document','text/plain'].includes(file.mimeType))return json({error:'Pilot supports Google Docs and plain text only. Passport images, PDFs and financial files are not imported automatically.'},415);
+  if(!textTypes.includes(file.mimeType))return json({error:'Pilot supports Google Docs and plain text only. Passport images, PDFs and financial files are not imported automatically.'},415);
+  if(typeof file.modifiedTime!=='string'||!file.modifiedTime||!validDriveVersion(file.version))return json({error:'Source version unavailable; no record imported'},409);
   const endpoint=file.mimeType==='application/vnd.google-apps.document'?'https://www.googleapis.com/drive/v3/files/'+id+'/export?mimeType=text%2Fplain':'https://www.googleapis.com/drive/v3/files/'+id+'?alt=media';
   const r=await googleFetch(token,endpoint);if(!r.ok)throw Error('Document read failed');const reader=r.body.getReader();let size=0,chunks=[];for(;;){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>64000){await reader.cancel();return json({error:'Choose a document smaller than 64 KB'},413);}chunks.push(value);}let content='';const decoder=new TextDecoder();for(const chunk of chunks)content+=decoder.decode(chunk,{stream:true});content+=decoder.decode();
-  const record=crypto.randomUUID();await env.DB.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content,source_modified) VALUES(?,?,?,?,?,?) ON CONFLICT(owner,source_id) DO UPDATE SET title=excluded.title,encrypted_content=excluded.encrypted_content,source_modified=excluded.source_modified,imported=CURRENT_TIMESTAMP').bind(record,user.email,id,file.name,await seal(env,{content},'record:'+user.email+':'+id),file.modifiedTime).run();
-  return json({imported:true,title:file.name,note:'Encrypted owner-only record. Not sent to AI or published to any chat.'});
+  const current=await metadata(token,id);
+  if(!await sourceAllowed(token,current)||current.version!==file.version||current.modifiedTime!==file.modifiedTime||current.mimeType!==file.mimeType)return json({error:'Source access or version changed during import; no record imported. Recheck before retrying.'},409);
+  const saved=await env.DB.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content,source_modified) SELECT ?,?,?,?,?,? WHERE COALESCE((SELECT generation FROM private_record_generations WHERE owner=? AND source_id=?),0)=? ON CONFLICT(owner,source_id) DO UPDATE SET id=excluded.id,title=excluded.title,encrypted_content=excluded.encrypted_content,source_modified=excluded.source_modified,imported=CURRENT_TIMESTAMP RETURNING id').bind(crypto.randomUUID(),user.email,id,current.name,await seal(env,{content,sourceVersion:file.version},'record:'+user.email+':'+id),file.modifiedTime,user.email,id,expectedGeneration).first();
+  if(!saved)return json({error:'Hub copy unavailable during import; no record imported. Confirm a new import before retrying.'},409);
+  return json({imported:true,title:current.name,note:'Encrypted owner-only record. Not sent to AI or published to any chat.'});
  }
  return json({error:'Not found'},404);
 }
 
-export async function googleAPI(request,env,user){try{return await googleHandler(request,env,user);}catch(error){if(error.safeGoogle)return json({error:error.message},502);return json({error:'Google connection check failed ('+(/^[A-Za-z]+$/.test(error.name)?error.name:'Error')+'). No external action was executed.'},502);}}
+export async function googleAPI(request,env,user){try{return await googleHandler(request,env,user);}catch(error){if(request.method==='GET'&&new URL(request.url).pathname==='/api/google/records')return json({error:'Hub record metadata could not be loaded. Refresh the record list before retrying.'},502);if(error.safeGoogle)return json({error:error.message},502);if(request.method==='POST'&&new URL(request.url).pathname==='/api/google/delete')return json({error:'Hub copy deletion could not be confirmed. Refresh the record list before retrying.'},502);return json({error:'Google connection check failed ('+(/^[A-Za-z]+$/.test(error.name)?error.name:'Error')+'). No external action was executed.'},502);}}
 
 export async function connectionScopes(env,user){const c=await env.DB.prepare('SELECT scopes FROM google_connections WHERE owner=?').bind(user.email).first();return new Set((c?.scopes||'').split(' '));}
 
 export async function readPrivateRecord(env,user,id){
  if(!googleRoleAllowed(user))throw Error('Owner required');
- const r=await env.DB.prepare('SELECT * FROM private_records WHERE id=? AND owner=?').bind(id,user.email).first();if(!r)throw Error('Record not found');
+ const r=await env.DB.prepare('SELECT * FROM private_records WHERE id=? AND owner=?').bind(id,user.email).first();if(!r)throw Object.assign(Error('Hub copy unavailable. Reload the page to review current copies before reading again.'),{safeGoogle:true});
  const token=await accessToken(env,user),source=await metadata(token,r.source_id);
- if(source.trashed||!await insideRoots(token,source))throw Error('Source no longer accessible');
- if(source.modifiedTime!==r.source_modified)throw Error('Source changed; reimport first');
+ if(!await sourceAllowed(token,source)||!textTypes.includes(source.mimeType))throw Object.assign(Error('Source no longer accessible; check source access, type and download permissions before retrying.'),{safeGoogle:true});
+ if(typeof source.modifiedTime!=='string'||!source.modifiedTime||source.modifiedTime!==r.source_modified)throw Object.assign(Error('Source changed; reimport first'),{safeGoogle:true});
  const stored=await open(env,r.encrypted_content,'record:'+user.email+':'+r.source_id);
+ if(!validDriveVersion(source.version)||stored.sourceVersion!==source.version)throw Object.assign(Error('Source version changed or unavailable; reimport first'),{safeGoogle:true});
  return {title:r.title,content:stored.content,sourceId:r.source_id,modified:r.source_modified,note:'Owner-only view. Not sent to AI by this read.'};
 }
