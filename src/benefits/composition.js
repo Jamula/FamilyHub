@@ -186,7 +186,7 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
    if (earlyExpiry) {
     const qualifyingCharges = financial.filter(e => e.kind === 'posted_charge' && e.occurredAt >= b.cycleStart && e.occurredAt < b.expiresAt);
     financial = financial.filter(e => {
-     if (['posted_charge', 'pending_charge'].includes(e.kind)) return e.occurredAt < b.expiresAt;
+     if (['posted_charge', 'pending_charge'].includes(e.kind)) return e.occurredAt < b.expiresAt || e.occurredAt >= b.cycleEnd;
      if (e.kind === 'posted_credit' && e.occurredAt >= b.expiresAt) return qualifyingCharges.some(c => c.occurredAt <= e.occurredAt && (!e.linkedChargeId || e.linkedChargeId === c.referenceId));
      return true;
     });
@@ -204,7 +204,7 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
    pending = match.unreimbursedChargeCents + match.evidence.pendingTransactions.reduce((sum, e) => sum + e.amountCents, 0);
    reason = match.reason;
    if (earlyExpiry) pending = Math.max(0, Math.min(b.totalValueCents, match.evidence.postedCharges.reduce((sum, c) => sum + c.netAmountCents, 0)) - redeemed) + match.evidence.pendingTransactions.reduce((sum, e) => sum + e.amountCents, 0);
-   if (redeemed >= b.totalValueCents && b.totalValueCents > 0) { status = 'verified_redeemed'; remaining = 0; }
+   if (match.status === 'verified_redeemed' && redeemed >= b.totalValueCents && b.totalValueCents > 0) { status = 'verified_redeemed'; remaining = 0; }
   } else {
    const redemptions = evidence.filter(e => ['wallet_redemption', 'promo_redemption'].includes(e.kind));
    if (b.provider === 'lyft' && redemptions.length) {

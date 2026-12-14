@@ -377,3 +377,31 @@ test('newer redeemed tracker observations invalidate unused confirmations withou
   assert.equal(view.items[0].unutilizedValueCents, forfeited);
  }
 });
+test('early expiry retains next-cycle charges for delayed-credit ambiguity without allocating them', async () => {
+ const now = Date.parse('2027-01-04T12:00:00Z');
+ const b = benefit({totalValueCents: 1000, expiresAt: '2026-12-28T00:00:00Z'});
+ const dataset = normalizeImport({benefits: [b], evidence: [
+  evidence('posted_charge', 1000, {referenceId: 'december-charge', occurredAt: '2026-12-24T00:00:00Z'}),
+  evidence('posted_charge', 1000, {referenceId: 'january-charge', occurredAt: '2027-01-02T00:00:00Z'}),
+  evidence('posted_credit', 1000, {referenceId: 'january-credit', occurredAt: '2027-01-03T00:00:00Z'})
+ ]}, now);
+ const item = (await composeBenefits({...emptyState(), dataset}, OWNER, now)).items[0];
+ assert.equal(item.status, 'unverified'); assert.equal(item.redeemedValueCents, 0);
+ assert.equal(item.remainingValueCents, null); assert.equal(item.pendingValueCents, 1000);
+ const linked = normalizeImport({benefits: [b], evidence: dataset.evidence.map(e => e.kind === 'posted_credit' ? {...e, linkedChargeId: 'december-charge'} : e)}, now);
+ const verified = (await composeBenefits({...emptyState(), dataset: linked}, OWNER, now)).items[0];
+ assert.equal(verified.status, 'verified_redeemed'); assert.equal(verified.redeemedValueCents, 1000);
+ assert.equal(verified.remainingValueCents, 0); assert.equal(verified.pendingValueCents, 0);
+});
+test('private composition preserves shared-engine conflicts even when valid credits fill the grant', async () => {
+ for (const expiresAt of ['2026-12-15T00:00:00Z', '2027-01-01T00:00:00Z']) {
+ const b = benefit({totalValueCents: 1000, expiresAt});
+ const item = (await composeBenefits(state([b], [
+  evidence('posted_charge', 1000, {referenceId: 'qualifying-charge', occurredAt: '2026-12-10T00:00:00Z'}),
+  evidence('posted_credit', 1000, {referenceId: 'valid-credit', occurredAt: '2026-12-11T00:00:00Z'}),
+  evidence('refund', 100, {referenceId: 'contradictory-refund', linkedChargeId: 'qualifying-charge', occurredAt: '2026-12-09T00:00:00Z'})
+ ]), OWNER, NOW)).items[0];
+ assert.equal(item.status, 'unverified'); assert.equal(item.statusReason, 'conflicting_evidence');
+ assert.equal(item.redeemedValueCents, 1000); assert.equal(item.remainingValueCents, null);
+ }
+});

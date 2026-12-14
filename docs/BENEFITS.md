@@ -48,7 +48,10 @@ charges before the grant cap applies, and unlinked allocations retain the
 reconciler's 14-day credit-to-charge window. Linked credits retain their existing
 explicit-link eligibility. The library's stricter capacity mode is used only
 for early-expiring manual-first grants; ordinary reconciliation keeps its default
-behavior. An unsupported credit remains unverified. Historical redeemed
+behavior. Next-cycle charges remain available for delayed-credit ambiguity checks,
+but cannot consume the earlier grant. Full valid credits do not override the
+reconciler's conflicting-evidence status; historical redeemed amounts remain
+visible while the remaining balance stays unknown. An unsupported credit remains unverified. Historical redeemed
 and forfeited promo value survives freshness expiry and an unknown manual remainder,
 while uncertain remaining balances become unknown.
 Manual promotion confirmations retain previously known forfeiture when the
@@ -164,6 +167,9 @@ same-origin JSON and exact method allowlists.
 | `POST /api/benefits/private/preview` | `{action, payload, expectedVersion}`; no persistence; encrypted ten-minute review token |
 | `POST /api/benefits/private/commit` | `{reviewToken, payload, requestId, confirmExactAction: true}` |
 | `POST /api/benefits/private/notices/acknowledge` | `{noticeId}` scoped to the current owner |
+
+Authenticated malformed URL escapes return `400` / `invalid_path` before identity
+auditing or asset dispatch, not an unrelated external-action service warning.
 
 The private page remains `/benefits.html`, using `public/private-benefits.js`
 and `src/benefits/private-api.js`. Its existing `BENEFITS_ENABLED` gate is
@@ -415,14 +421,19 @@ its regression covers both evidence input orders without another engine change.
 The final rebase onto the read-only dashboard and transaction-quarantine changes
 preserves their behavior and restores the private early-expiry capacity option
 without stopping credit-conflict inspection at the grant cap. The combined
-benefits/parking/reminder/telemetry/capture/device selection passes **449 tests**, with
+benefits/parking/reminder/telemetry/capture/device selection passes **451 tests**, with
 **zero failures, skips or cancellations**, including local workerd/D1 integration.
-Selected benefits source measures **99.02% lines, 94.42% branches and 97.76%
+Selected benefits source measures **99.02% lines, 94.44% branches and 97.76%
 functions**; both browser clients have 100% measured lines. CardPointers remains
 at **89.53% branches**, below its component target. These are selected-source
 measurements, not complete repository coverage. Node **26.12.1** and npm
 **12.2.3** were used. `npm run ci` passes syntax, then still fails at the existing
 Windows `spawnSync npm ENOENT` test-launch boundary; full pinned CI is not green.
+
+The later review snapshot also fixes next-cycle charge filtering and malformed
+authenticated paths. A coupled regression verifies that the private view preserves
+the newer shared engine's conflict status even when valid credits fill the grant.
+All three cases failed before correction; the final selection includes them.
 
 No live provider discovery, credentials, subscription, deployment, remote
 migration or additional spending is authorized by this implementation.

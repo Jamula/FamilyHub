@@ -94,7 +94,9 @@ export async function api(request,env,user,ctx,id){
 export async function serveRequest(request,env,ctx,id){
  let user;try{user=await authenticate(request,env);}catch{return json({error:'Private app: verified family sign-in required.'},401);}
  try{
- if(/^\/benefits(?:\.html)?\/?$/.test(decodeURIComponent(new URL(request.url).pathname))){
+ let pathname;
+ try{pathname=decodeURIComponent(new URL(request.url).pathname);}catch(error){if(error instanceof URIError)return json({error:'Invalid request path.',code:'invalid_path'},400);throw error;}
+ if(/^\/benefits(?:\.html)?\/?$/.test(pathname)){
   if(user.role!=='owner')return json({error:'Owner access required'},403);
   if(env.BENEFITS_ENABLED!=='true')return json({error:'Benefits are disabled'},503);
  }

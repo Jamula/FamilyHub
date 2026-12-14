@@ -20,7 +20,8 @@ test('production Worker enforces Access and owner policy before benefits APIs an
  const {publicKey, privateKey} = await generateKeyPair('RS256'), jwk = await exportJWK(publicKey);
  jwk.kid = 'benefits-test-key';
  const issuer = 'https://benefits-tests.cloudflareaccess.com', audience = 'synthetic-audience';
- Object.assign(env, {ACCESS_TEAM_DOMAIN: issuer, ACCESS_AUD: audience, MEMBER_ALIASES: JSON.stringify({'owner@example.test': 'cyrus', 'parent@example.test': 'anhaita', 'child@example.test': 'iyanah'}), ASSETS: {fetch: async () => new Response('Synthetic benefits page')}});
+ let assetReads = 0;
+ Object.assign(env, {ACCESS_TEAM_DOMAIN: issuer, ACCESS_AUD: audience, MEMBER_ALIASES: JSON.stringify({'owner@example.test': 'cyrus', 'parent@example.test': 'anhaita', 'child@example.test': 'iyanah'}), ASSETS: {fetch: async () => { assetReads++; return new Response('Synthetic benefits page'); }}});
  const originalFetch = globalThis.fetch;
  globalThis.fetch = async url => { assert.equal(String(url), issuer + '/cdn-cgi/access/certs'); return Response.json({keys: [jwk]}); };
  t.after(() => { globalThis.fetch = originalFetch; });
@@ -36,6 +37,15 @@ test('production Worker enforces Access and owner policy before benefits APIs an
   const response = await worker.fetch(request, env); assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
  }
+ const beforeInvalid = assetReads;
+ for (const path of ['/%zz', '/api/%E0%A4%A', '/guide%', '/benefits%ZZ.html']) {
+  for (const email of ['owner@example.test', 'parent@example.test']) {
+   const response = await worker.fetch(new Request('https://hub.test' + path, {headers: {'Cf-Access-Jwt-Assertion': await sign(email)}}), env);
+   assert.equal(response.status, 400, path); assert.equal((await response.json()).code, 'invalid_path');
+   assert.equal(response.headers.get('cache-control'), 'no-store');
+  }
+ }
+ assert.equal(assetReads, beforeInvalid);
  assert.equal(db.prepare('SELECT count(*) AS n FROM benefits_state').get().n, 0);
 });
 test('benefits scheduler failure cannot suppress existing scheduled work or leak errors', async t => {
