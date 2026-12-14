@@ -1,6 +1,6 @@
 # Benefits Financial Reconciliation
 
-`createBenefitsReconciliationEngine` (`src/benefits/reconciliation.js`) is a default-off, unmounted financial reconciliation module for [issue #111](https://github.com/Jamula/FamilyHub/issues/111) under [epic #106](https://github.com/Jamula/FamilyHub/issues/106). The production Worker does not import, mount, or execute it.
+`createBenefitsReconciliationEngine` (`src/benefits/reconciliation.js`) is a default-off financial reconciliation module for [issue #111](https://github.com/Jamula/FamilyHub/issues/111) under [epic #106](https://github.com/Jamula/FamilyHub/issues/106). The [manual-first benefits route](BENEFITS.md) now composes it for sanitized owner-attested statement/membership evidence behind the default-off `BENEFITS_ENABLED` gate. No live financial/email provider is connected.
 
 ## Scope and Default-Off Posture
 
@@ -49,9 +49,9 @@ Credit inspection continues after the reimbursement cap is filled, without alloc
 
 ## Synthetic Verification Limits and Live Prerequisites
 
-Automated unit and concurrency tests validate pure reconciliation behavior, authorization enforcement, deduplication, window boundaries, and malformed/stale inputs using synthetic fixtures only. They do not verify any live bank aggregator, card issuer API, Gmail/email receipt connector, D1 persistence schema, or Worker HTTP route.
+Automated unit and concurrency tests validate pure reconciliation behavior, authorization enforcement, deduplication, window boundaries, and malformed/stale inputs using synthetic fixtures only. Separate manual-first integration tests exercise the Worker HTTP route and local D1 persistence. Neither establishes live bank/issuer/Gmail compatibility, complete financial coverage or production activation.
 
 Before live activation (separate explicitly approved rollout, $0 additional spending):
 1. Connect supported, least-privilege, user-consented transaction and email-receipt sources with explicit sync freshness and completeness metadata.
-2. Add reviewed storage/schema for stable account alias mappings and benefit entitlement definitions without persisting raw PANs or raw receipt bodies.
-3. Verify Cloudflare Access / per-member authorization wiring, manual fallback UI, and explicit owner approval before enabling outside tests.
+2. Review and apply the manual-first additive schema only under an approved rollout, without persisting raw PANs or raw receipt bodies.
+3. Independently review and verify the owner-only Access wiring and manual UI in the intended environment before enabling outside tests.

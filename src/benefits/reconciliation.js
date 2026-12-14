@@ -848,6 +848,7 @@ export function createBenefitsReconciliationEngine(config = {}) {
     enabled = false,
     authorize,
     now = () => Date.now(),
+    requireEligibleChargeCapacity = false,
     staleAfterMs = DEFAULT_OPTIONS.staleAfterMs,
     creditGraceDays = DEFAULT_OPTIONS.creditGraceDays,
     pendingSettlementDays = DEFAULT_OPTIONS.pendingSettlementDays,
@@ -859,6 +860,9 @@ export function createBenefitsReconciliationEngine(config = {}) {
   }
   if (typeof now !== 'function') {
     throw new Error('Invalid benefits reconciliation configuration: now must be a function');
+  }
+  if (typeof requireEligibleChargeCapacity !== 'boolean') {
+    throw new Error('Invalid benefits reconciliation configuration: requireEligibleChargeCapacity must be boolean');
   }
   if (!isPositiveInteger(staleAfterMs) || !isNonNegativeInteger(creditGraceDays) || !isNonNegativeInteger(pendingSettlementDays) || !isNonNegativeInteger(maxFutureSkewMs)) {
     throw new Error('Invalid benefits reconciliation configuration: invalid timing thresholds');
@@ -1579,8 +1583,12 @@ export function createBenefitsReconciliationEngine(config = {}) {
         let creditAllocatedTotal = 0;
         let hasAmbiguousCrossBoundaryCredit = false;
         let hasRefundedLinkedCredit = false;
+        const strictChargeRemaining = new Map(activeInWindowCharges.map(c => [c.id, chargeNetCents.get(c.id)]));
+        const creditsToAllocate = requireEligibleChargeCapacity
+          ? [...postedCredits].sort((a, b) => Number(Boolean(b.linkedChargeId)) - Number(Boolean(a.linkedChargeId)))
+          : postedCredits;
 
-        for (const cr of postedCredits) {
+        for (const cr of creditsToAllocate) {
           if (
             cr.linkedChargeId &&
             refundedInWindowChargeIds.has(cr.linkedChargeId) &&
@@ -1651,9 +1659,24 @@ export function createBenefitsReconciliationEngine(config = {}) {
             }
           }
 
+          const eligibleCharges = requireEligibleChargeCapacity
+            ? activeInWindowCharges.filter(c => c.occurredAtMs <= cr.occurredAtMs &&
+                (cr.linkedChargeId ? c.id === cr.linkedChargeId : cr.occurredAtMs - c.occurredAtMs <= graceMs))
+            : [];
+          if (requireEligibleChargeCapacity &&
+              cr.amountCents > eligibleCharges.reduce((sum, c) => sum + strictChargeRemaining.get(c.id), 0)) continue;
           const needed = Math.max(0, benefit.entitlementCents - creditAllocatedTotal);
           if (needed === 0) continue;
           const allocate = Math.min(availableCents, needed);
+          if (requireEligibleChargeCapacity) {
+            let unallocated = allocate;
+            for (const charge of eligibleCharges) {
+              const remaining = strictChargeRemaining.get(charge.id);
+              const applied = Math.min(remaining, unallocated);
+              strictChargeRemaining.set(charge.id, remaining - applied);
+              unallocated -= applied;
+            }
+          }
           remainingCreditCents.set(cr.id, availableCents - allocate);
           creditAllocatedTotal += allocate;
           matchedCreditTimes.set(cr.id, cr.occurredAtMs);

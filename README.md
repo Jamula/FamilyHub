@@ -53,6 +53,12 @@ documents describe their implementation-time state.
 
 ## How to use the available Hub
 
+**Unactivated candidate:** the [private card-benefits dashboard](docs/BENEFITS.md)
+adds owner-only manual entry/import, encrypted persistence, exact-review
+confirmations and opt-in private in-app reminders behind default-off
+`BENEFITS_ENABLED`. No live provider account, remote migration or deployment is
+included; this is not part of the production capability snapshot above.
+
 Sign in with your own approved account. Family content is visible to current family
 members; Parents content is limited to the adults. Owner-only Google credentials,
 private imports and administration are not shared with the other adult. Source
@@ -116,6 +122,7 @@ tests do not establish unattended production delivery or long-term OAuth renewal
 | `src/tasks.js`, `src/actions.js`, `src/feedback.js` | Tasks/decisions, exact external actions and private/public feedback boundary |
 | `src/google.js`, `src/private-ai.js`, `src/vault.js` | Owner Google access, per-question private AI and sensitive-field encryption |
 | `src/reminders.js`, `src/push.js`, `src/telemetry.js` | Background notices, opt-in push and restricted diagnostics |
+| `src/benefits/`, `public/benefits.*` | Default-off owner-private manual benefits integration; [contract and rollout limits](docs/BENEFITS.md) |
 | `src/integrations/` | Unmounted AI-native authorization/gateway building blocks |
 | `src/factory-d1-*.js`, `scripts/factory-*.mjs` | Disabled/unbound durable factory components, planning and provider-read tooling |
 | `public/` | Browser UI and service worker; validated builds regenerate embedded assets |
