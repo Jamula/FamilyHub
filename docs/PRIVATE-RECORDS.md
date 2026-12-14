@@ -161,6 +161,10 @@ Preserve the existing manual review and deployment validation gates.
 1. On the existing deployed revision, use a separately authorized configuration
    change to disable Google imports (`GOOGLE_ENABLED=false`). Preserve source
    permissions, credentials and Access policies.
+   This flag is integration-wide, not imports-only: it also blocks Google
+   calendar reads, private-record reads/AI, Google action execution and
+   connect/disconnect flows. The owner must explicitly approve that broader
+   interruption before changing the flag.
 2. Before deploying the new deletion endpoint, retire/drain all prior Worker
    versions and in-flight imports using verified platform controls. A request
    already running on old code does not observe the new flag or generation
