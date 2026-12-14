@@ -404,6 +404,17 @@ test('delete rejects malformed JSON and oversized bodies without removing record
  }
  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,1);assert.equal(f.network.length,0);
 });
+for(const state of ['connected','disconnected','disabled'])test('record listing storage failure reports a safe Hub metadata error: '+state,async t=>{
+ const f=await recordFixture(t);await f.seed();
+ if(state==='disconnected')f.sql.exec('DELETE FROM google_connections');
+ const prepare=f.env.DB.prepare;
+ f.env.DB.prepare=query=>{if(/SELECT .* FROM private_records /i.test(query))throw Error('Synthetic private storage detail: '+recordText);return prepare(query);};
+ const env=state==='disabled'?{DB:f.env.DB,GOOGLE_ENABLED:'false'}:f.env;
+ const response=await googleAPI(new Request('https://hub.test/api/google/records?room=family'),env,recordOwner);
+ assert.equal(response.status,502);
+ assert.deepEqual(await response.json(),{error:'Hub record metadata could not be loaded. Refresh the record list before retrying.'});
+ assert.equal(f.network.length,0);assert.equal(f.aiCalls.length,0);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,1);
+});
 test('storage failures never report import or deletion success',async t=>{
  const f=await recordFixture(t);await f.seed();const original=f.env.DB.prepare;
  f.env.DB.prepare=query=>{if(/(?:DELETE FROM|INSERT INTO) private_records/i.test(query))throw Error('synthetic storage failure');return original(query);};

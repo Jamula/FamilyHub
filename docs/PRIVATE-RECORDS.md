@@ -89,6 +89,8 @@ An uncertain disconnect also refreshes connection status without repeating the
 mutation; if that status is unavailable, the page marks it unverified.
 Cleanup-list failures are reported without preventing unrelated Actions and
 Reminders from loading. Authentication failures still lock the whole session.
+Listing storage errors identify the failed Hub metadata load rather than
+suggesting a Google connection problem, without exposing storage details.
 It does not erase the Google source.
 If sign-in expires while refreshing after deletion, the sign-in lock notice is
 preserved. Deletion storage errors request a list refresh rather than suggesting

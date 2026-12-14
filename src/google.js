@@ -108,7 +108,7 @@ async function googleHandler(request,env,user){
  return json({error:'Not found'},404);
 }
 
-export async function googleAPI(request,env,user){try{return await googleHandler(request,env,user);}catch(error){if(error.safeGoogle)return json({error:error.message},502);if(request.method==='POST'&&new URL(request.url).pathname==='/api/google/delete')return json({error:'Hub copy deletion could not be confirmed. Refresh the record list before retrying.'},502);return json({error:'Google connection check failed ('+(/^[A-Za-z]+$/.test(error.name)?error.name:'Error')+'). No external action was executed.'},502);}}
+export async function googleAPI(request,env,user){try{return await googleHandler(request,env,user);}catch(error){if(request.method==='GET'&&new URL(request.url).pathname==='/api/google/records')return json({error:'Hub record metadata could not be loaded. Refresh the record list before retrying.'},502);if(error.safeGoogle)return json({error:error.message},502);if(request.method==='POST'&&new URL(request.url).pathname==='/api/google/delete')return json({error:'Hub copy deletion could not be confirmed. Refresh the record list before retrying.'},502);return json({error:'Google connection check failed ('+(/^[A-Za-z]+$/.test(error.name)?error.name:'Error')+'). No external action was executed.'},502);}}
 
 export async function connectionScopes(env,user){const c=await env.DB.prepare('SELECT scopes FROM google_connections WHERE owner=?').bind(user.email).first();return new Set((c?.scopes||'').split(' '));}
 
