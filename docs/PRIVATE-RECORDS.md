@@ -10,11 +10,13 @@ delete or ask about them. Another adult does not inherit this access.
   existing approved Drive root, with confirmation for that import. Downloads are
   limited to 64,000 bytes. It requires explicit `canDownload: true` permission
   and checks access, ancestry and supported type before downloading, then
-  rechecks access, ancestry, type and source modification time before storing
-  document content.
+  rechecks access, ancestry, type, source modification time and Drive's output-only
+  monotonic `version` before storing document content. Versions remain exact
+  strings, including values larger than JavaScript's safe integer range.
 - Document content is encrypted with AES-GCM associated data bound to its
-  canonical owner and source ID. Record titles, source IDs and timestamps are
-  metadata, not encrypted content. Listing exposes metadata only to the owner,
+  canonical owner and source ID. The Drive version is stored inside that encrypted
+  payload, with no new schema or consent-token service. Record titles, source IDs
+  and timestamps are metadata, not encrypted content. Listing exposes metadata only to the owner,
   retaining the existing newest-30-record limit; this PR does not add pagination.
   Before enabling the existing import confirmation, the browser obtains the
   selected file's owner/source deletion generation through the owner-only,
@@ -34,18 +36,24 @@ delete or ask about them. Another adult does not inherit this access.
   Imports only read these counters (absence means generation zero); rejected or
   disconnected imports do not retain new owner/source identifiers.
 - Reads and private AI questions recheck current Google access, ancestry,
-  restrictions and source modification time before decrypting. Changed sources
-  require a new confirmed import. Google being disabled or disconnected blocks
-  content reads, imports and private AI.
+  restrictions and source modification time before decrypting, then compare the
+  current Drive version against the encrypted copy before returning content.
+  Restoring a writable modification timestamp cannot conceal a changed version.
+  Changed sources and legacy copies without a stored Drive version require a new
+  confirmed import; legacy copies remain listable and deletable offline.
+  Google being disabled or disconnected blocks content reads, imports and
+  private AI.
 - Each AI submission requires selecting one record, entering a question and
   checking consent to send that record/question to Cloudflare Workers AI. Editing
   either input, refreshing the record list or leaving Advanced clears consent
   and obsolete private output. Submission consumes consent before validation or
   network access, including on failure; retries require fresh confirmation.
-  The request includes the selected row's listed `sourceModified` version;
-  the server rejects a replacement revision before reserving quota or sending
-  content to AI. A reimport in another tab cannot reuse consent for the old
-  version. The owner must refresh, review and confirm the question again.
+  Every successful import, including replacement with the same source timestamp
+  or content, assigns a fresh Hub record ID. The request includes that selected
+  ID and its listed `sourceModified`; replacement invalidates the old selection
+  before quota reservation or provider dispatch. A reimport in another tab cannot
+  reuse consent for the old copy. The owner must reload the page, review the
+  current copy and confirm the question again; no list-refresh control is implied.
   Starting an import clears private output and consumes import confirmation
   before dispatch. Success and uncertain outcomes refresh metadata without
   retrying the import; failed refreshes leave stale controls cleared.
@@ -87,6 +95,12 @@ until explicitly deleted. A failed disconnect restores metadata cleanup controls
 when the metadata check succeeds, without restoring private output or consent.
 An uncertain disconnect also refreshes connection status without repeating the
 mutation; if that status is unavailable, the page marks it unverified.
+Initialization and successful disconnect also load cleanup metadata despite a
+non-authentication connection-status failure, while reporting that failure.
+Disconnect invalidates checked import consent and pending preflight responses
+before dispatch, including on revocation failure. A new read-only preflight and
+fresh confirmation are required afterward; the disconnect is never retried
+automatically.
 Cleanup-list failures are reported without preventing unrelated Actions and
 Reminders from loading. Authentication failures still lock the whole session.
 Listing storage errors identify the failed Hub metadata load rather than

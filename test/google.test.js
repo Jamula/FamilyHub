@@ -56,7 +56,7 @@ test('private AI retains safe reconnect guidance when selected-record access can
  assert.equal(response.status,409);const body=await response.text();assert.match(body,/Reconnect Google/);assert.equal(body.includes('synthetic-refresh-secret'),false);assert.equal(f.writes,0);
  for(const failure of [null,Error('synthetic private record detail'),Object.assign(Error('synthetic private record detail'),{safeGoogle:true})]){
   const unavailable=await privateAI(request.clone(),f.env,owner,async()=>{throw failure;});
-  assert.equal(unavailable.status,409);const error=await unavailable.text();assert.match(error,/Recheck or reimport first/);assert.equal(error.includes('synthetic private record detail'),false);
+  assert.equal(unavailable.status,409);const error=await unavailable.text();assert.match(error,/Reload the page.*reimport.*confirm/i);assert.equal(error.includes('synthetic private record detail'),false);
  }
 });
 test('invalid renewal responses and provider failures never replace credentials or leak provider details',async t=>{
@@ -102,7 +102,7 @@ async function recordFixture(t){
  },async batch(items){sql.exec('BEGIN');try{const results=items.map(s=>sql.prepare(s.query).run(...s.args));sql.exec('COMMIT');return results;}catch(error){sql.exec('ROLLBACK');throw error;}}};
  const env={DB,GOOGLE_ENABLED:'true',GOOGLE_CLIENT_ID:'synthetic-client',GOOGLE_CLIENT_SECRET:'synthetic-secret',GOOGLE_VAULT_KEY:btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))),AI_ENABLED:'true',AI:{async run(_model,prompt){aiCalls.push(prompt);return {response:'Synthetic answer: Monday.'};}}};
  sql.prepare('INSERT INTO google_connections(owner,credentials,scopes) VALUES(?,?,?)').run(recordOwner.email,await seal(env,{access_token:'synthetic-token',expires:Date.now()+3600000},'google:'+recordOwner.email),'synthetic-readonly');
- const file={id:sourceId,name:'Synthetic blue project',mimeType:'text/plain',parents:[approvedRoot],modifiedTime:'synthetic-version-1',capabilities:{canDownload:true}};
+ const file={id:sourceId,name:'Synthetic blue project',mimeType:'text/plain',parents:[approvedRoot],modifiedTime:'synthetic-version-1',version:'1',capabilities:{canDownload:true}};
  const state={downloaded:false,metadata:()=>({...file}),parent:()=>({parents:[]}),content:recordText};
  const original=globalThis.fetch;
  globalThis.fetch=async(url,options={})=>{
@@ -119,7 +119,7 @@ async function recordFixture(t){
   }
  });
  const seed=async(id='selected-record',email=recordOwner.email,source=sourceId)=>{
-  const ciphertext=await seal(env,{content:recordText},'record:'+email+':'+source);
+  const ciphertext=await seal(env,{content:recordText,sourceVersion:file.version},'record:'+email+':'+source);
   sql.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content,source_modified) VALUES(?,?,?,?,?,?)').run(id,email,source,'Synthetic blue project',ciphertext,file.modifiedTime);return ciphertext;
  };
  const preflight=()=>googleAPI(new Request('https://hub.test/api/google/import-generation?fileId='+sourceId),env,recordOwner);
@@ -194,7 +194,8 @@ for(const [caseId,mime,endpoint] of [['plain-text','text/plain','media'],['googl
   assert.equal((await f.import()).status,200);
   const row=f.sql.prepare('SELECT * FROM private_records WHERE source_id=?').get(sourceId);
   assert.equal(row.owner,recordOwner.email);assert.equal(row.title,'Synthetic blue project');assert.equal(row.source_modified,'synthetic-version-1');
-  assert.equal(row.encrypted_content.includes(recordText),false);assert.deepEqual(await open(f.env,row.encrypted_content,'record:'+recordOwner.email+':'+sourceId),{content:recordText});
+  assert.equal(row.encrypted_content.includes(recordText),false);assert.deepEqual(await open(f.env,row.encrypted_content,'record:'+recordOwner.email+':'+sourceId),{content:recordText,sourceVersion:'1'});
+  assert.ok(f.network.filter(r=>r.url.searchParams.has('fields')).every(r=>r.url.searchParams.get('fields').split(',').includes('version')));
   assert.equal(f.network.some(r=>endpoint==='export'?r.url.pathname.endsWith('/export'):r.url.searchParams.get('alt')==='media'),true);
   const read=await f.read(row.id);assert.equal(read.status,200);assert.equal((await read.json()).content,recordText);assert.equal(f.aiCalls.length,0);
   const answer=await f.ask(row.id);assert.equal(answer.status,200);assert.equal((await answer.json()).answer,'Synthetic answer: Monday.');
@@ -257,7 +258,7 @@ test('private AI rejects a reimported revision until consent includes the newly 
  const listed=await googleAPI(new Request('https://hub.test/api/google/records'),f.env,recordOwner),[selected]=await listed.json();
  f.file.modifiedTime='synthetic-version-2';f.state.content='Synthetic replacement: the project is due on Friday.';
  assert.equal((await f.import()).status,200);
- assert.equal(f.sql.prepare('SELECT id FROM private_records').get().id,selected.id);
+ assert.notEqual(f.sql.prepare('SELECT id FROM private_records').get().id,selected.id);
  const stale=await f.ask(selected.id,selected.source_modified);
  assert.equal(stale.status,409);assert.match((await stale.json()).error,/changed.*confirm/i);
  assert.equal(f.aiCalls.length,0);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM usage').get().n,0);
@@ -266,6 +267,49 @@ test('private AI rejects a reimported revision until consent includes the newly 
  assert.equal(f.aiCalls.length,1);
  const sent=JSON.parse(f.aiCalls[0].messages[1].content);
  assert.equal(sent.document.modified,'synthetic-version-2');assert.equal(sent.document.content,f.state.content);
+});
+for(const version of ['1','9007199254740993'])test('every successful replacement invalidates the old Hub ID even with the same timestamp: '+version,async t=>{
+ const f=await recordFixture(t);await f.seed();
+ const [selected]=await (await googleAPI(new Request('https://hub.test/api/google/records'),f.env,recordOwner)).json();
+ f.file.version=version;f.state.content='Synthetic replacement with a restored timestamp.';
+ assert.equal((await f.import()).status,200);
+ const row=f.sql.prepare('SELECT * FROM private_records').get();
+ assert.notEqual(row.id,selected.id);assert.equal(row.source_modified,selected.source_modified);
+ const stale=await f.ask(selected.id,selected.source_modified);
+ assert.equal(stale.status,409);assert.match((await stale.json()).error,/Reload the page.*confirm/i);
+ assert.equal(f.aiCalls.length,0);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM usage').get().n,0);
+ const [current]=await (await googleAPI(new Request('https://hub.test/api/google/records'),f.env,recordOwner)).json();
+ assert.equal((await f.ask(current.id,current.source_modified)).status,200);
+ assert.equal(JSON.parse(f.aiCalls[0].messages[1].content).document.content,f.state.content);
+});
+test('Drive version changes invalidate retained content even when modifiedTime is restored',async t=>{
+ const f=await recordFixture(t);await f.seed();f.file.version='2';
+ assert.notEqual((await f.read('selected-record')).status,200);
+ assert.equal((await f.ask('selected-record')).status,409);
+ assert.equal(f.aiCalls.length,0);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM usage').get().n,0);
+ assert.equal(f.state.downloaded,false);
+});
+test('Drive version changes during download preserve the old Hub copy despite an unchanged timestamp',async t=>{
+ const f=await recordFixture(t);await f.seed();const before=f.sql.prepare('SELECT * FROM private_records').all();
+ f.state.metadata=()=>({...f.file,version:f.state.downloaded?'2':'1'});
+ assert.equal((await f.import()).status,409);
+ assert.deepEqual(f.sql.prepare('SELECT * FROM private_records').all(),before);
+});
+for(const version of [undefined,'',1,'1.5'])test('missing or malformed Drive version denies content and import: '+String(version),async t=>{
+ const f=await recordFixture(t);await f.seed();f.file.version=version;
+ assert.notEqual((await f.read('selected-record')).status,200);
+ assert.equal((await f.ask('selected-record')).status,409);
+ assert.equal((await f.import()).status,409);
+ assert.equal(f.aiCalls.length,0);assert.equal(f.state.downloaded,false);
+ assert.equal(f.sql.prepare('SELECT count(*) AS n FROM usage').get().n,0);
+});
+test('legacy copies without an encrypted Drive version require reimport but remain available for cleanup',async t=>{
+ const f=await recordFixture(t);await f.seed();
+ f.sql.prepare('UPDATE private_records SET encrypted_content=?').run(await seal(f.env,{content:recordText},'record:'+recordOwner.email+':'+sourceId));
+ const read=await f.read('selected-record');assert.notEqual(read.status,200);assert.match((await read.json()).error,/reimport/i);
+ assert.equal((await f.ask('selected-record')).status,409);assert.equal(f.aiCalls.length,0);
+ assert.equal((await googleAPI(new Request('https://hub.test/api/google/records'),f.env,recordOwner)).status,200);
+ assert.equal((await f.delete('selected-record',{DB:f.env.DB,GOOGLE_ENABLED:'false'})).status,200);
 });
 test('import accepts the exact byte limit and rejects the next byte',async t=>{
  const f=await recordFixture(t);f.state.content='x'.repeat(64000);assert.equal((await f.import()).status,200);
@@ -372,7 +416,7 @@ test('a failed first import cannot cancel another active import',{timeout:10000}
  const attempts=[f.import(),f.import()];await started;fail();assert.equal((await Promise.race(attempts)).status,502);
  release();assert.deepEqual((await Promise.all(attempts)).map(r=>r.status).sort(),[200,502]);
  const row=f.sql.prepare('SELECT encrypted_content FROM private_records').get();
- assert.deepEqual(await open(f.env,row.encrypted_content,'record:'+recordOwner.email+':'+sourceId),{content:recordText});
+ assert.deepEqual(await open(f.env,row.encrypted_content,'record:'+recordOwner.email+':'+sourceId),{content:recordText,sourceVersion:'1'});
 });
 const invalidDeletes=[
  {id:'cross-origin',body:{recordId:'selected-record',confirmPrivateDelete:true},headers:{origin:'https://other.test'},status:403},

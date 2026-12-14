@@ -10,8 +10,8 @@ export async function privateAI(request,env,user,read=readPrivateRecord){
  if(b.confirmPrivateAI!==true||typeof b.recordId!=='string'||!b.recordId||typeof b.sourceModified!=='string'||!b.sourceModified||typeof b.question!=='string'||!b.question.trim()||b.question.length>1500)return json({error:'Choose one current record, ask a question and consent to sending that record to Cloudflare AI'},400);
  if(!googleEnabled(env))return json({error:'Google access is disabled or not configured. No private record was accessed.'},503);
  if(env.AI_ENABLED!=='true')return json({error:'AI is disabled'},503);
- let record;try{record=await read(env,user,b.recordId);}catch(error){return json({error:error?.reconnectGoogle?error.message:'Record unavailable, access changed or source updated. Recheck or reimport first.'},409);}
- if(record.modified!==b.sourceModified)return json({error:'Selected Hub copy changed. Refresh the record list, review the document and confirm this question again.'},409);
+ let record;try{record=await read(env,user,b.recordId);}catch(error){return json({error:error?.reconnectGoogle?error.message:'Record unavailable, access changed or source updated. Reload the page to review current Hub copies or reimport, then confirm this question again.'},409);}
+ if(record.modified!==b.sourceModified)return json({error:'Selected Hub copy changed. Reload the page, review the document and confirm this question again.'},409);
  if(record.content.length>20000)return json({error:'Choose a shorter document (up to 20,000 characters) for private AI'},413);
  if(!await reserveAI(env))return json({error:'Daily pilot limit reached'},429);
  try{

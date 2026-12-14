@@ -141,9 +141,10 @@ test('reminder scheduling explains the selected-room audience and generic push b
 function descendants(element){return [element,...element.children.filter(x=>typeof x!=='string').flatMap(descendants)];}
 function buttonNamed(c,label){const found=descendants(c.elements['record-results']).find(el=>el.tag==='button'&&(el.textContent===label||el.textContent.startsWith(label+' (source: ')));assert.ok(found,'Missing observable control: '+label);return found;}
 async function changeInput(c,id,value,event='input'){const el=c.elements[id];el.value=value;await (el.events[event]||el['on'+event])?.({target:el});}
-async function privateClient(connected=true){
+async function privateClient(connected=true,initialIntercept=null){
  let rows=[{id:'record-blue',title:'Synthetic blue project',source_id:'synthetic-blue-source',source_modified:'version-1'},{id:'record-green',title:'Synthetic green project',source_id:'synthetic-green-source',source_modified:'green-version-1'}];
  const c=await client(undefined,r=>{
+  const overridden=initialIntercept?.(r);if(overridden)return overridden;
   if(r.path==='/api/google/status')return Response.json({configured:connected,connected});
   if(r.path==='/api/google/import-generation')return Response.json({fileId:r.fileId,generation:0});
   if(r.path==='/api/google/records')return Response.json(rows);
@@ -254,6 +255,56 @@ test('failed disconnect restores owner cleanup without restoring private output'
  await c.elements['google-disconnect'].onclick();
  assert.match(c.elements.error.textContent,/Synthetic disconnect failure/);deletionControls(c);
  assert.doesNotMatch(c.document.body.textContent,/Synthetic private record text/);assert.equal(c.elements['private-ai-consent'].checked,false);
+});
+for(const stage of ['initialization','successful-disconnect'])for(const status of [502,401])test('status failure preserves independent cleanup or locks the session: '+stage+' '+status,async()=>{
+ const intercept=r=>r.path==='/api/google/status'?Response.json({error:'Synthetic connection status failure'},{status}):null;
+ const c=await privateClient(true,stage==='initialization'?intercept:null);
+ if(stage==='successful-disconnect'){c.setIntercept(intercept);await c.elements['google-disconnect'].onclick();}
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/records').length,(stage==='initialization'?0:1)+(status===401?0:1));
+ if(status===401){
+  assert.match(c.document.body.textContent,/Verify your sign-in/);
+  assert.doesNotMatch(c.document.body.textContent,/Synthetic blue project/);
+ }else{
+  deletionControls(c);assert.match(c.elements['google-state'].textContent,/unverified/i);
+  assert.match(c.elements.error.textContent,/Synthetic connection status failure/);
+ }
+});
+test('status and metadata failures report both errors without stale cleanup controls',async()=>{
+ const c=await privateClient();c.setIntercept(r=>r.path==='/api/google/status'?Response.json({error:'Synthetic status unavailable'},{status:502}):r.path==='/api/google/records'?Response.json({error:'Synthetic metadata unavailable'},{status:502}):null);
+ await c.elements['google-disconnect'].onclick();
+ assert.match(c.elements.error.textContent,/Synthetic status unavailable.*Synthetic metadata unavailable/);
+ assert.match(c.elements['google-state'].textContent,/unverified/i);
+ assert.equal(descendants(c.elements['record-results']).some(e=>e.tag==='button'),false);
+});
+for(const outcome of ['retained','lost-response','success'])test('disconnect consumes import confirmation and obtains a fresh snapshot: '+outcome,async()=>{
+ const c=await privateClient();await prepareImportConfirmation(c);
+ c.setIntercept(r=>{
+  if(r.path==='/api/google/disconnect'){
+   if(outcome==='lost-response')throw Error('Synthetic disconnect response lost');
+   return outcome==='retained'?Response.json({error:'Synthetic revocation failure'},{status:502}):Response.json({disconnected:true});
+  }
+  if(r.path==='/api/google/import-generation')return Response.json({fileId:r.fileId,generation:7});
+ });
+ await c.elements['google-disconnect'].onclick();
+ assert.equal(c.elements['import-consent'].checked,false);
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/import-generation').length,2);
+ await c.elements['google-import'].onclick();
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/import').length,0);
+});
+test('late pre-disconnect preflight cannot replace the fresh post-disconnect snapshot',async()=>{
+ const c=await privateClient(),old=deferred();let lookups=0;
+ c.setIntercept(r=>{
+  if(r.path==='/api/google/import-generation')return ++lookups===1?old.promise:Response.json({fileId:r.fileId,generation:9});
+  if(r.path==='/api/google/disconnect')return Response.json({error:'Synthetic revocation failure'},{status:502});
+  if(r.path==='/api/google/import')return Response.json({imported:true});
+ });
+ await changeInput(c,'drive-file','synthetic-blue-source');
+ const pending=changeInput(c,'drive-file','synthetic-blue-source','change');await tick();
+ await c.elements['google-disconnect'].onclick();
+ old.resolve(Response.json({fileId:'synthetic-blue-source',generation:0}));await pending;
+ assert.equal(lookups,2);assert.equal(c.elements['import-consent'].checked,false);
+ c.elements['import-consent'].checked=true;await c.elements['google-import'].onclick();
+ assert.equal(c.requests.find(r=>r.path==='/api/google/import').body.expectedGeneration,9);
 });
 for(const statusFails of [false,true])test('uncertain disconnect refreshes metadata and connection status without retry: '+(statusFails?'status-unavailable':'committed'),async()=>{
  const c=await privateClient();

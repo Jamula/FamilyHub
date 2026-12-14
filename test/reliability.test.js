@@ -36,7 +36,7 @@ test('private AI rejects a reimported revision before quota reservation or provi
  const pending=privateAI(req('private-ai',body),env,owner,async()=>waiting);
  const replacement={title:'Synthetic replacement',sourceId:'synthetic-source',modified:'version-2',content:'Synthetic unreviewed replacement'};
  finishRead(replacement);
- const rejected=await pending;assert.equal(rejected.status,409);assert.match((await rejected.json()).error,/Hub copy changed/);
+ const rejected=await pending;assert.equal(rejected.status,409);assert.match((await rejected.json()).error,/Hub copy changed.*Reload the page.*confirm/i);
  assert.deepEqual({reservations,dispatches},{reservations:0,dispatches:0});
  const confirmed=await privateAI(req('private-ai',{...body,sourceModified:'version-2'}),env,owner,async()=>replacement);
  assert.equal(confirmed.status,200);assert.deepEqual({reservations,dispatches},{reservations:1,dispatches:1});

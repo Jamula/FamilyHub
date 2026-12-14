@@ -71,13 +71,13 @@ test('aliases preserve each person\'s role and cannot claim another person\'s pr
 test('existing encrypted credentials and private records work through an alias without rewriting storage',async()=>{
  const {sql,env}=fixture();const key=people.cyrus.email;
  const credentials=await seal(env,{access_token:'synthetic-token',expires:Date.now()+3600000},'google:'+key);
- const record=await seal(env,{content:'Synthetic harmless record'},'record:'+key+':source-test');
+ const record=await seal(env,{content:'Synthetic harmless record',sourceVersion:'1'},'record:'+key+':source-test');
  sql.prepare('INSERT INTO google_connections(owner,credentials,scopes) VALUES(?,?,?)').run(key,credentials,'synthetic');
  sql.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content,source_modified) VALUES(?,?,?,?,?,?)').run('record-test',key,'source-test','Synthetic',record,'version-1');
  assert.equal(await accessToken(env,owner),'synthetic-token');
  const original=globalThis.fetch;
  try{
-  globalThis.fetch=async url=>{assert.match(url,/\/drive\/v3\/files\/source-test\?/);return Response.json({parents:['1uRQtQdhwHUIdCZVneu1mlPIn0zb8KHIw'],mimeType:'text/plain',modifiedTime:'version-1',capabilities:{canDownload:true}});};
+  globalThis.fetch=async url=>{assert.match(url,/\/drive\/v3\/files\/source-test\?/);return Response.json({parents:['1uRQtQdhwHUIdCZVneu1mlPIn0zb8KHIw'],mimeType:'text/plain',modifiedTime:'version-1',version:'1',capabilities:{canDownload:true}});};
   assert.equal((await readPrivateRecord(env,owner,'record-test')).content,'Synthetic harmless record');
   await assert.rejects(readPrivateRecord(env,resolve('child.alias@example.test'),'record-test'),/Owner required/);
  }finally{globalThis.fetch=original;}
