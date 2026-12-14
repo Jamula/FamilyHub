@@ -412,6 +412,18 @@ older review-token rejection without persistence and fresh owner reconfirmation.
 The exact linked-overclaim displacement case already passed the bounded allocator;
 its regression covers both evidence input orders without another engine change.
 
+The final rebase onto the read-only dashboard and transaction-quarantine changes
+preserves their behavior and restores the private early-expiry capacity option
+without stopping credit-conflict inspection at the grant cap. The combined
+benefits/parking/reminder/telemetry/capture selection passes **414 tests**, with
+**zero failures, skips or cancellations**, including local workerd/D1 integration.
+Selected benefits source measures **99.02% lines, 94.31% branches and 97.76%
+functions**; both browser clients have 100% measured lines. CardPointers remains
+at **89.53% branches**, below its component target. These are selected-source
+measurements, not complete repository coverage. Node **26.12.1** and npm
+**12.2.3** were used. `npm run ci` passes syntax, then still fails at the existing
+Windows `spawnSync npm ENOENT` test-launch boundary; full pinned CI is not green.
+
 No live provider discovery, credentials, subscription, deployment, remote
 migration or additional spending is authorized by this implementation.
 CardPointers MCP sync and all provider writes remain unavailable in this route.
