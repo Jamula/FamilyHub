@@ -1,6 +1,6 @@
 # First AI-native family task: synthetic and live acceptance
 
-**Scope:** [#34](https://github.com/cyrusjamula/family-hub/issues/34), [#36](https://github.com/cyrusjamula/family-hub/issues/36), and [#37](https://github.com/cyrusjamula/family-hub/issues/37). The default-disabled OAuth/MCP gateway and separate loopback fixture are NOT a deployed ChatGPT integration.
+**Scope:** [#34](https://github.com/Jamula/FamilyHub/issues/34), [#36](https://github.com/Jamula/FamilyHub/issues/36), and [#37](https://github.com/Jamula/FamilyHub/issues/37). The default-disabled OAuth/MCP gateway and separate loopback fixture are NOT a deployed ChatGPT integration.
 
 ## Existing synthetic proof and limits
 The `test/integrations/mcp-shared-task-pilot.test.js` contract uses ephemeral signed JWTs, current member/client verification, a fictional Family/Parents task store and a mock back end. Tests cover two independently attributed client identities, one versioned proposal and cross-client readback, immutable replay receipts, stale version failures, role/room denial, revoked client/member rejection and inability to invoke external actions. It imports existing gateway/resource boundaries but **is not a live ChatGPT request, a real OAuth consent exchange, a production store, or proof of cross-provider compatibility**. It cannot grant actual Google source permissions.

@@ -1,6 +1,6 @@
 # Contributing to Family Hub
 
-Family Hub has public source and a **restricted family runtime**. Read [README.md](README.md), [AGENTS.md](AGENTS.md), the [approved roadmap](https://github.com/cyrusjamula/family-hub/issues/12) and the current issue's acceptance criteria before any changes.
+Family Hub has public source and a **restricted family runtime**. Read [README.md](README.md), [AGENTS.md](AGENTS.md), the [approved roadmap](https://github.com/Jamula/FamilyHub/issues/12) and the current issue's acceptance criteria before any changes.
 
 ## Work process
 1. Select one explicitly approved issue and exact file scope per branch/PR; record dependencies, expected behavior and failure tests. Serialize overlapping or protected edits.
