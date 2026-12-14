@@ -98,7 +98,7 @@ function sanitizeText(value){
  return redactSecrets(value).slice(0,240);
 }
 
-function containsSensitiveData(value,depth=0,key=''){
+export function containsSensitiveData(value,depth=0,key=''){
  if(depth>5||value===null||value===undefined)return false;
  if(typeof value==='number')return isSensitiveNumber(value,key);
  if(typeof value==='string'){
@@ -181,7 +181,7 @@ function validateZone(zone){
  });
 }
 
-function validateVehicle(vehicle){
+export function validateVehicle(vehicle){
  if(!isPlainObject(vehicle)||typeof vehicle.id!=='string'||!ID_PATTERN.test(vehicle.id)||
     typeof vehicle.label!=='string'||!vehicle.label.trim()||vehicle.label.length>80||
     typeof vehicle.plateHint!=='string'||!vehicle.plateHint.trim()||vehicle.plateHint.length>16||
@@ -193,13 +193,13 @@ function validateVehicle(vehicle){
  });
 }
 
-function buildHandoff({zone,vehicle,durationMinutes,operation,totalCostCents,currency}){
+export function buildHandoff({zone,vehicle,durationMinutes,operation,totalCostCents,currency}){
  const url=REGION_HANDOFF_URLS[zone.region];
  return Object.freeze({
   mode:'official_app_or_mobile_web',
   url,
   region:zone.region,
-  instructions:`Open PayByPhone (${url}), verify zone ${zone.code} (${zone.label}) and vehicle ${vehicle.label} (${vehicle.plateHint}), choose ${durationMinutes} minutes, and complete checkout directly in PayByPhone.`,
+  instructions:`Open PayByPhone (${url}), verify zone ${zone.code} (${zone.label}) and vehicle ${vehicle.label} (${vehicle.plateHint}), ${operation==='extend'?'select the existing active session and add':'choose'} ${durationMinutes} minutes, and complete checkout directly in PayByPhone.`,
   summary:Object.freeze({
    operation,
    zoneCode:zone.code,

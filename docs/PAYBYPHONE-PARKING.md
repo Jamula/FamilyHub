@@ -1,88 +1,113 @@
-# PayByPhone Parking Payments & Expiration Reminders
+# PayByPhone parking assistance
 
-**Issue:** [#113](https://github.com/Jamula/FamilyHub/issues/113) · **Status:** research complete; default-off unmounted integration module implemented (`src/integrations/paybyphone.js`) · **Spending impact:** $0 (no paid APIs, SMS fees, or live charges authorized).
+Issue: [#113](https://github.com/Jamula/FamilyHub/issues/113).
 
-## Outcome and scope
+**Runtime is default-off. No PayByPhone API account, automatic payment, Tesla connection, email ingestion, live deployment, or real transaction is authorized.**
 
-Enable FamilyHub to assist authorized family members with PayByPhone parking sessions—including optional voice-initiated workflows, Tesla parked-location zone suggestions, expiration reminders, and receipt reconciliation—while preserving:
+## Supported flow
 
-- **Explicit user confirmation** of vehicle, parking zone code, duration, and total cost before any start or extend action.
-- **Default-off, unmounted deployment boundary** until provider access and owner rollout approval exist.
-- **Default-deny per-member authorization** (owner and explicitly permitted parent roles only; no child or anonymous access).
-- **Zero stored payment card details or PayByPhone account secrets** (no PAN, CVV, PIN, passwords, or raw OAuth/payment tokens in storage or logs).
-- **Zero additional spending** unless separately approved by the owner.
+The authenticated owner can use `/parking.html` after a separately approved rollout configures the feature. Management is owner-only; parents-room access alone does not grant management.
 
----
+1. Select an administrator-configured zone and vehicle, enter duration, and explicitly verify the posted sign and actual vehicle.
+2. Review copy-ready details and choose **Open PayByPhone**. The official mobile website does not receive private details in URL parameters. No session is paid, reserved, or recorded by opening it.
+3. In PayByPhone, select the correct session/vehicle/zone, review the exact final cost and duration, complete payment, and wait for successful confirmation. FamilyHub cannot verify payment status.
+4. Report the confirmed original start, expiry with timezone, total duration, actual cumulative paid total in minor units, and currency. Explicitly attest successful checkout and consent to parents-room reminders.
+5. To extend, complete the extension inside PayByPhone first, then select the existing reported session and record the new confirmed expiry and cumulative total. **Cancel Hub reminders** cancels only Hub reminders; it does not cancel parking or issue a refund.
 
-## Discovery findings
+FamilyHub labels saved sessions **user-reported, not provider-verified**. A configured zone is not a guarantee of correct signage, current tariffs, geographic availability, permitted extensions, or maximum stay. Always check PayByPhone and the physical sign. An unknown/unconfigured zone is rejected rather than guessed. Local tariffs are not used to authorize payments.
 
-### 1. Official PayByPhone APIs, partner access, authentication, and coverage
+The handoff's minutes to buy are separate from the recorded total duration: an extension adds time in PayByPhone but records the entire resulting session window in the Hub. This implementation accepts whole-minute session windows of at least five minutes, bounded by the configured maximum (at most seven days), with a non-future original start within the previous seven days.
 
-| Area | Verified finding | Source / evidence | Operational implication for FamilyHub |
-| --- | --- | --- | --- |
-| **Official REST API & partner access** | PayByPhone maintains a documented REST API (Apigee developer portal) covering accounts, vehicles, zones, and starting/extending/querying sessions, alongside B2B mobility integrations (for example, SKIDATA Connect and municipal/operator integrations). **There is no self-serve consumer or personal developer signup**; credentials are issued only to municipal authorities, parking operators, and approved B2B integrators. | [PayByPhone and SKIDATA](https://www.paybyphone.com/press-articles/paybyphone-and-skidata); [The API Report Card: PayByPhone](https://supergood.ai/api-report-card/paybyphone) | Direct automated charging from FamilyHub is **unavailable without an approved B2B partner agreement**. FamilyHub must **not** reverse-engineer private consumer endpoints or automate credential logins. |
-| **Authentication** | Consumer accounts authenticate via phone/email credentials, Sign in with Apple (iPhone / Apple Watch), or Guest Checkout (guest sessions are omitted from History & receipts). Partner APIs use OAuth 2.0 bearer tokens issued to approved integrators. | [PayByPhone Sign in with Apple](https://support.paybyphone.com/hc/en-001/articles/12690051539345-Sign-in-with-Apple); [PayByPhone iOS User Guide](https://support.paybyphone.com/hc/en-001/articles/12287007038353-iOS-User-Guide) | FamilyHub must never collect or store PayByPhone user passwords, PINs, or Sign-in-with-Apple session cookies. |
-| **Permitted usage & payments** | Transactions are billed in the local currency of the parking facility and include operator tariff, any PayByPhone service fee, and applicable taxes. Extensions are location-dependent (some lots prohibit extensions or cap maximum stay) and **cannot be edited after submission**. | [PayByPhone Terms & Conditions (US)](https://www.paybyphone.com/legal/terms-and-conditions-en-us); [How do I extend my parking session?](https://support.paybyphone.com/hc/en-001/articles/12255525890833-How-do-I-extend-my-parking-session) | Every start/extend flow must fail closed on unverified zones, disallowed extensions, expired sessions, or ambiguous provider responses (never auto-retry a charge). |
-| **Geographic coverage** | Official PayByPhone contracting entities operate across **Canada** (`PayByPhone Technologies Inc.`), **United States** (`PayByPhone US Inc.`), **United Kingdom** (`PayByPhone Limited`), **France & Monaco** (`PayByPhone SAS`), **Switzerland** (`PayByPhone Suisse AG`), **Germany** (`PayByPhone Deutschland GmbH`), and **Italy** (`PayByPhone Italia S.r.l.`). Regional mobile web entry points include `m.paybyphone.com`, `m.paybyphone.fr`, and `m.paybyphone.ch`. | [PayByPhone Terms & Conditions (US)](https://www.paybyphone.com/legal/terms-and-conditions-en-us); [PayByPhone Compatible Devices](https://support.paybyphone.com/hc/en-001/articles/12155553583505-Compatible-devices) | Support regional official handoff URLs while keeping zone rules explicitly configured per lot/municipality. |
+## Reminders and delivery limits
 
-### 2. Alternatives evaluated (verified vs. unverified capabilities)
+Parking reminders use durable, revision-specific IDs, scheduled 15 and 5 minutes before the reported expiry when those lead times are still in the future. They insert notices only into the **parents** room after explicit sharing consent. Notice text includes the reported expiry in UTC, not an inaccurate countdown after a delayed tick.
 
-| Alternative | Verified status | Limitations & recommendation |
-| --- | --- | --- |
-| **User-mediated Mobile Web / Official App handoff (`m.paybyphone.com`, `m.paybyphone.fr`, `m.paybyphone.ch`)** | **Verified supported** on Safari and Chrome with Visa, MasterCard, Amex, Discover, Apple Pay, PayPal, and Google Pay depending on location. | PayByPhone does **not** publish a stable, officially documented URL scheme or query-parameter contract to prefill zone/duration or trigger payment directly. **Recommended default path:** FamilyHub validates inputs, calculates an estimated quote, captures explicit confirmation, and opens the official regional Mobile Web / app handoff with copy-ready session details so payment happens exclusively inside PayByPhone. |
-| **iOS Shortcuts / Siri / App Intents** | **Partially verified / unverified for direct payment.** PayByPhone documents Safari Home Screen web shortcuts and Apple Watch session tracking/extension (in eligible regions such as the UK), but does **not** document public iOS App Intents or Siri Shortcuts that start or pay for parking automatically. | Do **not** assume Siri can pay PayByPhone directly. A future owner-configured iOS Shortcut can invoke a voice prompt → call a separately authenticated FamilyHub endpoint to prepare a confirmed parking summary and schedule expiration reminders → open PayByPhone for manual checkout. |
-| **Automated Phone (IVR) & SMS extension** | **Verified supported** by PayByPhone (North America `1-888-680-7275`, UK `0330 400 7275`, UK SMS), requiring account PIN and card CVV. | **Rejected for automation.** Storing or transmitting PINs/CVVs violates FamilyHub's zero-secret/no-PCI boundary, and PayByPhone SMS notifications may incur city/operator fees. |
+The existing scheduler checks every **15 minutes**, and opening a room also checks due reminders. Consequently, a 5-minute warning may arrive late or be missed entirely. Undelivered expired, cancelled, and superseded reminders are suppressed. These are best-effort supplementary notices, **not an exact alarm, proof of valid parking, or protection against a citation**. Check PayByPhone yourself and use its own alerts where available.
 
-### 3. Tesla parked-location integration & safe zone-code mapping
+Existing generic push requires a device's prior opt-in and configured notification service; an in-app notice does not prove a push was received. No new push provider, paid SMS, or email is introduced. Extension/cancellation removes superseded in-app notices and pending work atomically; already delivered browser/OS alerts cannot be recalled. Turning the parking feature off stops parking delivery and removes parking notices at the next room/scheduled reminder check, without requiring the parking migration to exist. An already in-flight external wake-up cannot be recalled.
 
-- **Provider cost constraint:** Tesla's official Fleet API uses pay-per-use billing with a $10/month account credit; polling `vehicle_data` costs roughly **$0.12/vehicle-hour** (at ~1 req/min) whereas Fleet Telemetry streaming costs roughly **$0.00667/vehicle-hour**, with wake/command requests billed separately ([Tesla Fleet API Billing and Limits](https://developer.tesla.com/docs/fleet-api/billing-and-limits?pubDate=20260328)). Under FamilyHub's $0 additional spend constraint, continuous polling or unapproved paid Tesla API usage is prohibited.
-- **Safety hazard of automatic GPS-to-zone mapping:** PayByPhone zone codes routinely differ across opposite sides of the same street, adjacent lots, surface meters vs. garages, and time-of-day permit areas. Typical GPS drift (5–30 m, worse in urban canyons and parking structures) can easily match an adjacent zone, resulting in an invalid session and a parking citation.
-- **Required architecture:**
-  1. Accept parked location snapshots only when the vehicle is in Park (`shiftState === 'P'`), fresh (within `maxTeslaLocationAgeMs`), and sufficiently accurate (`accuracyMeters <= 250`, flagging a warning above `100 m`).
-  2. Return only **ranked candidate zones** within a bounded radius (default `150 m`) from an explicitly maintained zone catalog—never an unbounded nearest-neighbor guess.
-  3. Always return `requiresUserVerification: true` and `autoChargeAllowed: false`. Starting or extending a session **requires** explicit user confirmation of the posted sign zone code and vehicle (`zoneVerifiedByUser === true` and `vehicleVerifiedByUser === true`).
+Queued parking pushes recheck the notice and its active, unexpired session revision when claiming delivery, rather than trusting an earlier job snapshot. Ordinary push work is selected independently first; fresh parking work uses only the remaining capacity within the existing eight-job batch limit, so stale parking cannot fill the ordinary queue. Failures limited to parking delivery, retention, or push selection/claim do not block ordinary reminders, notification reads, or ordinary push delivery. When existing server telemetry is enabled, those failures record only fixed diagnostic metadata, never parking payloads or exception text.
 
-### 4. Email receipt ingestion, expense tracking, and expiration reminders
+## Discovery: verified capabilities and unknowns
 
-- **Email receipt ingestion:** PayByPhone automatically emails receipts after successful payments for opted-in accounts, and allows downloading PDF/CSV receipts (up to 10 sessions at once) from *History & receipts*; guest transactions are email-only ([Parking Receipts and Activity History](https://support.paybyphone.com/hc/en-001/articles/14010257480593--Parking-Receipts-and-Activity-History)). FamilyHub parses explicitly approved PayByPhone receipt emails only when both the sender domain matches an official PayByPhone domain **and** the trusted email ingestion layer attests aligned DKIM/DMARC verification (`emailVerification`), recording minimal expense metadata (`vendor`, `senderVerified`, `zoneCode`, `durationMinutes`, `amountCents`, `currency`, `receivedAt`) while stripping any card digits or tokens and never storing raw email bodies in logs.
-- **Expiration reminders:** PayByPhone SMS reminders may incur city/operator fees ([SMS Notifications](https://support.paybyphone.com/hc/en-001/articles/14106009484945-SMS-Notifications)). FamilyHub instead generates **zero-cost internal reminders** (default `15` and `5` minutes before `expiresAt`) using expiration-revisioned stable IDs (`paybyphone:<sessionId>:<expiresAt>:<leadMinutes>m`) aligned with `src/reminders.js`, so repeated reminder ticks never duplicate notifications, extensions emit fresh non-colliding IDs alongside superseded `cancelledReminderIds`, and expired sessions do not schedule future alerts.
+Sources were reviewed during this issue's implementation. Provider capabilities, fees, and regional availability can change.
 
----
+| Option | Evidence and limits | Recommendation |
+|---|---|---|
+| Official app / mobile web | The [Mobile Web User Guide](https://support.paybyphone.com/hc/en-001/articles/13061517666449-Mobile-Web-User-Guide) documents choosing a posted location code, vehicle, duration, payment method and summary. Payment options vary by location. | Supported user-mediated handoff. The final cost and confirmation stay inside PayByPhone. |
+| Regional handoff | [Compatible devices](https://support.paybyphone.com/hc/en-001/articles/12155553583505-Compatible-devices) explicitly lists `m.paybyphone.com`, `m.paybyphone.fr`, and `m.paybyphone.ch`. | Allowlisted HTTPS destinations only. Runtime catalog regions are US, CA, UK, DE, FR, CH; a configured country is not proof every operator/lot participates. Other regions require separate verification. |
+| Extensions | The [official extension guide](https://support.paybyphone.com/hc/en-001/articles/12255525890833-How-do-I-extend-my-parking-session) requires reviewing cost/location/duration/vehicle, completing payment, and receiving confirmation. Maximum-stay and no-return restrictions apply. | Never automatically extend or retry checkout. The Hub rejects expired recorded sessions and disallowed/stale extensions. |
+| Partner API | An [official SKIDATA partnership announcement](https://www.paybyphone.com/press-articles/paybyphone-and-skidata) establishes a commercial integration, not FamilyHub API entitlement. Previous notes cited a [third-party API report](https://supergood.ai/api-report-card/paybyphone) for an Apigee portal and OAuth; those claims have not been independently established from official access documentation. | No authorized consumer/personal payment API, supported authentication contract, integration pricing, or FamilyHub entitlement has been verified. This is not proof no API exists. Obtain official permission and documentation before considering an adapter; do not reverse-engineer consumer endpoints. |
+| iOS Shortcuts / Siri / App Intents | The compatibility guide documents a Safari home-screen shortcut. That is not evidence of a Siri/App Intent that starts or pays for parking. No supported payment/prefill URL contract was established in this research. | Defer executable voice integration. A future owner-configured shortcut may open the authenticated Hub/official site, but must not claim automatic payment support. |
+| Phone / SMS | The extension guide documents region-dependent automated phone/SMS workflows requiring PIN/CVV. The mobile-web guide warns SMS fees may apply. | Do not automate, collect PIN/CVV, or send messages. No additional spending is authorized. |
+| Receipts / expenses | [Parking Receipts and Activity History](https://support.paybyphone.com/hc/en-001/articles/14010257480593--Parking-Receipts-and-Activity-History) documents opt-in email receipts, individual PDF downloads, and PDF/CSV export for up to 10 sessions. Guest receipt recovery is limited. | Reported paid totals provide minimal session bookkeeping only, not verified accounting. Mailbox/receipt ingestion is deferred; a sender name alone would not authenticate a receipt. |
+| Tesla parked location | GPS alone cannot reliably distinguish adjacent/opposite-side parking zones. The [official billing page](https://developer.tesla.com/docs/fleet-api/billing-and-limits) returned HTTP 403 during research, so previous specific price/free-credit claims are not verified here. | No Fleet API calls, polling, credentials, or assumed free credit. A future authorized parked snapshot could suggest candidates only; require physical-sign and vehicle verification, freshness/accuracy checks, and a hard approved budget. |
 
-## Security, privacy, and cost controls
+The original `src/integrations/paybyphone.js` remains an **unmounted synthetic prototype**. Its optional provider interface, Tesla suggestions, receipt parser, in-memory confirmation/payment idempotency, and generated reminder objects do not prove supported live integrations. The new runtime imports only pure validation/handoff helpers. It never mounts the prototype's payment execution methods or uses process-local Maps for durable state.
 
-1. **Default-off & unmounted:** `src/integrations/paybyphone.js` defaults to `enabled: false` and is not mounted in `src/worker.js`.
-2. **Default-deny member authorization:** Every operation resolves the caller through a trusted host-supplied `resolveMember(memberId)` callback and restricts access to configured adult roles (`owner`, `parent` by default; `child`, unknown, inactive, or revoked members are denied fail-closed).
-3. **Hard two-phase confirmation:** `prepareConfirmation` computes a SHA-256 digest over the exact `{ operation, memberId, vehicleId, zoneCode, durationMinutes, totalCostCents, currency, sessionId }` payload with a short TTL (default 5 minutes). `executeParkingAction` fails closed unless the caller supplies the matching `confirmationId`, `confirmationDigest`, `confirmExactCharge: true`, and exact echoed `confirmedDetails`.
-4. **Duplicate-payment prevention:** Every execution requires an `idempotencyKey`. Concurrent or repeated calls with the same key never invoke the provider twice. If a provider call fails ambiguously (timeout/network error), the key transitions to `payment_uncertain` and **blocks automatic retries** so the user verifies status in PayByPhone first.
-5. **No card numbers or secrets in inputs or audit logs:** Any request containing card/credential keys (`cardNumber`, `pan`, `cvv`, `cvc`, `pin`, `password`, `secret`, `token`, `authorization`, `apiKey`, etc.) or 13–19 digit card-like sequences is rejected immediately. Audit events retain only minimal metadata (`timestamp`, `action`, `memberId`, `outcome`, `reason`, `zoneCode`, `vehicleId`, `sessionId`, `totalCostCents`, `currency`) with recursive redaction and fail-safe audit delivery.
-6. **Costs:**
-   - FamilyHub assistant module, Mobile Web handoff, and internal reminders: **$0**.
-   - Parking tariffs and municipal PayByPhone service fees: paid directly by the driver inside PayByPhone.
-   - PayByPhone partner API / Tesla Fleet API overages / PayByPhone SMS fees: **$0 (not enabled / not authorized)**.
+## Persistence, permissions, and privacy
 
----
+- `parking-api.js` verifies the canonical authenticated owner, rejects revoked/forged/non-owner identities, and gates all exact routes with `PARKING_ENABLED === 'true'` before parking storage access.
+- Same-origin JSON POSTs, bounded bodies, exact allowed fields, configured catalog membership, explicit confirmations, and minor-unit amounts are validated. No credential/card fields, raw receipts, or arbitrary freeform provider payloads are accepted.
+- `parking-store.js` stores owner ID, opaque vehicle ID, posted zone code/region, original start, reported expiry, amount/currency, revision/state, request digest/replay result, and reminder timing/linkage. No exact coordinates, registration plates, account credentials, or payment instruments are stored in parking tables.
+- D1 transactions insert a unique owner/request key and execution token, then conditionally mutate the session and reminder revision in the same batch. Replays return the original result even after catalog changes or an overlapping identical mutation, altered payloads conflict, and concurrent starts or extensions cannot create two active sessions for the same owner's vehicle. There is a 100-retained-session cap.
+- Extensions require the current revision, preserve zone/vehicle/start/currency, advance expiry, and do not reduce the reported cumulative paid total. Cancellation cannot issue a refund or provider request.
+- Storage failures return an explicit uncertain-save error. Retry the **identical key and details**, not checkout. The UI keeps the unresolved original request in the same browser tab's session storage and disables new mutations until recovery. This is private parking metadata on the device; it is removed after successful recovery or definitive rejection. Closing the tab may discard recovery data; refresh sessions before recording again.
+- Access redirects or HTML sign-in responses clear displayed parking data and disable actions without deleting the pending recovery payload. Sign in again and refresh before retrying the original save. Refresh clears prior verification, payment, and sharing attestations before loading selections; an oversized rejected report releases recovery so it can be corrected.
+- A bounded cleanup removes parking-owned sessions, requests, reminder rows, notices, and push-delivery linkage 30 days after expiry, or 30 days after cancellation. Unrelated reminders and notices are not changed. Cleanup runs on enabled reads/delivery; while disabled, metadata remains until re-enabled cleanup or a separately approved maintenance operation.
+- Identity audit records route/identity attempts using the existing mechanism, not parking payloads. Safe errors do not echo raw bodies. This feature adds no external telemetry or provider calls.
 
-## Recommended architecture & phased rollout
+## Local configuration and rollout gate
 
-```text
-Authorized family member (voice shortcut / FamilyHub UI)
-  ├── [Optional] Tesla parked snapshot (Park state, fresh, bounded radius)
-  │     └── Ranked candidate zones (requiresUserVerification: true, never auto-charged)
-  ├── Step 1: prepareConfirmation (zone + vehicle verified → tariff quote + SHA-256 digest)
-  ├── Step 2: executeParkingAction (exact confirmation + idempotencyKey)
-  │     ├── No partner provider (default): official PayByPhone handoff URL + instructions
-  │     │     └── recordManualSession → internal expiration reminders (15m / 5m)
-  │     └── Approved partner provider (future): single idempotent start/extend → reminders
-  └── [Optional] Opted-in PayByPhone email receipt → minimal expense metadata (redacted)
+No live configuration or remote migration is performed by implementing this code. The flag is intentionally absent from committed Wrangler configuration.
+
+Separately approved setup must:
+
+1. Review the final source, required checks, independent current-head review, and additive migration `0010_parking.sql` (or its reviewed successor if numbering changes). Apply only the reviewed missing migration using the existing deployment process.
+2. Configure a private runtime `PARKING_CATALOG` with owner-verified supported zones and opaque vehicle IDs. Do not commit real plates, personal mappings, location histories, receipts, or provider secrets.
+3. Verify current official regional links and actual posted-zone/vehicle configuration, then separately approve setting `PARKING_ENABLED` to the exact string `true`. Preserve Cloudflare Access, room permissions, credentials, cron, and deployment validation.
+4. Verify deployed source/version and disabled/denied/owner flows using harmless synthetic records. Any real checkout, real notification dispatch, or real-device acceptance needs its applicable explicit owner authorization.
+
+Synthetic catalog shape (not a real parking zone or vehicle):
+
+```json
+{
+  "zones": [{
+    "code": "TEST-10",
+    "label": "Synthetic lot - not valid for parking",
+    "region": "US",
+    "currency": "USD",
+    "maxStayMinutes": 120,
+    "allowExtend": true
+  }],
+  "vehicles": [{
+    "id": "synthetic-car",
+    "label": "Synthetic vehicle",
+    "plateHint": "DEMO"
+  }]
+}
 ```
 
-### Readiness gates before any live activation
+Changing the catalog does not reconcile real provider sessions. New handoffs and reports require a valid current catalog, but saved-session listing, cancellation, and committed-request replay remain available with missing or malformed catalog configuration. The page shows those sessions and permits cancellation/recovery while keeping new reports and handoffs disabled. Disable the flag to stop management/delivery without deleting durable records. Existing generic push delivery is best-effort and in-flight alerts cannot be recalled.
 
-| Gate | Requirement | Status |
-| --- | --- | --- |
-| `PBP-0` | Owner review of `docs/PAYBYPHONE-PARKING.md` and `src/integrations/paybyphone.js` | Pending review |
-| `PBP-1` | Explicit owner approval before mounting any Worker route, adding D1 tables, or enabling `enabled: true` | Blocked (requires owner approval) |
-| `PBP-2` | Confirm whether MVP uses **handoff + internal reminders only ($0)** or pursues a formal PayByPhone B2B partner agreement | Open decision (handoff recommended) |
-| `PBP-3` | If Tesla parked-location suggestions are activated later, verify Fleet Telemetry stays strictly within the $10/month free credit with hard budget cap | Deferred / disabled |
-| `PBP-4` | If email receipt parsing is activated later, reuse owner-scoped read-only Google authorization with explicit sender allowlist and redaction tests | Deferred / disabled |
+## Validation and release status
+
+Use the pinned Node runtime from `.nvmrc`. Run focused parking, reminder, permission, and client regressions followed by `npm run ci -- --coverage`. Measure real coverage against the repository's 95% source-line / 90% branch targets and disclose shortfalls. A successful mocked test or dry-run build is not proof of provider access, timely notifications, deployed behavior, or user acceptance.
+
+Local implementation, tests, independent review/merge, deployment, runtime configuration, and live acceptance are separate statuses. No real payment demonstration or completed live integration is claimed by this document.
+
+### Review correction evidence
+
+- Added 22 synthetic regression tests for replay interleavings, competing sessions, catalog-independent recovery/management, isolated parking failures, stale push claims, Access responses, refresh attestations, oversized-report rejection, and ordinary push progress within the eight-job budget. After integrating the updated `main` base and preserving both incoming and parking test additions, the combined parking, push, prototype, reminder, reliability, permission, version, and Google run passed 118 tests with no failures or skips on pinned Node `26.12.1`. The push-queue correction was reproduced by three failing tests before the fix; all three then passed.
+- An earlier clean 62-test focused coverage run measured `parking-api.js` at 100% lines / 96.67% branches / 100% functions and `parking-store.js` at 100% lines / 98.46% branches / 100% functions (combined branches: 97.21%). Those two source modules are unchanged by the push-queue correction. These figures do not represent repository-wide coverage or the browser VM.
+- The unchanged `npm run ci -- --coverage` entry point passed its syntax phase but still failed before running tests with `spawnSync npm ENOENT` on this Windows host. It was not bypassed or weakened. A local Worker ESM source bundle compiled successfully; this does not replace Wrangler dry-run or required current-head CI.
+- No live configuration, migration, deployment, provider request, payment, notification dispatch, or access-policy change was performed. Current-head CI and independent approval remain separate merge gates.
+
+### Initial implementation evidence (before review corrections)
+
+- Pinned Node `26.12.1`: 63 focused parking, prototype, reminder, reliability, and permission regression tests passed, with no skips. This includes 35 new parking behavior tests.
+- Clean focused coverage: `parking-api.js` 100% lines / 97.69% branches / 100% functions; `parking-store.js` 100% lines / 98.31% branches / 100% functions. Browser-script tests execute through a VM fake and are not represented in those source-coverage measurements.
+- A loopback-only synthetic browser/SQLite harness demonstrated official handoff preparation without navigation/payment, reported-session save, persistence across reload, and cancellation. The temporary server was stopped. No live family records or provider requests were used.
+- `npm run ci -- --coverage` was attempted. On this Windows host its existing `spawnSync('npm', ..., {shell:false})` launcher fails with `ENOENT`. A session-only npm-resolution adapter then ran the unchanged CI checks: 633 tests, 591 passed, 40 failed, 2 skipped. The remaining failures are in unchanged deployment subprocess, feedback VM/CRLF, symlink, and SQLite file-cleanup tests. The directly affected reminder mock expectation was updated and passes. **Full CI is not green; no merge readiness or successful overall coverage gate is claimed.**
+- Asset generation succeeded. Wrangler dry-run was blocked by the absence of a supported native Windows ARM64 workerd package; restoring optional dependencies did not fix that platform limitation. An explicit local x64 package installation was also refused by npm's platform check; it was not forced. A separate esbuild browser/ESM bundle of the Worker compiled successfully, but is not a substitute for the blocked Wrangler validation gate.
+- No production flag, catalog, migration, deployment, sharing policy, credential, or cron was changed. Generated source placeholders are preserved rather than publishing the build bundle. Independent review, a supported-host green CI/dry-run, approved live setup, and real-device acceptance remain outstanding.

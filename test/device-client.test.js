@@ -6,8 +6,8 @@ import {fileURLToPath} from 'node:url';
 const app=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
 const html=await readFile(new URL('../public/index.html',import.meta.url),'utf8');
 const settle=async()=>{for(let i=0;i<10;i++)await new Promise(r=>setImmediate(r));};
-async function device({permission='default',supported=true,locationError,subscribeError=false,deferredLocation=false,missingLocation=false,failure,unsubscribeResult=true}={}){
- const elements={},all=[],requests=[],geoCalls=[],registrations=[],events=[],positions=[],listeners={};let active=false;
+async function device({permission='default',supported=true,locationError,subscribeError=false,deferredLocation=false,missingLocation=false,failure,unsubscribeResult=true,deferredStages=[],ownershipConflict=false}={}){
+ const elements={},all=[],requests=[],geoCalls=[],registrations=[],events=[],positions=[],listeners={},hubEndpoints=new Set();let active=false;
  class Element{
   constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.style={};this.value='';this.checked=false;this.hidden=false;this.disabled=false;this.events={};this._text='';all.push(this);}
   set id(id){this._id=id;elements[id]=this;}get id(){return this._id;}
@@ -19,25 +19,27 @@ async function device({permission='default',supported=true,locationError,subscri
  const body=new Element('body');body.append(...Object.values(elements));
  const document={body,visibilityState:'visible',getElementById(id){const find=node=>node.id===id?node:node.children?.map(find).find(Boolean);return find(body)??null;},createElement:tag=>new Element(tag),createTextNode:s=>String(s),querySelectorAll:s=>s==='button'?all.filter(e=>e.tag==='button'):s==='[data-view]'?tabs:[],addEventListener(name,fn){listeners[name]=fn;}};
  const fail=stage=>{if(failure===stage)throw Error('Synthetic '+stage+' failure');};
+ const gates=new Map(),wait=stage=>deferredStages.includes(stage)?new Promise(resolve=>gates.set(stage,resolve)):Promise.resolve();
  const subscription={endpoint:'https://wns2.notify.windows.com/synthetic-device',async unsubscribe(){events.push('browser-unsubscribe');fail('unsubscribe');if(unsubscribeResult)active=false;return unsubscribeResult;}};
- const registration={pushManager:{async getSubscription(){return active?subscription:null;},async subscribe(options){events.push('browser-subscribe');fail('browser-subscribe');assert.equal(options.userVisibleOnly,true);active=true;return subscription;}}};
- const notification={permission,async requestPermission(){events.push('permission');return notification.permission;}};
+ let currentSubscription=subscription;
+ const registration={pushManager:{async getSubscription(){return active?currentSubscription:null;},async subscribe(options){events.push('browser-subscribe');await wait('browser-subscribe');fail('browser-subscribe');assert.equal(options.userVisibleOnly,true);active=true;return currentSubscription;}}};
+ const notification={permission,async requestPermission(){events.push('permission');await wait('permission');return notification.permission;}};
  const navigator={geolocation:{getCurrentPosition(ok,fail,options){geoCalls.push(options);positions.push({ok,fail});if(deferredLocation)return;if(locationError)fail({code:locationError});else ok({coords:{latitude:12.34567,longitude:-98.76543}});}}};
  if(missingLocation)delete navigator.geolocation;
  const window={location:{reload(){}}};
- if(supported){window.Notification=notification;window.PushManager=class{};navigator.serviceWorker={ready:Promise.resolve(registration),async getRegistration(){return active?registration:null;},async register(path,options){events.push('browser-register');fail('register');registrations.push({path,options});return registration;}};}
+ if(supported){window.Notification=notification;window.PushManager=class{};navigator.serviceWorker={ready:wait('ready').then(()=>registration),async getRegistration(){return active?registration:null;},async register(path,options){events.push('browser-register');await wait('register');fail('register');registrations.push({path,options});return registration;}};}
  const fetch=async(path,options={})=>{
   const req={path,body:options.body?JSON.parse(options.body):undefined};requests.push(req);const route=path.split('?')[0];
   if(route==='/api/me')return Response.json({id:'iyanah',name:'Synthetic child',role:'child',aiEnabled:true});
-  if(route==='/api/push/config'){fail('config');return Response.json({configured:true,publicKey:'BA'});}
-  if(route==='/api/push/subscribe')return subscribeError?Response.json({error:'Disable the previous account first'},{status:409}):Response.json({enabled:true});
-  if(route==='/api/push/disable'){events.push('server-disable');fail('disable');return Response.json({disabled:true});}
+  if(route==='/api/push/config'){await wait('config');fail('config');return Response.json({configured:true,publicKey:'BA'});}
+  if(route==='/api/push/subscribe'){await wait('subscribe');if(subscribeError)return Response.json({error:'Disable the previous account first'},{status:409});hubEndpoints.add(req.body.endpoint);return Response.json({enabled:true});}
+  if(route==='/api/push/disable'){events.push('server-disable');await wait('disable');fail('disable');if(ownershipConflict)return Response.json({error:'Disable notifications for the previous signed-in account first',disabled:false,ownershipConflict:true},{status:409});hubEndpoints.delete(req.body.endpoint);fail('disable-response');return Response.json({disabled:true});}
   if(route==='/api/push/test')return Response.json({accepted:true});
   return Response.json([]);
  };
  const context=vm.createContext({document,window,navigator,Notification:notification,fetch,Intl,Date,URL,Uint8Array,atob,setInterval(){},Option:class extends Element{}});
  vm.runInContext(app,context,{filename:fileURLToPath(new URL('../public/app.js',import.meta.url))});await settle();
- return {elements,requests,geoCalls,registrations,events,notification,positions,recover(){failure=undefined;subscribeError=false;unsubscribeResult=true;},lock(){listeners['hub-session-locked']();},async status(){await vm.runInContext('notificationStatus()',context);},async click(id){await elements[id].onclick();await settle();},async send(content,attach){elements.content.value=content;elements['attach-location'].checked=attach;elements.compose.onsubmit({preventDefault(){}});await settle();}};
+ return {elements,requests,geoCalls,registrations,events,notification,positions,hubEndpoints,release(stage){gates.get(stage)();},replaceSubscription(){currentSubscription={...subscription,endpoint:'https://wns2.notify.windows.com/replaced-device'};},recover(){failure=undefined;subscribeError=false;unsubscribeResult=true;},lock(){listeners['hub-session-locked']();},async status(){await vm.runInContext('notificationStatus()',context);},async click(id){await elements[id].onclick();await settle();},async send(content,attach){elements.content.value=content;elements['attach-location'].checked=attach;elements.compose.onsubmit({preventDefault(){}});await settle();}};
 }
 test('location is never acquired in the background and attaches rounded coordinates only by selection',async()=>{
  const d=await device();assert.equal(d.geoCalls.length,0);const beforeLocation=d.requests.length;await d.click('enable-location');assert.equal(d.requests.length,beforeLocation);assert.equal(d.geoCalls.length,1);assert.equal(d.geoCalls[0].enableHighAccuracy,false);assert.equal(d.geoCalls[0].timeout,10000);assert.equal(d.geoCalls[0].maximumAge,60000);
@@ -106,9 +108,53 @@ test('browser unsubscribe rejection or false result reports server disable and i
   d.recover();await d.click('disable-notifications');assert.match(d.elements['notification-state'].textContent,/Notifications are off on this device/);assert.equal(d.elements.error.textContent,'');
  }
 });
-test('server disable failure preserves browser subscription and reports the failure',async()=>{
- const d=await device({permission:'granted',failure:'disable'});await d.click('enable-notifications');await d.click('disable-notifications');assert.match(d.elements.error.textContent,/disable failure/);assert.equal(d.events.includes('browser-unsubscribe'),false);await d.status();assert.match(d.elements['notification-state'].textContent,/Notifications enabled/);
+test('server disable failure preserves browser subscription but invalidates verified Hub status',async()=>{
+ for(const failure of ['disable','disable-response']){
+  const d=await device({permission:'granted',failure});await d.click('enable-notifications');assert.equal(d.hubEndpoints.size,1);await d.click('disable-notifications');
+  assert.match(d.elements.error.textContent,new RegExp(failure+' failure'));assert.equal(d.hubEndpoints.size,failure==='disable'?1:0);assert.equal(d.events.includes('browser-unsubscribe'),false);await d.status();
+  assert.match(d.elements['notification-state'].textContent,/verify registration/);assert.doesNotMatch(d.elements['notification-state'].textContent,/Notifications enabled|Hub notifications are off/);
+  d.recover();await d.click('enable-notifications');assert.match(d.elements['notification-state'].textContent,/Notifications enabled/);assert.equal(d.hubEndpoints.size,1);
+ }
 });
 test('test after a successful disable does not contact the test endpoint',async()=>{
  const d=await device({permission:'granted'});await d.click('enable-notifications');await d.click('disable-notifications');await d.click('test-notifications');assert.equal(d.requests.some(r=>r.path.includes('/push/test')),false);assert.match(d.elements.error.textContent,/Enable notifications/);
+});
+test('clear immediately permits reacquisition and stale callbacks cannot unlock the newer request',async()=>{
+ for(const outcome of ['ok','fail','rejected']){
+  const d=await device({deferredLocation:true});const old=d.click('enable-location');if(outcome==='rejected')d.positions[0].fail({code:1});await d.click('clear-location');
+  assert.equal(d.elements['enable-location'].disabled,false);const current=d.click('enable-location');assert.equal(d.elements['enable-location'].disabled,true);
+  if(outcome==='ok')d.positions[0].ok({coords:{latitude:12,longitude:34}});else if(outcome==='fail')d.positions[0].fail({code:1});
+  await old;assert.equal(d.elements['enable-location'].disabled,true);assert.match(d.elements['location-state'].textContent,/Waiting/);assert.equal(d.elements.error.textContent,'');
+  d.positions[1].ok({coords:{latitude:23,longitude:45}});await current;assert.equal(d.elements['enable-location'].disabled,false);assert.match(d.elements['location-state'].textContent,/Location ready/);
+ }
+});
+test('registration response verifies only its submitted endpoint after another tab replaces the subscription',async()=>{
+ const d=await device({permission:'granted',deferredStages:['subscribe']});const pending=d.click('enable-notifications');await settle();
+ assert.match(d.requests.find(r=>r.path.includes('/push/subscribe')).body.endpoint,/synthetic-device$/);d.replaceSubscription();d.release('subscribe');await pending;await d.status();
+ assert.match(d.elements['notification-state'].textContent,/verify registration/);assert.doesNotMatch(d.elements['notification-state'].textContent,/Notifications enabled/);
+});
+test('disable serializes after pending enable without delaying the permission gesture',async()=>{
+ for(const stage of ['permission','config','register','ready','browser-subscribe','subscribe'])for(const cleanupFails of [false,true]){
+  const d=await device({permission:'granted',deferredStages:[stage],...(cleanupFails?{failure:'unsubscribe'}:{})});
+  const enabling=d.click('enable-notifications');assert.equal(d.events[0],'permission');await settle();
+  assert.equal(d.elements['disable-notifications'].disabled,true);const disabling=d.click('disable-notifications');await settle();assert.equal(d.events.includes('server-disable'),false);
+  d.release(stage);await Promise.all([enabling,disabling]);assert.ok(d.events.includes('server-disable'));assert.ok(d.events.includes('browser-unsubscribe'));await d.status();
+  assert.match(d.elements['notification-state'].textContent,cleanupFails?/Hub notifications are off.*cleanup/:/Notifications are off on this device/);assert.doesNotMatch(d.elements['notification-state'].textContent,/Notifications enabled/);
+  assert.equal(d.elements['enable-notifications'].disabled,false);assert.equal(d.elements['disable-notifications'].disabled,false);
+ }
+});
+test('wrong-owner disable revokes the browser subscription or stays unverified when cleanup fails',async()=>{
+ for(const options of [{},{failure:'unsubscribe'},{unsubscribeResult:false}]){
+  const d=await device({permission:'granted',ownershipConflict:true,...options});await d.click('enable-notifications');await d.click('disable-notifications');await d.status();
+  assert.ok(d.events.includes('browser-unsubscribe'));
+  if(Object.keys(options).length){assert.match(d.elements['notification-state'].textContent,/verify registration/);assert.match(d.elements.error.textContent,/previous signed-in account/);assert.doesNotMatch(d.elements['notification-state'].textContent,/Notifications enabled|Hub notifications are off/);}
+  else{assert.match(d.elements['notification-state'].textContent,/Notifications are off on this device/);assert.equal(d.elements.error.textContent,'');}
+ }
+});
+test('enable cannot start a second lifecycle operation while disable is pending',async()=>{
+ const d=await device({permission:'granted',deferredStages:['disable']});await d.click('enable-notifications');const disabling=d.click('disable-notifications');await settle();
+ assert.equal(d.elements['enable-notifications'].disabled,true);assert.equal(d.elements['disable-notifications'].disabled,true);
+ const enabling=d.click('enable-notifications');assert.equal(d.events.filter(event=>event==='permission').length,1);d.release('disable');await Promise.all([disabling,enabling]);
+ assert.match(d.elements['notification-state'].textContent,/Notifications are off on this device/);assert.equal(d.hubEndpoints.size,0);
+ await d.click('enable-notifications');assert.equal(d.events.filter(event=>event==='permission').length,2);assert.match(d.elements['notification-state'].textContent,/Notifications enabled/);
 });

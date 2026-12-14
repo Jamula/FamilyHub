@@ -75,6 +75,22 @@ OAuth flow, D1 migration, or live network call.
   - The same promotion across **different** `stableAccountId`s remains distinct
     per-card entitlements, while `promotionGroups` summarizes cross-card
     eligibility and total value without collapsing individual entitlements.
+  - Explicit `capMode: 'per_use'`, `capMode: 'total'`, and unspecified cap
+    semantics remain distinct promotion terms. A two-use $15 per-use offer must
+    not collapse into a $15 total-cap offer. Unspecified multi-use caps remain
+    unverified rather than being treated as fully reimbursed. Promotion and
+    entitlement IDs change for explicitly cap-tagged offers; existing keys
+    without explicit cap semantics remain unchanged.
+  - Sightings of the same source offer ID on the same account and canonical
+    validity window coalesce before promotion-term deduplication. Known amounts,
+    spending minimums, use limits, and cap modes supply omitted terms on other
+    sightings. Conflicting explicit terms collapse into one source-scoped flagged
+    entitlement (`capConflict: true`), with an identity distinct from genuinely
+    unspecified promotions and other conflicting source offers, reconciled as
+    `unverified` with `drift: 'conflicting_cap_terms'` and no actionable remainder.
+    Distinct accounts/windows and distinct source offers with different cap
+    terms remain distinct. When duplicate sightings both lack freshness
+    timestamps, known use counts merge by maximum rather than input order.
 
 ## 3. Reconciliation states, confidence, and evidence
 
@@ -116,9 +132,27 @@ Otherwise it returns `outcome: 'manual_required'` with manual steps.
 - **Idempotency and concurrency:** Concurrent writes sharing an `idempotencyKey`
   and identical payload coalesce into a single adapter call; completed receipts
   replay without re-calling the provider; reusing an `idempotencyKey` with a
-  different target returns `outcome: 'conflict'`. Failed or timed-out writes are
-  never cached as completed receipts and return `outcome: 'failed'` with manual
-  fallback instructions.
+  different target returns `outcome: 'conflict'`. Definitively failed or
+  undispatched writes remain retryable. A dispatched write with a timeout, abort,
+  transport failure, HTTP 5xx response, or unreadable acknowledgement returns
+  `outcome: 'failed'`,
+  `outcomeUnknown: true`, and manual fallback instructions. Its receipt is
+  retained for the service instance: the same payload replays uncertainty and a
+  different target conflicts rather than dispatching again. Unknown receipts
+  consume the same bounded receipt capacity as successes; no automatic recovery,
+  eviction, or claim of cross-instance durability is introduced.
+- **Bounded requests:** One `timeoutMs` deadline covers credential retrieval,
+  fetch, and JSON response-body consumption for each MCP RPC. Caller cancellation
+  also settles each stage even when an injected dependency ignores the abort
+  signal. Timers and caller listeners are cleaned up; late dependency results
+  cannot turn a timed-out/cancelled request into success. A monotonic elapsed-time
+  check also enforces the deadline when synchronous stages delay the timer.
+  Late fetch bodies and responses discarded by a post-fetch cancellation are
+  cancelled. Streaming responses use an owned reader that is cancelled and
+  unlocked on timeout, abort, or read failure, even if injected fetch ignores
+  abort; `json()`-only test adapters remain supported. Cancellation failures
+  produce only a fixed, privacy-safe warning. Local cancellation does not prove
+  a remote operation stopped, and no automatic write retry is added.
 
 ## 5. Remaining live prerequisites (not performed by this change)
 

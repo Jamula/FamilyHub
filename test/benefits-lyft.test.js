@@ -66,6 +66,95 @@ function issuerEntitlement(overrides = {}) {
  };
 }
 
+test('future receipt and issuer timestamps are rejected before reserving their IDs', async () => {
+ for (const offsetMs of [5 * 60 * 1000 - 1, 5 * 60 * 1000, 5 * 60 * 1000 + 1]) {
+  const adapter = createLyftBenefitsAdapter({ enabled: true, authorize: allowOwner, now: () => NOW });
+  await adapter.registerEntitlement(OWNER, promoEntitlement());
+  await adapter.registerEntitlement(OWNER, issuerEntitlement());
+  const receipt = {
+   rideId: 'ride-clock-boundary',
+   entitlementId: 'ent-promo-2026-12',
+   occurredAt: NOW + offsetMs,
+   inAppCreditCents: 400
+  };
+  const event = {
+   eventId: 'event-clock-boundary',
+   entitlementId: 'ent-issuer-2026-12',
+   occurredAt: NOW + offsetMs,
+   kind: 'statement_credit',
+   amountCents: 600
+  };
+  const receiptResult = await adapter.ingestReceipt(OWNER, receipt);
+  const eventResult = await adapter.ingestIssuerEvent(OWNER, event);
+  if (offsetMs > 5 * 60 * 1000) {
+   assert.equal(receiptResult.code, 'invalid_input');
+   assert.equal(eventResult.code, 'invalid_input');
+   const rejectedSummary = await adapter.getSummary(OWNER);
+   assert.equal(rejectedSummary.inAppPromotionalCredits[0].redeemedCents, null);
+   assert.equal(rejectedSummary.issuerReimbursements[0].redeemedCents, null);
+   assert.equal((await adapter.ingestReceipt(OWNER, { ...receipt, occurredAt: NOW })).applied, true);
+   assert.equal((await adapter.ingestIssuerEvent(OWNER, { ...event, occurredAt: NOW })).applied, true);
+  } else {
+   assert.equal(receiptResult.applied, true);
+   assert.equal(eventResult.applied, true);
+  }
+  const summary = await adapter.getSummary(OWNER);
+  assert.equal(summary.inAppPromotionalCredits[0].redeemedCents, 400);
+  assert.equal(summary.issuerReimbursements[0].redeemedCents, 600);
+ }
+});
+
+test('standalone reconciliation rejects future ride and issuer evidence', () => {
+ const futureRide = { rideId: 'ride-future', occurredAt: NOW + DAY, inAppCreditCents: 400 };
+ for (const input of [{ receipts: [futureRide] }, { directRides: [futureRide] }]) {
+  assert.throws(() => reconcileLyftEntitlement({
+   entitlement: promoEntitlement(),
+   nowMs: NOW,
+   ...input
+  }), { name: 'TypeError', message: 'Ride timestamp cannot be in the future' });
+ }
+ assert.throws(() => reconcileLyftEntitlement({
+  entitlement: issuerEntitlement(),
+  issuerEvents: [{
+   eventId: 'event-future', entitlementId: 'ent-issuer-2026-12',
+   occurredAt: NOW + DAY, kind: 'statement_credit', amountCents: 600
+  }],
+  nowMs: NOW
+ }), { name: 'TypeError', message: 'Issuer event timestamp cannot be in the future' });
+});
+
+test('future provider rides roll back staged balances and allow corrected retries', async () => {
+ let rideTime = NOW + DAY;
+ const adapter = createLyftBenefitsAdapter({
+  enabled: true, authorize: allowOwner, now: () => NOW,
+  provider: {
+   supportsPromotionalBalance: true,
+   supportsRideHistory: true,
+   async fetchBalances() {
+    return [{ entitlementId: 'ent-promo-2026-12', observedAt: NOW - HOUR, remainingCents: 1000 }];
+   },
+   async fetchRides() {
+    return [{ rideId: 'ride-provider-clock', occurredAt: rideTime, inAppCreditCents: 400 }];
+   }
+  }
+ });
+ await adapter.registerEntitlement(OWNER, promoEntitlement());
+ const failed = await adapter.syncDirectProvider(OWNER);
+ assert.equal(failed.code, 'provider_invalid_response');
+ const beforeRetry = await adapter.getSummary(OWNER);
+ assert.equal(beforeRetry.providerStatus.status, 'failed');
+ assert.equal(beforeRetry.inAppPromotionalCredits[0].remainingCents, null);
+ assert.equal(beforeRetry.inAppPromotionalCredits[0].redeemedCents, null);
+ assert.equal(beforeRetry.inAppPromotionalCredits[0].manualFallbackRequired, true);
+ rideTime = NOW;
+ const retried = await adapter.syncDirectProvider(OWNER);
+ assert.equal(retried.ok, true);
+ assert.equal(retried.appliedRides, 1);
+ const afterRetry = await adapter.getSummary(OWNER);
+ assert.equal(afterRetry.inAppPromotionalCredits[0].redeemedCents, 400);
+ assert.equal(afterRetry.inAppPromotionalCredits[0].remainingCents, 600);
+});
+
 test('default-off adapter makes zero authorize or provider calls and rejects invalid config', async () => {
  let authCalls = 0;
  let providerCalls = 0;
@@ -858,7 +947,7 @@ test('snapshot precedence prefers fresher source and scopes untagged rides and i
    { eventId: 'too-early', occurredAt: '2026-11-30T23:59:59.000Z', kind: 'statement_credit', amountCents: 1500, currency: 'USD', cardRef: 'card-synth-2' },
    { eventId: 'too-late', occurredAt: '2027-01-01T00:00:00.000Z', kind: 'statement_credit', amountCents: 1500, currency: 'USD', cardRef: 'card-synth-2' }
   ],
-  nowMs: NOW
+  nowMs: Date.parse('2027-01-02T00:00:00.000Z')
  });
  assert.equal(issuerScoped.evidenceStatus, LYFT_EVIDENCE_STATUS.UNVERIFIED);
 
