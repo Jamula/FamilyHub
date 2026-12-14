@@ -1423,6 +1423,113 @@ test('credit allocation inspects later refunded-charge conflicts after the cap i
   }
 });
 
+test('review follow-up: disputed pending candidates block both fallback settlement methods', async () => {
+  const benefit = { id: 'clean-benefit', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['StreamCo'] };
+  for (const authorizationCode of [undefined, 'AUTH-AMBIGUOUS']) {
+    const pending = { id: 'pending-disputed', type: 'charge', status: 'pending', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', authorizedAt: '2026-01-05T10:00:00Z', authorizationCode, benefitId: 'other-benefit' };
+    const clean = { ...pending, id: 'pending-clean', benefitId: benefit.id };
+    const posted = { ...pending, id: 'settlement', status: 'posted', postedAt: '2026-01-06T10:00:00Z' };
+    const transactions = [pending, { ...pending, amountCents: 500 }, clean, posted];
+    const deduped = deduplicateTransactions(transactions);
+    assert.deepEqual(deduped.pending.map(p => p.id), [clean.id]);
+    assert.deepEqual(deduped.dedupedPendingLinks, []);
+    const output = await createEngine().reconcile({
+      benefits: [benefit], transactions, sources: FRESH_SOURCES,
+      providerStatuses: [{ benefitId: benefit.id, accountId: 'acct-1', state: 'unused', authoritative: true, observedAt: '2026-01-20T11:00:00Z' }]
+    }, OWNER_CTX);
+    assert.equal(output.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+    assert.deepEqual(output.results[0].evidence.pendingTransactions.map(p => p.id), [clean.id]);
+  }
+});
+
+test('review follow-up: quarantined exact refund ties cannot net across months', async () => {
+  const benefit = { id: 'monthly', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['StreamCo'] };
+  const charge = { id: 'current-charge', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', benefitId: benefit.id, postedAt: '2026-01-05T10:00:00Z' };
+  const prior = { ...charge, id: 'prior-disputed', postedAt: '2025-12-30T10:00:00Z' };
+  const output = await createEngine().reconcile({
+    benefits: [benefit], transactions: [prior, { ...prior, amountCents: 500 }, charge, { ...charge, id: 'refund', type: 'refund', postedAt: '2026-01-07T10:00:00Z' }],
+    sources: FRESH_SOURCES,
+    providerStatuses: [{ benefitId: benefit.id, accountId: 'acct-1', state: 'unused', authoritative: true, observedAt: '2026-01-20T11:00:00Z' }]
+  }, OWNER_CTX);
+  assert.equal(output.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+  assert.equal(output.results[0].reason, 'conflicting_evidence');
+  assert.deepEqual(output.results[0].evidence.postedCharges.map(c => c.netAmountCents), [1500]);
+});
+
+test('review follow-up: absorbed pending records retain disputed settlement associations', async () => {
+  const benefit = { id: 'monthly', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['StreamCo'] };
+  for (const explicit of [true, false]) {
+    const pending = { id: 'pending-original', type: 'charge', status: 'pending', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', authorizedAt: '2026-01-05T10:00:00Z', authorizationCode: 'AUTH-ORIGINAL' };
+    const settled = { ...pending, id: 'clean-settlement', status: 'posted', merchant: 'Other Shop', pendingTransactionId: explicit ? pending.id : undefined, postedAt: '2026-01-06T10:00:00Z' };
+    const disputed = { ...settled, id: 'disputed-settlement', authorizationCode: undefined, pendingTransactionId: pending.id };
+    const credit = { ...settled, id: 'full-credit', type: 'credit', pendingTransactionId: undefined, benefitId: benefit.id };
+    const output = await createEngine().reconcile({
+      benefits: [benefit], transactions: [pending, settled, disputed, { ...disputed, amountCents: 500 }, credit]
+    }, OWNER_CTX);
+    assert.equal(output.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+    assert.equal(output.results[0].reason, 'conflicting_evidence');
+    assert.equal(output.results[0].verifiedRedeemedCents, 1500);
+    assert.deepEqual(output.results[0].evidence.pendingTransactions, []);
+  }
+});
+
+test('review follow-up: credit settlement associations preserve both sides of disputes', async () => {
+  const benefit = { id: 'monthly', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['StreamCo'] };
+  const pending = { id: 'pending-credit', type: 'credit', status: 'pending', accountId: 'acct-1', amountCents: 1500, merchant: 'Other Shop', authorizedAt: '2026-01-05T10:00:00Z' };
+  const posted = { ...pending, id: 'posted-credit', status: 'posted', merchant: 'StreamCo', pendingTransactionId: pending.id, postedAt: '2026-01-06T10:00:00Z' };
+  const independent = { ...posted, id: 'independent-credit', pendingTransactionId: undefined, benefitId: benefit.id };
+  for (const transactions of [
+    [pending, { ...pending, amountCents: 500 }, posted],
+    [{ ...pending, merchant: 'StreamCo' }, { ...posted, merchant: 'Other Shop' }, { ...posted, merchant: 'Other Shop', amountCents: 500 }, independent]
+  ]) {
+    const output = await createEngine().reconcile({ benefits: [benefit], transactions }, OWNER_CTX);
+    assert.equal(output.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+    assert.equal(output.results[0].reason, 'conflicting_evidence');
+    assert.equal(output.results[0].verifiedRedeemedCents, 1500);
+  }
+});
+
+test('review follow-up: invalid linked refunds retain their own window and ownership scope', async () => {
+  const benefit = { id: 'monthly', accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['StreamCo'] };
+  for (const contradictory of [false, true]) {
+    const charge = { id: 'linked-charge', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'Other Shop', benefitId: contradictory ? 'other-benefit' : benefit.id, postedAt: contradictory ? '2025-12-30T10:00:00Z' : '2026-02-02T10:00:00Z' };
+    const refund = { ...charge, id: 'invalid-refund', type: 'refund', merchant: 'StreamCo', benefitId: benefit.id, linkedChargeId: charge.id, postedAt: '2026-01-10T10:00:00Z' };
+    const output = await createEngine().reconcile({
+      asOf: '2026-02-20T12:00:00Z', windowDate: '2026-01-15T00:00:00Z', benefits: [benefit], transactions: [charge, refund],
+      providerStatuses: [{ benefitId: benefit.id, accountId: 'acct-1', state: 'unused', authoritative: true, windowKey: '2026-01', observedAt: '2026-02-20T11:00:00Z' }]
+    }, OWNER_CTX);
+    assert.equal(output.results[0].status, RECONCILIATION_STATUS.UNVERIFIED);
+    assert.equal(output.results[0].reason, 'conflicting_evidence');
+    assert.equal(output.results[0].remainingCents, null);
+  }
+});
+
+test('review follow-up: ambiguous refund candidates retain narrower merchant benefit scopes', async () => {
+  const benefits = ['Plus', 'Ride'].map(name => ({ id: name, accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: [`StreamCo ${name}`] }));
+  const charge = { id: 'plus-disputed', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo Plus', postedAt: '2026-01-05T10:00:00Z' };
+  const ride = { ...charge, id: 'ride-charge', merchant: 'StreamCo Ride' };
+  const output = await createEngine().reconcile({
+    benefits, transactions: [charge, { ...charge, amountCents: 500 }, ride,
+      { ...ride, id: 'ride-credit', type: 'credit', linkedChargeId: ride.id, postedAt: '2026-01-06T10:00:00Z' },
+      { ...charge, id: 'ambiguous-refund', type: 'refund', merchant: 'StreamCo', postedAt: '2026-01-07T10:00:00Z' }]
+  }, OWNER_CTX);
+  assert.ok(output.results.every(r => r.status === RECONCILIATION_STATUS.UNVERIFIED && r.reason === 'conflicting_evidence'));
+  assert.equal(output.results[1].verifiedRedeemedCents, 1500);
+});
+
+test('review follow-up: shared credits still expose their fully refunded links', async () => {
+  const benefits = ['a-monthly', 'b-monthly'].map(id => ({ id, accountId: 'acct-1', cadence: 'monthly', entitlementCents: 1500, merchants: ['StreamCo'] }));
+  const charge = { id: 'refunded-shared', type: 'charge', status: 'posted', accountId: 'acct-1', amountCents: 1500, merchant: 'StreamCo', postedAt: '2026-01-05T10:00:00Z' };
+  const output = await createEngine().reconcile({
+    benefits, transactions: [charge,
+      { ...charge, id: 'refund', type: 'refund', linkedChargeId: charge.id, postedAt: '2026-01-06T10:00:00Z' },
+      { ...charge, id: 'shared-credit', type: 'credit', linkedChargeId: charge.id, postedAt: '2026-01-07T10:00:00Z' },
+      ...benefits.map(b => ({ ...charge, id: `credit-${b.id}`, type: 'credit', benefitId: b.id, postedAt: '2026-01-08T10:00:00Z' }))]
+  }, OWNER_CTX);
+  assert.ok(output.results.every(r => r.status === RECONCILIATION_STATUS.UNVERIFIED && r.reason === 'conflicting_evidence'));
+  assert.ok(output.results.every(r => r.verifiedRedeemedCents === 1500 && r.remainingCents === null && r.manualFallbackRequired));
+});
+
 test('mutating input payload or principal during pending authorize cannot bypass authorization scope', async () => {
   const authCalls = [];
   const mutableBenefit = {

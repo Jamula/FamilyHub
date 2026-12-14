@@ -421,6 +421,8 @@ export function deduplicateTransactions(
   // Deduplicate pending transactions absorbed by a posted transaction (1-to-1 matching).
   const matchedPendingIds = new Set();
   const matchedPostedIds = new Set();
+  const ambiguousSettlementIds = new Set();
+  const disputedPending = conflictingTransactions.filter(tx => tx.status === 'pending');
   const dedupedPendingLinks = [];
   const settlementWindowMs = pendingSettlementDays * DAY_MS;
 
@@ -439,15 +441,18 @@ export function deduplicateTransactions(
   // Pass 2: Matching authorizationCode (allows tip/final-amount settlement differences).
   for (const posted of validPosted) {
     if (matchedPostedIds.has(posted.id) || !posted.authorizationCode || conflictingIds.has(posted.pendingTransactionId)) continue;
-    const pending = validPending.find(
-      p =>
-        !matchedPendingIds.has(p.id) &&
-        p.accountId === posted.accountId &&
-        p.type === posted.type &&
-        p.authorizationCode === posted.authorizationCode &&
-        posted.occurredAtMs >= p.occurredAtMs - DAY_MS &&
-        posted.occurredAtMs <= p.occurredAtMs + settlementWindowMs
-    );
+    const matches = p =>
+      !matchedPendingIds.has(p.id) &&
+      p.accountId === posted.accountId &&
+      p.type === posted.type &&
+      p.authorizationCode === posted.authorizationCode &&
+      posted.occurredAtMs >= p.occurredAtMs - DAY_MS &&
+      posted.occurredAtMs <= p.occurredAtMs + settlementWindowMs;
+    if (disputedPending.some(matches)) {
+      ambiguousSettlementIds.add(posted.id);
+      continue;
+    }
+    const pending = validPending.find(matches);
     if (pending) {
       matchedPendingIds.add(pending.id);
       matchedPostedIds.add(posted.id);
@@ -457,18 +462,18 @@ export function deduplicateTransactions(
 
   // Pass 3: Heuristic fallback (same account, type, exact amount, compatible merchant, within settlement window).
   for (const posted of validPosted) {
-    if (matchedPostedIds.has(posted.id) || conflictingIds.has(posted.pendingTransactionId)) continue;
-    const pending = validPending.find(
-      p =>
-        !matchedPendingIds.has(p.id) &&
-        p.accountId === posted.accountId &&
-        p.type === posted.type &&
-        p.amountCents === posted.amountCents &&
-        !(p.authorizationCode && posted.authorizationCode && p.authorizationCode !== posted.authorizationCode) &&
-        posted.occurredAtMs >= p.occurredAtMs - DAY_MS &&
-        posted.occurredAtMs <= p.occurredAtMs + settlementWindowMs &&
-        merchantsCompatible(p.merchant || p.descriptor, posted.merchant || posted.descriptor)
-    );
+    if (matchedPostedIds.has(posted.id) || ambiguousSettlementIds.has(posted.id) || conflictingIds.has(posted.pendingTransactionId)) continue;
+    const matches = p =>
+      !matchedPendingIds.has(p.id) &&
+      p.accountId === posted.accountId &&
+      p.type === posted.type &&
+      p.amountCents === posted.amountCents &&
+      !(p.authorizationCode && posted.authorizationCode && p.authorizationCode !== posted.authorizationCode) &&
+      posted.occurredAtMs >= p.occurredAtMs - DAY_MS &&
+      posted.occurredAtMs <= p.occurredAtMs + settlementWindowMs &&
+      merchantsCompatible(p.merchant || p.descriptor, posted.merchant || posted.descriptor);
+    if (disputedPending.some(matches)) continue;
+    const pending = validPending.find(matches);
     if (pending) {
       matchedPendingIds.add(pending.id);
       matchedPostedIds.add(posted.id);
@@ -480,6 +485,7 @@ export function deduplicateTransactions(
   return deepFreeze({
     posted: validPosted,
     pending: activePending,
+    settledPending: validPending.filter(p => matchedPendingIds.has(p.id)),
     dedupedPendingLinks,
     duplicateIds: duplicateIds.filter(id => !conflictingIds.has(id)),
     conflictingTransactions,
@@ -1102,9 +1108,11 @@ export function createBenefitsReconciliationEngine(config = {}) {
       const chargeNetCents = new Map(postedCharges.map(c => [c.id, c.amountCents]));
       const usedRefundIds = new Set();
       const unresolvedRefunds = [];
+      const unresolvedRefundCandidates = new Map();
       for (const refund of postedRefunds) {
         if (usedRefundIds.has(refund.id)) continue;
         let target = null;
+        let refundCandidates = [];
         if (refund.linkedChargeId) {
           if (chargeNetCents.has(refund.linkedChargeId)) {
             const candidate = postedById.get(refund.linkedChargeId);
@@ -1145,11 +1153,12 @@ export function createBenefitsReconciliationEngine(config = {}) {
           }
           const exactMatches = candidates.filter(c => (chargeNetCents.get(c.id) ?? c.amountCents) === refund.amountCents);
           const sufficientMatches = candidates.filter(c => (chargeNetCents.get(c.id) ?? c.amountCents) >= refund.amountCents);
+          refundCandidates = candidates;
           if (exactMatches.length === 1) {
             target = exactMatches[0];
           } else if (exactMatches.length > 1) {
             const ownerSet = new Set(exactMatches.map(c => explicitChargeOwner.get(c.id) ?? c.benefitId));
-            if (ownerSet.size === 1 && !ownerSet.has(null)) {
+            if (ownerSet.size === 1 && !ownerSet.has(null) && exactMatches.every(c => chargeNetCents.has(c.id))) {
               target = exactMatches[0];
             }
           } else if (sufficientMatches.length === 1) {
@@ -1161,6 +1170,7 @@ export function createBenefitsReconciliationEngine(config = {}) {
           chargeNetCents.set(target.id, chargeNetCents.get(target.id) - refund.amountCents);
         } else {
           unresolvedRefunds.push(refund);
+          unresolvedRefundCandidates.set(refund.id, refundCandidates);
         }
       }
 
@@ -1244,33 +1254,42 @@ export function createBenefitsReconciliationEngine(config = {}) {
       };
 
       const unresolvedLinkedActivityBenefits = new Set();
-      const chargeNodesByAccount = new Map();
-      const associationCharges = [
-        ...postedCharges,
-        ...dedupedTx.pending.filter(tx => tx.type === 'charge'),
-        ...dedupedTx.conflictingTransactions.filter(tx => tx.type === 'charge')
+      const nodesByType = new Map([...VALID_TX_TYPES].map(type => [type, new Map()]));
+      const chargeNodesByAccount = nodesByType.get('charge');
+      const associationTransactions = [
+        ...dedupedTx.posted,
+        ...dedupedTx.pending,
+        ...dedupedTx.settledPending,
+        ...dedupedTx.conflictingTransactions
       ];
-      for (const charge of associationCharges) {
-        let nodes = chargeNodesByAccount.get(charge.accountId);
+      for (const tx of associationTransactions) {
+        const accounts = nodesByType.get(tx.type);
+        let nodes = accounts.get(tx.accountId);
         if (!nodes) {
           nodes = new Map();
-          chargeNodesByAccount.set(charge.accountId, nodes);
+          accounts.set(tx.accountId, nodes);
         }
-        let node = nodes.get(charge.id);
+        let node = nodes.get(tx.id);
         if (!node) {
-          node = { records: [], neighbours: new Set(), scope: null };
-          nodes.set(charge.id, node);
+          node = { records: [], neighbours: new Set(), scope: null, conflicts: null };
+          nodes.set(tx.id, node);
         }
-        node.records.push(charge);
+        node.records.push(tx);
       }
-      for (const charge of associationCharges) {
-        const nodes = chargeNodesByAccount.get(charge.accountId);
-        const pending = nodes.get(charge.pendingTransactionId);
+      const connectNodes = (node, pending) => {
         if (pending) {
-          const node = nodes.get(charge.id);
           node.neighbours.add(pending);
           pending.neighbours.add(node);
         }
+      };
+      for (const tx of associationTransactions) {
+        const nodes = nodesByType.get(tx.type).get(tx.accountId);
+        connectNodes(nodes.get(tx.id), nodes.get(tx.pendingTransactionId));
+      }
+      for (const link of dedupedTx.dedupedPendingLinks) {
+        const posted = postedById.get(link.postedId);
+        const nodes = nodesByType.get(posted.type).get(posted.accountId);
+        connectNodes(nodes.get(posted.id), nodes.get(link.pendingId));
       }
       const linkedOwners = new Map();
       for (const cr of postedCredits) {
@@ -1310,14 +1329,19 @@ export function createBenefitsReconciliationEngine(config = {}) {
         for (const current of visited) current.scope = scope;
         return scope;
       };
-      const markConflict = tx => {
+      const addConflictScope = (tx, conflicts) => {
         const nodes = chargeNodesByAccount.get(tx.accountId);
         const linked = nodes?.get(tx.type === 'charge' ? tx.id : tx.linkedChargeId);
         if (linked) {
           const scope = chargeScope(linked);
-          for (const id of scope.matching) unresolvedLinkedActivityBenefits.add(id);
-          if (tx.benefitId && scope.windows.has(tx.benefitId)) unresolvedLinkedActivityBenefits.add(tx.benefitId);
-          return;
+          for (const id of scope.matching) conflicts.add(id);
+          if (tx.benefitId && scope.windows.has(tx.benefitId)) conflicts.add(tx.benefitId);
+          const validRefundLink = tx.type !== 'refund' || linked.records.every(charge => {
+            const owner = explicitChargeOwner.get(charge.id) ?? charge.benefitId;
+            return charge.status === 'posted' && tx.occurredAtMs >= charge.occurredAtMs &&
+              !blockedChargeIds.has(charge.id) && (!tx.benefitId || !owner || tx.benefitId === owner);
+          });
+          if (validRefundLink) return;
         }
         for (const { parsed: { benefit } } of uniqueValidEntries) {
           if (tx.accountId !== benefit.accountId) continue;
@@ -1329,12 +1353,28 @@ export function createBenefitsReconciliationEngine(config = {}) {
           if (tx.benefitId ? tx.benefitId === benefit.id :
               matchesMerchant(tx.merchant, patterns) || matchesMerchant(tx.descriptor, patterns) ||
               (tx.type === 'credit' && matchesMerchant(tx.merchant, benefit.merchants))) {
-            unresolvedLinkedActivityBenefits.add(benefit.id);
+            conflicts.add(benefit.id);
           }
         }
       };
+      const markConflict = tx => {
+        const node = nodesByType.get(tx.type).get(tx.accountId)?.get(tx.id);
+        if (!node.conflicts) {
+          const visited = new Set([node]);
+          const conflicts = new Set();
+          for (const current of visited) {
+            for (const neighbour of current.neighbours) visited.add(neighbour);
+            for (const record of current.records) addConflictScope(record, conflicts);
+          }
+          for (const current of visited) current.conflicts = conflicts;
+        }
+        for (const id of node.conflicts) unresolvedLinkedActivityBenefits.add(id);
+      };
       for (const tx of dedupedTx.conflictingTransactions) markConflict(tx);
-      for (const refund of unresolvedRefunds) markConflict(refund);
+      for (const refund of unresolvedRefunds) {
+        markConflict(refund);
+        for (const candidate of unresolvedRefundCandidates.get(refund.id)) markConflict(candidate);
+      }
       for (const c of postedCharges) {
         if (blockedChargeIds.has(c.id) && chargeNetCents.get(c.id) > 0) markConflict(c);
       }
@@ -1541,9 +1581,6 @@ export function createBenefitsReconciliationEngine(config = {}) {
         let hasRefundedLinkedCredit = false;
 
         for (const cr of postedCredits) {
-          if (ambiguousSharedCreditIds.has(cr.id)) continue;
-          const availableCents = remainingCreditCents.get(cr.id);
-          if (!availableCents || availableCents <= 0) continue;
           if (
             cr.linkedChargeId &&
             refundedInWindowChargeIds.has(cr.linkedChargeId) &&
@@ -1559,6 +1596,9 @@ export function createBenefitsReconciliationEngine(config = {}) {
             }
             continue;
           }
+          if (ambiguousSharedCreditIds.has(cr.id)) continue;
+          const availableCents = remainingCreditCents.get(cr.id);
+          if (!availableCents || availableCents <= 0) continue;
           if (!txMatchesBenefitCredit(cr, benefit, activeChargeIds, ownership)) continue;
 
           const inWindow = cr.occurredAtMs >= benefit.window.startMs && cr.occurredAtMs < benefit.window.endMs;
