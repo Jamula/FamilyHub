@@ -15,7 +15,7 @@ function fixture(t){
  sql.prepare("UPDATE factory_claim_slot SET paused=0,state='uncertain',operation_id=?,scope_digest=?,external_task_id=?").run(operationId,scopeDigest,taskId);
  const db=wrap(sql),calls=[];
  let state='completed',sessionState='completed';
- const send=async(url,options)=>{calls.push({url,options});return Response.json({id:taskId,state,repository:{id:1431589772},url:'https://api.github.com/agents/repos/cyrusjamula/family-hub/tasks/'+taskId,
+ const send=async(url,options)=>{calls.push({url,options});return Response.json({id:taskId,state,repository:{id:1431589772},url:'https://api.github.com/agents/repos/Jamula/FamilyHub/tasks/'+taskId,
   session_count:1,sessions:[{id:'synthetic-session',task_id:taskId,repository:{id:1431589772},state:sessionState}]});};
  const config={enabled:true,db,token:'synthetic-token',send,verifyTaskCorrelation:async x=>x.operationId===operationId&&x.scopeDigest===scopeDigest&&x.taskId===taskId,authorizeRecovery:async(session,request)=>session==='owner'&&request.operationId===operationId&&request.scopeDigest===scopeDigest};
  return {sql,db,calls,config,setState(a,b=a){state=a;sessionState=b;},row:()=>({...sql.prepare('SELECT * FROM factory_claim_slot').get()})};
@@ -33,7 +33,7 @@ test('joins persisted task identity to the bounded real reader and releases only
  assert.deepEqual(f.row(),{singleton:1,paused:1,state:'idle',operation_id:null,scope_digest:null,external_task_id:null,cancel_requested:0});
  assert.equal(await createD1FactoryClaims(f.db).claim('other',scopeDigest),false);
  assert.equal(f.calls.length,1);assert.equal(f.calls[0].options.method,'GET');
- assert.equal(f.calls[0].url,'https://api.github.com/agents/repos/cyrusjamula/family-hub/tasks/'+taskId);
+ assert.equal(f.calls[0].url,'https://api.github.com/agents/repos/Jamula/FamilyHub/tasks/'+taskId);
  assert.equal((await controller.reconcile('owner',args)).released,false);assert.equal(f.calls.length,1);
 });
 

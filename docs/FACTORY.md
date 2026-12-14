@@ -1,5 +1,15 @@
 # Approval-gated software factory
 
+## Canonical repository identity
+
+Factory collection, task API requests and simulated PR correlation use the fixed canonical repository `Jamula/FamilyHub`; task responses must still match repository ID `1431589772`. The manually invoked proposal workflow is restricted to that repository's `main` branch and remains read-only. Authenticated requests never follow redirects or accept the former repository alias as authorization.
+
+The approval owner remains `cyrusjamula`, not the organization name or its members. Repository identity is part of `issueScopeDigest`, so approvals computed for the former slug are invalid and require a new exact owner approval. Old snapshots are rejected, not translated. Existing local run records, scope digests and PR identities are never rewritten or unlocked by this change; a legacy record that cannot reconcile stays locked for separately reviewed recovery.
+
+Former-slug closing references in open PRs still add issue-conflict locks, even when their file scopes do not overlap. This deny-only compatibility does not authorize an old snapshot or approval. Normal simulation-controller reconciliation and cancellation leave former-repository records untouched, without inspecting or cancelling their provider work or releasing their occupied slots.
+
+This identity correction does not enable dispatch, supply production authentication, prove provider stop/budget controls or authorize a live trial. The simulation controller and unmounted default-off start/recovery components retain their existing boundaries.
+
 ## Shared claim storage candidate
 
 `src/factory-d1-claims.js` is an unbound D1-compatible claim primitive. The review-only SQL in `scripts/factory-d1-schema.sql` initializes one paused row; it is not a production migration. A single conditional update can claim the idle slot across processes, and an exact operation/digest transition persists uncertain state. A matching claimed or uncertain operation can persist one immutable external task identifier even while paused; the caller must independently verify authoritative correlation before recording it. Recording an identifier does not verify a provider task, establish a terminal state, or release the lock. Pausing retains the lock. Invalid input, unavailable storage and ambiguous write results fail closed. The module deliberately exposes no resume, release, provider call or HTTP endpoint: an uncertain or abandoned slot needs a separately reviewed authenticated reconciliation/recovery design.
