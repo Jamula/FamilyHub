@@ -11,7 +11,7 @@ test('real local workerd/D1 supports atomic reviewed intake, confirmation, remin
  const dir = await mkdtemp(join(tmpdir(), 'benefits-workerd-'));
  let runtime;
  t.after(async () => { try { await runtime?.stop(); } finally { await rm(dir, {recursive: true, force: true}); } });
- const schema = await readFile(new URL('../migrations/0010_benefits.sql', import.meta.url), 'utf8');
+ const schema = await readFile(new URL('../migrations/0011_benefits.sql', import.meta.url), 'utf8');
  const api = fileURLToPath(new URL('../src/benefits/api.js', import.meta.url));
  const reminders = fileURLToPath(new URL('../src/benefits/reminders.js', import.meta.url));
  const entry = join(dir, 'worker.mjs'), config = join(dir, 'wrangler.json');

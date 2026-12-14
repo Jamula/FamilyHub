@@ -29,7 +29,7 @@ export function fixture(t) {
  const dir = mkdtempSync(join(tmpdir(), 'benefits-test-'));
  const path = join(dir, 'benefits.sqlite');
  const db = new DatabaseSync(path), connections = [db];
- db.exec(readFileSync(new URL('../migrations/0010_benefits.sql', import.meta.url), 'utf8'));
+ db.exec(readFileSync(new URL('../migrations/0011_benefits.sql', import.meta.url), 'utf8'));
  const env = {BENEFITS_ENABLED: 'true', GOOGLE_VAULT_KEY: btoa('x'.repeat(32)), DB: wrapDatabase(db)};
  t.after(() => { for (const connection of connections) connection.close(); rmSync(dir, {recursive: true, force: true}); });
  return {db, path, env, store: createBenefitsStore(env), connect() { const connection = new DatabaseSync(path); connections.push(connection); return connection; }};

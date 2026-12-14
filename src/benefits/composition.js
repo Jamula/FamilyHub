@@ -179,7 +179,7 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
   let redeemed = 0, remaining = null, status = 'unverified', reason = 'Manual confirmation required';
   let pending = 0, unutilizedValueCents = 0;
   if (['statement_credit', 'membership_credit'].includes(b.entitlementType)) {
-   const engine = createBenefitsReconciliationEngine({enabled: true, authorize: async principal => principal.id === actor.id && principal.role === 'owner', now: () => nowMs});
+   const engine = createBenefitsReconciliationEngine({enabled: true, authorize: async principal => principal.id === actor.id && principal.role === 'owner', now: () => nowMs, requireEligibleChargeCapacity: b.expiresAt < b.cycleEnd});
    let financial = evidence.filter(e => ['posted_charge', 'posted_credit', 'pending_charge', 'refund'].includes(e.kind));
    const earlyExpiry = b.expiresAt < b.cycleEnd;
    if (earlyExpiry) {
@@ -195,40 +195,14 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
     type: e.kind === 'posted_credit' ? 'credit' : e.kind === 'refund' ? 'refund' : 'charge', status: e.kind === 'pending_charge' ? 'pending' : 'posted',
     postedAt: e.occurredAt, authorizedAt: e.occurredAt, ...(e.linkedChargeId ? {linkedChargeId: e.linkedChargeId} : {})
    }));
-   const rejectedCredits = new Set();
-   let retry;
-   do {
-    retry = false;
-    const result = await engine.reconcile({benefits: [{id: b.id, accountId: b.accountIdentity, name: b.title, cadence: b.cadence, entitlementCents: b.totalValueCents, merchants: [b.merchant], creditDescriptors: [b.merchant], allowsWalletFunding: false}], transactions: transactions.filter(t => !rejectedCredits.has(t.id)), windowDate: b.cycleStart}, {principal: actor});
-    if (!result.ok) throw new BenefitsError('reconciliation_failed', 503);
-    const match = result.results[0];
-    if (match?.entitlementCents !== b.totalValueCents || !Number.isSafeInteger(match.unreimbursedChargeCents)) throw new BenefitsError('invalid_statement_benefit');
-    redeemed = match.verifiedRedeemedCents;
-    pending = match.unreimbursedChargeCents + match.evidence.pendingTransactions.reduce((sum, e) => sum + e.amountCents, 0);
-    reason = match.reason;
-    if (earlyExpiry) {
-     // Reuse reconciled net charges, including refunds, without reusing their credit capacity.
-     const charges = match.evidence.postedCharges.map(c => ({...c, availableCents: c.netAmountCents}));
-     redeemed = 0;
-     // Reserve explicit targets before flexible credits, retaining posting-time eligibility below.
-     const credits = [...match.evidence.postedCredits].sort((a, b) => Number(Boolean(b.linkedChargeId)) - Number(Boolean(a.linkedChargeId)));
-     for (const credit of credits) {
-      const eligible = charges.filter(c => c.postedAt <= credit.postedAt && (!credit.linkedChargeId || c.id === credit.linkedChargeId));
-      if (credit.allocatedCents > eligible.reduce((sum, c) => sum + c.availableCents, 0)) {
-       rejectedCredits.add(credit.id); retry = true; continue;
-      }
-      let unallocated = credit.allocatedCents;
-      for (const charge of eligible) {
-       const applied = Math.min(charge.availableCents, unallocated);
-       charge.availableCents -= applied; unallocated -= applied;
-      }
-      redeemed += credit.allocatedCents;
-     }
-     if (rejectedCredits.size) reason = 'Credit exceeds eligible net charges; review unverified evidence';
-     pending = Math.max(0, Math.min(b.totalValueCents, charges.reduce((sum, c) => sum + c.netAmountCents, 0)) - redeemed) + match.evidence.pendingTransactions.reduce((sum, e) => sum + e.amountCents, 0);
-    }
-    // Retry the same capped reconciliation without rejected credits so hidden eligible credits can surface.
-   } while (retry);
+   const result = await engine.reconcile({benefits: [{id: b.id, accountId: b.accountIdentity, name: b.title, cadence: b.cadence, entitlementCents: b.totalValueCents, merchants: [b.merchant], creditDescriptors: [b.merchant], allowsWalletFunding: false}], transactions, windowDate: b.cycleStart}, {principal: actor});
+   if (!result.ok) throw new BenefitsError('reconciliation_failed', 503);
+   const match = result.results[0];
+   if (match?.entitlementCents !== b.totalValueCents || !Number.isSafeInteger(match.unreimbursedChargeCents)) throw new BenefitsError('invalid_statement_benefit');
+   redeemed = match.verifiedRedeemedCents;
+   pending = match.unreimbursedChargeCents + match.evidence.pendingTransactions.reduce((sum, e) => sum + e.amountCents, 0);
+   reason = match.reason;
+   if (earlyExpiry) pending = Math.max(0, Math.min(b.totalValueCents, match.evidence.postedCharges.reduce((sum, c) => sum + c.netAmountCents, 0)) - redeemed) + match.evidence.pendingTransactions.reduce((sum, e) => sum + e.amountCents, 0);
    if (redeemed >= b.totalValueCents && b.totalValueCents > 0) { status = 'verified_redeemed'; remaining = 0; }
   } else {
    const redemptions = evidence.filter(e => ['wallet_redemption', 'promo_redemption'].includes(e.kind));

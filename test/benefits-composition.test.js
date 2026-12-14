@@ -310,3 +310,32 @@ test('early-expiry recovery retains posting eligibility, cross-window ambiguity 
  assert.equal(item.pendingValueCents, 0);
  assert.equal(item.status, 'verified_redeemed');
 });
+test('early-expiry reallocation cannot move delayed unlinked credits outside the charge grace window', async () => {
+ const b = benefit({totalValueCents: 2000, expiresAt: '2026-12-28T00:00:00Z'});
+ const now = Date.parse('2027-01-04T00:00:00Z');
+ const s = {...emptyState(), dataset: normalizeImport({benefits: [b], evidence: [
+  evidence('posted_charge', 1000, {referenceId: 'old-charge', occurredAt: '2026-12-01T00:00:00Z'}),
+  evidence('posted_charge', 1000, {referenceId: 'recent-charge', occurredAt: '2026-12-24T00:00:00Z'}),
+  evidence('posted_credit', 1000, {referenceId: 'linked-credit', occurredAt: '2026-12-26T00:00:00Z', linkedChargeId: 'recent-charge'}),
+  evidence('posted_credit', 1000, {referenceId: 'delayed-credit', occurredAt: '2027-01-03T00:00:00Z'})
+ ]}, now)};
+ const item = (await composeBenefits(s, OWNER, now)).items[0];
+ assert.equal(item.redeemedValueCents, 1000); assert.equal(item.pendingValueCents, 1000); assert.equal(item.status, 'unverified');
+});
+test('early-expiry allocation rejects the original overclaim even when the grant cap would hide it', async () => {
+ const b = benefit({totalValueCents: 1000, expiresAt: '2026-12-15T00:00:00Z'});
+ const item = (await composeBenefits(state([b], [
+  evidence('posted_charge', 1000, {occurredAt: '2026-12-10T00:00:00Z'}),
+  evidence('posted_credit', 1500, {occurredAt: '2026-12-12T00:00:00Z', linkedChargeId: 'ref-posted_charge'})
+ ]), OWNER, NOW)).items[0];
+ assert.equal(item.redeemedValueCents, 0); assert.equal(item.pendingValueCents, 1000); assert.equal(item.status, 'unverified');
+});
+test('a maximum-size early-expiry import rejects unsupported credits without repeated reconciliation authorization', async () => {
+ const b = benefit({totalValueCents: 1, expiresAt: '2026-12-15T00:00:00Z'});
+ const entries = Array.from({length: 499}, (_, i) => evidence('posted_credit', 1, {referenceId: `credit-${i}`, occurredAt: '2026-12-12T00:00:00Z'}));
+ let identityReads = 0;
+ const actor = {get id() { identityReads++; return OWNER.id; }, role: 'owner'};
+ const item = (await composeBenefits(state([b], entries), actor, NOW)).items[0];
+ assert.equal(item.redeemedValueCents, 0); assert.equal(item.pendingValueCents, 0); assert.equal(item.status, 'unverified');
+ assert.ok(identityReads < 20, `reconciliation authorization must remain bounded; identity reads=${identityReads}`);
+});

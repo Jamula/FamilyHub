@@ -6,10 +6,19 @@ import {emptyState} from '../src/benefits/composition.js';
 import {createBenefitsStore} from '../src/benefits/storage.js';
 import {fixture, wrapDatabase, OWNER} from './benefits-fixtures.js';
 
+test('parking and benefits migrations apply in order without replacing either schema', t => {
+ const db = new DatabaseSync(':memory:'); t.after(() => db.close());
+ for (const name of ['0010_parking.sql', '0011_benefits.sql']) {
+  db.exec(readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8'));
+ }
+ const names = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(row => row.name);
+ assert.ok(names.includes('parking_sessions'));
+ assert.ok(names.includes('benefits_state'));
+});
 test('additive migration resumes partial application and is repeatable without replacing existing state', t => {
  const {db} = fixture(t);
  db.exec("INSERT INTO benefits_state(owner_id,version,ciphertext) VALUES('synthetic-owner',3,'synthetic-ciphertext'); DROP TABLE benefits_requests; DROP TABLE benefits_notices;");
- const migration = readFileSync(new URL('../migrations/0010_benefits.sql', import.meta.url), 'utf8');
+ const migration = readFileSync(new URL('../migrations/0011_benefits.sql', import.meta.url), 'utf8');
  db.exec(migration); db.exec(migration);
  assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'benefits_%' ORDER BY name").all().map(row => row.name), ['benefits_notices', 'benefits_requests', 'benefits_state']);
  assert.equal(db.prepare('SELECT version FROM benefits_state').get().version, 3);

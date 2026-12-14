@@ -42,7 +42,13 @@ charge. Credit attribution is bounded by eligible reconciled net charges and
 prior allocations. Explicitly linked credits reserve their charge capacity before
 unlinked credits are distributed, and each credit can use only charges posted
 at or before that credit. Rejected overclaims cannot consume the grant cap and
-hide later valid credits. An unsupported credit remains unverified. Historical redeemed
+hide later valid credits. Early-expiry allocation uses one bounded shared
+reconciliation pass: original credit amounts must fit remaining eligible net
+charges before the grant cap applies, and unlinked allocations retain the
+reconciler's 14-day credit-to-charge window. Linked credits retain their existing
+explicit-link eligibility. The library's stricter capacity mode is used only
+for early-expiring manual-first grants; ordinary reconciliation keeps its default
+behavior. An unsupported credit remains unverified. Historical redeemed
 and forfeited promo value survives freshness expiry and an unknown manual remainder,
 while uncertain remaining balances become unknown.
 Manual promotion confirmations retain previously known forfeiture when the
@@ -177,7 +183,7 @@ and reviewing the current dataset, not force-saving. Re-preview after an expired
 review that never committed. Storage/configuration failures return explicit `503`
 errors; never assume a failed response proves no write occurred.
 
-Migration `0010_benefits.sql` creates separate owner-scoped state, request receipts
+Migration `0011_benefits.sql` creates separate owner-scoped state, request receipts
 and notices, with atomic version-conditional writes and durable deduplication.
 Table creation is repeatable and can complete a partial additive application
 without replacing existing state. This does not authorize applying it remotely.
@@ -327,7 +333,7 @@ Selected source measured **99.00% lines, 93.94% branches and 97.58% functions**.
 CardPointers measured **89.53% branch coverage**, still below the existing
 90% component target; that independent gap is not remediated by this correction.
 
-The latest review correction rejects non-string currencies and mismatched
+A prior review correction rejects non-string currencies and mismatched
 redemption mechanisms, preserves existing safe compact keys while encoding
 unsafe digests, and retries capped reconciliation without rejected overclaims.
 It also exposes older pending notices and propagates safe private scheduling
@@ -360,6 +366,22 @@ No timeout or assertion was weakened. Executed selected source measured
 evidence. Final canonical CI passed syntax and again failed at the bare-npm
 launcher before tests. The final dry-run build passed. Current-head required CI and independent review remain
 mandatory before merge.
+
+The subsequent allocation correction replaces repeated reconciliation with one
+bounded pass in the shared engine, preserving original charge/refund/window
+eligibility and rejecting original overclaims before capping. Its three reported
+cases failed before the fix. The 500-record reproduction previously read the
+owner identity 1,005 times; its regression now requires fewer than 20 reads.
+The newer `main` integration preserves both manual-first and upstream-adapter
+rollout restrictions when resolving the Uber documentation conflict.
+
+The conflict-resolved combined selection passed **333 tests with zero skips or
+cancellations**, including the local workerd fixture that had timed out earlier.
+Selected source measured **98.98% lines, 94.11% branches and 97.60% functions**.
+These passing results supersede the earlier cancelled selection without erasing
+that limitation or weakening its timeout. The CardPointers component gap remains.
+The integrated dry-run build passed. Canonical pinned CI again passed syntax
+and failed to launch tests with the unchanged `spawnSync npm ENOENT` error.
 
 No live provider discovery, credentials, subscription, deployment, remote
 migration or additional spending is authorized by this implementation.
