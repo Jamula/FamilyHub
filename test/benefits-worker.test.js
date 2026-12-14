@@ -7,8 +7,10 @@ import {emptyState, normalizeImport, normalizeProfile, applyConfirmation} from '
 
 test('merged Worker preserves independent benefits and parking routes before shared-room handling', async () => {
  const env = {get DB() { throw Error('storage must not be accessed'); }};
- const benefits = await api(new Request('https://hub.test/api/benefits'), env, OWNER, {});
+ const benefits = await api(new Request('https://hub.test/api/benefits/private'), env, OWNER, {});
  assert.equal(benefits.status, 503); assert.equal((await benefits.json()).code, 'benefits_disabled');
+ const readonly = await api(new Request('https://hub.test/api/benefits'), env, OWNER, {});
+ assert.equal(readonly.status, 503); assert.equal(readonly.headers.get('x-benefits-availability'), 'disabled');
  const parking = await api(new Request('https://hub.test/api/parking/config'), env, OWNER, {});
  assert.equal(parking.status, 403); assert.equal((await parking.json()).error, 'Verified owner identity required.');
 });
@@ -23,7 +25,7 @@ test('production Worker enforces Access and owner policy before benefits APIs an
  globalThis.fetch = async url => { assert.equal(String(url), issuer + '/cdn-cgi/access/certs'); return Response.json({keys: [jwk]}); };
  t.after(() => { globalThis.fetch = originalFetch; });
  const sign = email => new SignJWT({email}).setProtectedHeader({alg: 'RS256', kid: jwk.kid}).setIssuer(issuer).setAudience(audience).setIssuedAt().setExpirationTime('5m').sign(privateKey);
- for (const path of ['/benefits.html', '/benefits', '/benefits/', '/benefits%2ehtml', '/benefits.html/', '/api/benefits', '/api/benefits/notices']) {
+ for (const path of ['/benefits.html', '/benefits', '/benefits/', '/benefits%2ehtml', '/benefits.html/', '/api/benefits/private', '/api/benefits/private/notices']) {
   assert.equal((await worker.fetch(new Request('https://hub.test' + path), env)).status, 401);
   for (const email of ['parent@example.test', 'child@example.test']) {
    const response = await worker.fetch(new Request('https://hub.test' + path, {headers: {'Cf-Access-Jwt-Assertion': await sign(email)}}), env);
@@ -89,12 +91,12 @@ test('production scheduled instrumentation records a safe diagnostic for private
 });
 test('benefits mutations record only existing identity provenance before processing', async () => {
  const calls = [], env = {DB: {prepare(sql) { return {bind(...args) { calls.push({sql, args}); return {run: async () => ({success: true})}; }}; }}};
- for (const path of ['/api/benefits/preview', '/api/benefits/commit', '/api/benefits/notices/acknowledge']) {
+ for (const path of ['/api/benefits/private/preview', '/api/benefits/private/commit', '/api/benefits/private/notices/acknowledge']) {
   await auditIdentity(new Request('https://hub.test' + path, {method: 'POST', headers: {origin: 'https://hub.test'}, body: '{"private":"must-not-be-audited"}'}), env, {...OWNER, signInEmail: 'owner@example.test'});
  }
  assert.equal(calls.length, 3);
  assert.doesNotMatch(JSON.stringify(calls), /must-not-be-audited/);
- assert.deepEqual(calls.map(c => c.args[3]), ['/api/benefits/preview', '/api/benefits/commit', '/api/benefits/notices/acknowledge']);
+ assert.deepEqual(calls.map(c => c.args[3]), ['/api/benefits/private/preview', '/api/benefits/private/commit', '/api/benefits/private/notices/acknowledge']);
 });
 test('shared scheduling failure still produces eligible private notices and preserves the original error', async t => {
  const {env, store} = fixture(t);

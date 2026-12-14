@@ -153,11 +153,20 @@ same-origin JSON and exact method allowlists.
 
 | Route | Request / result |
 | --- | --- |
-| `GET /api/benefits` | Composed view, normalized dataset and current version |
-| `GET /api/benefits/notices` | At most 100 generic private notices, unacknowledged first with stable ordering |
-| `POST /api/benefits/preview` | `{action, payload, expectedVersion}`; no persistence; encrypted ten-minute review token |
-| `POST /api/benefits/commit` | `{reviewToken, payload, requestId, confirmExactAction: true}` |
-| `POST /api/benefits/notices/acknowledge` | `{noticeId}` scoped to the current owner |
+| `GET /api/benefits/private` | Composed view, normalized dataset and current version |
+| `GET /api/benefits/private/notices` | At most 100 generic private notices, unacknowledged first with stable ordering |
+| `POST /api/benefits/private/preview` | `{action, payload, expectedVersion}`; no persistence; encrypted ten-minute review token |
+| `POST /api/benefits/private/commit` | `{reviewToken, payload, requestId, confirmExactAction: true}` |
+| `POST /api/benefits/private/notices/acknowledge` | `{noticeId}` scoped to the current owner |
+
+The private page remains `/benefits.html`, using `public/private-benefits.js`
+and `src/benefits/private-api.js`. Its existing `BENEFITS_ENABLED` gate is
+independent of the read-only Advanced panel's `BENEFITS_DASHBOARD_ENABLED`.
+The panel retains `/api/benefits` and `/api/benefits/preview`, its
+`public/benefits.js` client and `src/benefits/api.js` adapter. Its preview remains
+read-only and no snapshot loader is wired by this integration. Isolating the
+manual namespace preserves both interfaces without changing either page's UX
+or activating persisted actions through the read-only flag.
 
 Preview actions are `import`, `confirm` and `settings`. Confirmation payloads
 contain `benefitId`, `status` (`verified_unused`, `verified_redeemed`, `unverified`),
@@ -266,7 +275,7 @@ Reproduce the focused report in PowerShell:
 
 ```powershell
 $tests = (Get-ChildItem test -Filter 'benefits-*.test.js').FullName
-node --test --experimental-test-coverage --test-coverage-include=src/benefits/*.js --test-coverage-include=public/benefits.js $tests
+node --test --experimental-test-coverage --test-coverage-include=src/benefits/*.js --test-coverage-include=public/*benefits.js $tests
 ```
 
 **The recorded local Windows CI invocation did not pass.** `npm run ci -- --coverage` passes its
@@ -382,6 +391,12 @@ These passing results supersede the earlier cancelled selection without erasing
 that limitation or weakening its timeout. The CardPointers component gap remains.
 The integrated dry-run build passed. Canonical pinned CI again passed syntax
 and failed to launch tests with the unchanged `spawnSync npm ENOENT` error.
+
+The subsequent maintenance rebase preserves changes made only in earlier merge
+commits, including migration `0011` and bounded shared credit allocation.
+Integration with the newer read-only dashboard keeps its client, API and tests
+unchanged, while moving the manual client/API/tests into distinct private names.
+Earlier measurement tables refer to their original pre-isolation file names.
 
 No live provider discovery, credentials, subscription, deployment, remote
 migration or additional spending is authorized by this implementation.
