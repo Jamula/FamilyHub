@@ -6,8 +6,8 @@ import {fileURLToPath} from 'node:url';
 const app=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
 const html=await readFile(new URL('../public/index.html',import.meta.url),'utf8');
 const settle=async()=>{for(let i=0;i<10;i++)await new Promise(r=>setImmediate(r));};
-async function device({permission='default',supported=true,locationError,subscribeError=false,deferredLocation=false,missingLocation=false,failure,unsubscribeResult=true,deferredStages=[],ownershipConflict=false}={}){
- const elements={},all=[],requests=[],geoCalls=[],registrations=[],events=[],positions=[],listeners={},hubEndpoints=new Set();let active=false;
+async function device({permission='default',supported=true,locationError,subscribeError=false,deferredLocation=false,missingLocation=false,failure,unsubscribeResult=true,deferredStages=[],ownershipConflict=false,channels}={}){
+ const elements={},all=[],requests=[],geoCalls=[],registrations=[],events=[],positions=[],listeners={},hubEndpoints=channels?.hubEndpoints??new Set();let active=false;
  class Element{
   constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.style={};this.value='';this.checked=false;this.hidden=false;this.disabled=false;this.events={};this._text='';all.push(this);}
   set id(id){this._id=id;elements[id]=this;}get id(){return this._id;}
@@ -27,6 +27,7 @@ async function device({permission='default',supported=true,locationError,subscri
  const navigator={geolocation:{getCurrentPosition(ok,fail,options){geoCalls.push(options);positions.push({ok,fail});if(deferredLocation)return;if(locationError)fail({code:locationError});else ok({coords:{latitude:12.34567,longitude:-98.76543}});}}};
  if(missingLocation)delete navigator.geolocation;
  const window={location:{reload(){}}};
+ if(channels)window.BroadcastChannel=channels.Channel;
  if(supported){window.Notification=notification;window.PushManager=class{};navigator.serviceWorker={ready:wait('ready').then(()=>registration),async getRegistration(){return active?registration:null;},async register(path,options){events.push('browser-register');await wait('register');fail('register');registrations.push({path,options});return registration;}};}
  const fetch=async(path,options={})=>{
   const req={path,body:options.body?JSON.parse(options.body):undefined};requests.push(req);const route=path.split('?')[0];
@@ -34,12 +35,13 @@ async function device({permission='default',supported=true,locationError,subscri
   if(route==='/api/push/config'){await wait('config');fail('config');return Response.json({configured:true,publicKey:'BA'});}
   if(route==='/api/push/subscribe'){await wait('subscribe');if(subscribeError)return Response.json({error:'Disable the previous account first'},{status:409});hubEndpoints.add(req.body.endpoint);return Response.json({enabled:true});}
   if(route==='/api/push/disable'){events.push('server-disable');await wait('disable');fail('disable');if(ownershipConflict)return Response.json({error:'Disable notifications for the previous signed-in account first',disabled:false,ownershipConflict:true},{status:409});hubEndpoints.delete(req.body.endpoint);fail('disable-response');return Response.json({disabled:true});}
-  if(route==='/api/push/test')return Response.json({accepted:true});
+  if(route==='/api/push/test'){await wait('test');return Response.json({accepted:true});}
+  if(route==='/api/chat')await wait('chat');
   return Response.json([]);
  };
  const context=vm.createContext({document,window,navigator,Notification:notification,fetch,Intl,Date,URL,Uint8Array,atob,setInterval(){},Option:class extends Element{}});
  vm.runInContext(app,context,{filename:fileURLToPath(new URL('../public/app.js',import.meta.url))});await settle();
- return {elements,requests,geoCalls,registrations,events,notification,positions,hubEndpoints,release(stage){gates.get(stage)();},replaceSubscription(){currentSubscription={...subscription,endpoint:'https://wns2.notify.windows.com/replaced-device'};},recover(){failure=undefined;subscribeError=false;unsubscribeResult=true;},lock(){listeners['hub-session-locked']();},async status(){await vm.runInContext('notificationStatus()',context);},async click(id){await elements[id].onclick();await settle();},async send(content,attach){elements.content.value=content;elements['attach-location'].checked=attach;elements.compose.onsubmit({preventDefault(){}});await settle();}};
+ return {elements,requests,geoCalls,registrations,events,notification,positions,hubEndpoints,defer(stage){deferredStages.push(stage);},release(stage){gates.get(stage)();},replaceSubscription(){currentSubscription={...subscription,endpoint:'https://wns2.notify.windows.com/replaced-device'};},removeSubscription(){active=false;},recover(){failure=undefined;subscribeError=false;unsubscribeResult=true;},lock(){listeners['hub-session-locked']();},async settings(){tabs.find(tab=>tab.dataset.view==='settings').onclick();await settle();},async visible(){document.visibilityState='visible';listeners.visibilitychange();await settle();},async status(){await vm.runInContext('notificationStatus()',context);},async click(id){await elements[id].onclick();await settle();},async send(content,attach){elements.content.value=content;elements['attach-location'].checked=attach;elements.compose.onsubmit({preventDefault(){}});await settle();}};
 }
 test('location is never acquired in the background and attaches rounded coordinates only by selection',async()=>{
  const d=await device();assert.equal(d.geoCalls.length,0);const beforeLocation=d.requests.length;await d.click('enable-location');assert.equal(d.requests.length,beforeLocation);assert.equal(d.geoCalls.length,1);assert.equal(d.geoCalls[0].enableHighAccuracy,false);assert.equal(d.geoCalls[0].timeout,10000);assert.equal(d.geoCalls[0].maximumAge,60000);
@@ -157,4 +159,66 @@ test('enable cannot start a second lifecycle operation while disable is pending'
  const enabling=d.click('enable-notifications');assert.equal(d.events.filter(event=>event==='permission').length,1);d.release('disable');await Promise.all([disabling,enabling]);
  assert.match(d.elements['notification-state'].textContent,/Notifications are off on this device/);assert.equal(d.hubEndpoints.size,0);
  await d.click('enable-notifications');assert.equal(d.events.filter(event=>event==='permission').length,2);assert.match(d.elements['notification-state'].textContent,/Notifications enabled/);
+});
+function notificationTabs(){
+ const peers=[],messages=[];
+ return {messages,hubEndpoints:new Set(),Channel:class{
+  constructor(name){this.name=name;peers.push(this);}
+  postMessage(data){messages.push(data);for(const peer of peers)if(peer!==this&&peer.name===this.name)queueMicrotask(()=>peer.onmessage?.({data}));}
+ }};
+}
+test('another tab lifecycle invalidates cached notification state without sharing device data',async()=>{
+ const channels=notificationTabs(),first=await device({permission:'granted',failure:'unsubscribe',channels});
+ await first.click('enable-notifications');await first.click('disable-notifications');assert.match(first.elements['notification-state'].textContent,/Hub notifications are off/);
+ const second=await device({permission:'granted',channels});await second.click('enable-notifications');await settle();
+ assert.equal(first.hubEndpoints.has('https://wns2.notify.windows.com/synthetic-device'),true);
+ assert.match(first.elements['notification-state'].textContent,/verify registration/);assert.doesNotMatch(first.elements['notification-state'].textContent,/Hub notifications are off|Notifications enabled/);
+ assert.ok(channels.messages.length>0);assert.ok(channels.messages.every(message=>message==='changed'));assert.equal(first.requests.some(request=>request.path.includes('/push/test')),false);
+});
+test('late lifecycle responses cannot restore verification invalidated by another tab',async()=>{
+ for(const stage of ['subscribe','disable']){
+  const channels=notificationTabs(),first=await device({permission:'granted',failure:'unsubscribe',channels});
+  if(stage==='disable')await first.click('enable-notifications');
+  first.defer(stage);const pending=first.click(stage==='subscribe'?'enable-notifications':'disable-notifications');await settle();
+  const second=await device({permission:'granted',channels});await second.click('enable-notifications');first.release(stage);await pending;
+  assert.match(first.elements['notification-state'].textContent,/verify registration/);
+  if(stage==='disable'){assert.match(first.elements.error.textContent,/unverified/);assert.doesNotMatch(first.elements.error.textContent,/Hub notifications are off/);}
+ }
+});
+test('Settings and visibility refresh changed subscriptions even without cross-tab messaging',async()=>{
+ for(const event of ['settings','visible'])for(const change of ['replaceSubscription','removeSubscription','revoke']){
+  const d=await device({permission:'granted'});await d.click('enable-notifications');
+  if(change==='revoke')d.notification.permission='denied';else d[change]();
+  await d[event]();assert.match(d.elements['notification-state'].textContent,change==='revoke'?/blocked/:change==='removeSubscription'?/Notifications are off/:/verify registration/);
+  assert.equal(d.events.filter(item=>item==='permission').length,1);assert.equal(d.requests.some(request=>request.path.includes('/push/test')),false);
+ }
+});
+test('ordinary action cleanup keeps notification lifecycle controls disabled',async()=>{
+ for(const action of ['chat','test'])for(const stage of ['permission','disable']){
+  const d=await device({permission:'granted',deferredStages:[action]});
+  if(action==='test'||stage==='disable')await d.click('enable-notifications');
+  d.defer(stage);
+  const ordinary=action==='chat'?d.send('Synthetic overlapping chat',false):d.click('test-notifications');
+  await settle();
+  const lifecycle=d.click(stage==='permission'?'enable-notifications':'disable-notifications');await settle();
+  d.release(action);await ordinary;await settle();
+  assert.equal(d.elements['enable-notifications'].disabled,true);assert.equal(d.elements['disable-notifications'].disabled,true);
+  d.release(stage);await lifecycle;
+ }
+});
+test('notification cleanup leaves an unrelated pending location permission disabled',async()=>{
+ const d=await device({permission:'granted',deferredLocation:true});const location=d.click('enable-location');
+ await d.click('enable-notifications');assert.equal(d.elements['enable-location'].disabled,true);assert.equal(d.elements['test-notifications'].disabled,false);
+ d.positions[0].ok({coords:{latitude:12.34567,longitude:-98.76543}});await location;assert.equal(d.elements['enable-location'].disabled,false);
+});
+test('test alerts cannot start during a lifecycle operation or overwrite a later disable',async()=>{
+ for(const stage of ['permission','disable']){
+  const d=await device({permission:'granted',deferredStages:[stage]});
+  if(stage==='disable')await d.click('enable-notifications');
+  const lifecycle=d.click(stage==='permission'?'enable-notifications':'disable-notifications');await settle();
+  await d.click('test-notifications');assert.equal(d.requests.some(request=>request.path.includes('/push/test')),false);
+  d.release(stage);await lifecycle;assert.match(d.elements['notification-state'].textContent,stage==='disable'?/Notifications are off/:/Notifications enabled/);
+ }
+ const d=await device({permission:'granted',deferredStages:['test']});await d.click('enable-notifications');const testing=d.click('test-notifications');await settle();
+ await d.click('disable-notifications');d.release('test');await testing;assert.match(d.elements['notification-state'].textContent,/Notifications are off/);
 });
