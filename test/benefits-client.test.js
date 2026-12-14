@@ -9,9 +9,9 @@ import {NOW, OWNER, snapshot} from './fixtures/benefits.mjs';
 const source = await readFile(new URL('../public/benefits.js', import.meta.url), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function client({user = OWNER, loadSnapshot = async () => snapshot(), enabled = true, host = true,
- visibilityState = 'visible'} = {}) {
+ visibilityState = 'visible', hostHidden = false, intercept: initialIntercept} = {}) {
  const elements = {}, events = [], listeners = {}, calls = [];
- let intercept, currentUser = user;
+ let intercept = initialIntercept, currentUser = user;
  class Element {
   constructor(tag) { this.tag = tag; this.children = []; this._text = ''; this.value = ''; this.hidden = false; this.isConnected = true; }
   set id(id) { elements[id] = this; this._id = id; }
@@ -22,11 +22,13 @@ async function client({user = OWNER, loadSnapshot = async () => snapshot(), enab
   prepend(...children) { this.children.unshift(...children); }
   replaceChildren(...children) { this._text = ''; this.children = children; }
   setAttribute(key, value) { this[key] = value; }
-  addEventListener(name, listener) { this[name] = listener; }
+  addEventListener(name, listener) { (this.listeners ??= {})[name] = listener; }
+  async click() { this.onclick?.(); return this.listeners?.click?.(); }
  }
- if (host) { const node = new Element('section'); node.id = 'view-advanced'; }
+ if (host) { const node = new Element('section'); node.id = 'view-advanced'; node.hidden = hostHidden; }
  const advanced = new Element('button');
  advanced.id = 'benefits-test-advanced';
+ advanced.onclick = () => { if (currentUser.role === 'owner' && host) elements['view-advanced'].hidden = false; };
  const route = createBenefitsAPI({enabled, loadSnapshot, now: () => NOW});
  const document = {
   visibilityState, getElementById: id => elements[id],
@@ -68,6 +70,7 @@ test('owner renders real domain values safely, shows evidence and exclusions, an
  assert.match(text, /non_habit_no_unnecessary_spend/);
  assert.match(text, /manual_only \(disabled here\)/);
  assert.match(text, /Last synced/);
+ assert.equal(c.elements['benefits-dashboard']['data-html2canvas-ignore'], 'true');
  assert.ok(c.calls.every(call => call.options.cache === 'no-store' && call.options.redirect === 'manual'));
  assert.equal(c.calls.some(call => call.options.method === 'POST'), false);
 });
@@ -212,27 +215,30 @@ test('superseded authentication responses cannot lock a successful newer refresh
  }
 });
 
-test('superseded body cancellation cannot lock newer data, even when cancellation rejects', async () => {
+test('current denial clears balances and locks immediately without waiting for body cancellation', async () => {
  for (const rejects of [false, true]) {
   const c = await client();
+  await c.ui.preview();
   const cancelled = Promise.withResolvers(), started = Promise.withResolvers();
-  let first = true;
   c.intercept(path => {
-   if (path === '/api/benefits' && first) {
-    first = false;
+   if (path === '/api/benefits/preview') {
     return {status: 401, body: {cancel() { started.resolve(); return cancelled.promise; }}};
    }
   });
-  const older = c.ui.refresh();
+  const pending = c.ui.preview();
   await started.promise;
+  assert.equal(c.elements['benefits-dashboard'].hidden, true);
+  assert.equal(c.elements['benefits-content'].textContent, '');
+  assert.equal(c.elements['benefits-previews'].textContent, '');
+  assert.equal(c.elements['benefits-dashboard'].textContent, '');
+  assert.equal(c.events.filter(event => event.type === 'hub-session-locked').length, 1);
+  const requests = c.calls.length;
   await c.ui.refresh();
+  await pending;
+  assert.equal(c.calls.length, requests);
   if (rejects) cancelled.reject(Error('Cancellation unavailable'));
   else cancelled.resolve();
-  await older;
-  assert.equal(c.events.some(event => event.type === 'hub-session-locked'), false);
-  assert.match(c.elements['benefits-content'].textContent, /Verified remaining: \$15.00/);
-  await c.ui.preview();
-  assert.match(c.elements['benefits-previews'].textContent, /normal spending/);
+  await c.settle();
  }
  const c = await client();
  c.intercept(() => ({status: 403, body: {cancel: async () => { throw Error('Cancellation unavailable'); }}}));
@@ -240,6 +246,128 @@ test('superseded body cancellation cannot lock newer data, even when cancellatio
  assert.equal(c.elements['benefits-dashboard'].hidden, true);
  assert.equal(c.elements['benefits-dashboard'].textContent, '');
  assert.equal(c.events.filter(event => event.type === 'hub-session-locked').length, 1);
+});
+
+test('a backgrounded denial cannot lock the session and foregrounding can reload', async () => {
+ const c = await client();
+ const delayed = Promise.withResolvers(), started = Promise.withResolvers();
+ c.intercept(path => {
+  if (path === '/api/benefits/preview') { started.resolve(); return delayed.promise; }
+ });
+ const pending = c.ui.preview();
+ await started.promise;
+ c.document.visibilityState = 'hidden';
+ c.document.dispatchEvent(new Event('visibilitychange'));
+ delayed.resolve(Response.json({error: 'expired'}, {status: 401}));
+ await pending;
+ assert.equal(c.elements['benefits-content'].textContent, '');
+ assert.equal(c.events.some(event => event.type === 'hub-session-locked'), false);
+ c.intercept(null);
+ c.document.visibilityState = 'visible';
+ c.document.dispatchEvent(new Event('visibilitychange'));
+ await c.settle();
+ assert.match(c.elements['benefits-content'].textContent, /Verified remaining/);
+});
+
+test('previews cannot supersede initial or refreshed dashboard loads, including failed-load recovery', async () => {
+ const initial = Promise.withResolvers();
+ const c = await client({loadSnapshot: () => initial.promise});
+ const submit = c.elements['benefits-preview-form'].children.at(-1);
+ assert.equal(submit.disabled, true);
+ const requests = c.calls.length;
+ await c.ui.preview();
+ c.elements['benefits-daysBeforeExpiry'].value = '4';
+ c.elements['benefits-preview-form'].oninput();
+ assert.equal(c.calls.length, requests);
+ initial.resolve(snapshot());
+ await c.settle();
+ assert.match(c.elements['benefits-content'].textContent, /Verified remaining/);
+ assert.equal(submit.disabled, false);
+
+ const refreshed = Promise.withResolvers(), started = Promise.withResolvers();
+ c.intercept(path => {
+  if (path === '/api/benefits') { started.resolve(); return refreshed.promise; }
+ });
+ const loading = c.ui.refresh();
+ await started.promise;
+ const refreshRequests = c.calls.length;
+ assert.equal(submit.disabled, true);
+ await c.elements['benefits-preview-form'].onsubmit({preventDefault() {}});
+ assert.equal(c.calls.length, refreshRequests);
+ refreshed.resolve(Response.json({error: 'Snapshot unavailable'}, {status: 503}));
+ await loading;
+ assert.equal(submit.disabled, true);
+ await c.ui.preview();
+ assert.match(c.elements['benefits-status'].textContent, /Snapshot unavailable/);
+ c.intercept(null);
+ await c.ui.refresh();
+ assert.equal(submit.disabled, false);
+ assert.match(c.elements['benefits-content'].textContent, /Verified remaining/);
+ await c.ui.preview();
+ assert.match(c.elements['benefits-previews'].textContent, /normal spending/);
+});
+
+test('settings edits clear prior previews and discard in-flight results without losing balances', async () => {
+ const c = await client();
+ c.elements['benefits-includeUnverified'].checked = true;
+ await c.ui.preview();
+ assert.notEqual(c.elements['benefits-previews'].textContent, '');
+ const dashboard = c.elements['benefits-content'].textContent;
+ c.elements['benefits-includeUnverified'].checked = false;
+ c.elements['benefits-preview-form'].onchange();
+ assert.equal(c.elements['benefits-previews'].textContent, '');
+ for (const stage of ['/api/me', '/api/benefits/preview']) {
+  const delayed = Promise.withResolvers(), started = Promise.withResolvers();
+  let first = true;
+  c.intercept(path => {
+   if (path === stage && first) { first = false; started.resolve(); return delayed.promise; }
+  });
+  const pending = c.ui.preview();
+  await started.promise;
+  c.elements['benefits-daysBeforeExpiry'].value = '3';
+  c.elements['benefits-preview-form'].oninput();
+  delayed.resolve(stage === '/api/me' ? Response.json(OWNER)
+   : Response.json({previewOnly: true, deliveryEnabled: false, reminders: [{message: 'OUTDATED_SETTINGS'}]}));
+  await pending;
+  assert.equal(c.elements['benefits-previews'].textContent, '');
+  assert.equal(c.elements['benefits-content'].textContent, dashboard);
+  assert.match(c.elements['benefits-status'].textContent, /Settings changed/);
+ }
+ c.intercept(null);
+ await c.ui.preview();
+ assert.notEqual(c.elements['benefits-previews'].textContent, '');
+});
+
+test('hidden Advanced view makes no startup requests and opens after the app changes its visibility', async () => {
+ const c = await client({hostHidden: true});
+ await c.ui.refresh();
+ await c.ui.preview();
+ c.document.dispatchEvent(new Event('visibilitychange'));
+ await c.settle();
+ assert.equal(c.calls.length, 0);
+ await c.elements['benefits-test-advanced'].click();
+ assert.equal(c.elements['view-advanced'].hidden, false);
+ assert.deepEqual(c.calls.map(call => call.path), ['/api/me', '/api/benefits', '/api/me']);
+ assert.match(c.elements['benefits-content'].textContent, /Verified remaining/);
+ const denied = await client({hostHidden: true, user: {...OWNER, role: 'parent'}});
+ await denied.elements['benefits-test-advanced'].click();
+ assert.equal(denied.calls.length, 0);
+});
+
+test('pending activity and reconciliation reasons explain remainders without claiming funds are available', async () => {
+ const data = snapshot();
+ data.reconciliations = [{benefitId: 'synthetic-benefit', sourceId: 'synthetic',
+  pendingCents: 500, reconciledAt: '2026-03-28T11:00:00.000Z'}];
+ const c = await client({loadSnapshot: async () => data});
+ const text = c.elements['benefits-content'].textContent;
+ assert.match(text, /Pending activity: \$5.00 \(not subtracted from the remainder\)/);
+ assert.match(text, /Remaining: \$15.00 \(before pending activity settles; not confirmed available to spend\)/);
+ assert.match(text, /Status reason: Pending charge\/credit observed; awaiting posted settlement/);
+ const uncertain = snapshot();
+ uncertain.sources[0].state = 'manual_only';
+ const manual = await client({loadSnapshot: async () => uncertain});
+ assert.match(manual.elements['benefits-content'].textContent,
+  /Unverified nominal remainder: \$15.00 \(before pending activity settles; not confirmed available to spend\)/);
 });
 
 test('superseded JSON parsing cannot change identity, render values, or issue identity rechecks', async () => {

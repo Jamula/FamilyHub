@@ -10,6 +10,7 @@ function startBenefitsDashboard() {
  const panel = el('section');
  panel.id = 'benefits-dashboard';
  panel.className = 'panel benefits-dashboard';
+ panel.setAttribute('data-html2canvas-ignore', 'true');
  panel.hidden = true;
  host.prepend(panel);
  const status = el('p');
@@ -47,16 +48,23 @@ function startBenefitsDashboard() {
  field('includeUnverified', 'Include manual-check previews for unverified benefits', false, 'checkbox');
  const submit = el('button', 'Preview expiry reminders');
  submit.type = 'submit';
+ submit.disabled = true;
  form.append(submit);
  panel.append(el('h3', 'Your benefits'),
   el('p', 'Owner-only. Use benefits only for existing subscriptions or normal spending, never unnecessary purchases.'),
   refresh, status, content, el('h4', 'Reminder previews'), form, previews,
   el('p', 'Previews are not scheduled or delivered. Settings are not saved. Check the provider directly for manual confirmation; confirmations and provider writes are not available here.'));
- let identity, locked = false, revision = 0;
+ let identity, locked = false, revision = 0, settingsRevision = 0, dashboardReady = false, activePreview;
+ const updateSubmit = () => { submit.disabled = !dashboardReady || activePreview !== undefined; };
  const alive = () => !locked && panel.isConnected;
  const current = version => alive() && version === revision && document.visibilityState === 'visible';
  function checkCurrent(version) { if (!current(version)) throw Error('Verify your sign-in.'); }
- function clearPrivate() { content.replaceChildren(); previews.replaceChildren(); }
+ function clearPrivate() {
+  content.replaceChildren();
+  previews.replaceChildren();
+  dashboardReady = false;
+  updateSubmit();
+ }
  function lock() {
   if (locked) return;
   locked = true;
@@ -79,8 +87,8 @@ function startBenefitsDashboard() {
   if (response.type === 'opaqueredirect' || response.redirected || response.status === 401 ||
       response.status === 403 || response.status >= 300 && response.status < 400 ||
       !response.headers.get('content-type')?.includes('application/json')) {
-   try { await response.body?.cancel(); }
-   finally { if (current(version)) lock(); }
+   lock();
+   try { Promise.resolve(response.body?.cancel()).catch(() => {}); } catch {}
    throw Error('Verify your sign-in.');
   }
   const data = await response.json();
@@ -118,7 +126,10 @@ function startBenefitsDashboard() {
    const article = el('article');
    article.append(el('h4', benefit.title + ' - ' + benefit.cardLabel),
     el('p', benefit.status + ' | Confidence: ' + benefit.confidence + ' | ' + (benefit.expired ? 'Expired' : 'Expires ' + benefit.expiresAt)),
-    el('p', (benefit.status === 'unverified' ? 'Unverified nominal remainder: ' : 'Remaining: ') + money(benefit.remainingValueCents)),
+    el('p', 'Status reason: ' + benefit.statusReason),
+    el('p', (benefit.status === 'unverified' ? 'Unverified nominal remainder: ' : 'Remaining: ') + money(benefit.remainingValueCents) +
+     ' (before pending activity settles; not confirmed available to spend)'),
+    el('p', 'Pending activity: ' + money(benefit.pendingValueCents) + ' (not subtracted from the remainder)'),
     el('p', 'Relevance: ' + benefit.relevance.reason + ' | Provider writes: ' + benefit.writeCapability + ' (disabled here)'));
    const evidence = el('details');
    evidence.append(el('summary', 'Evidence and freshness'));
@@ -146,21 +157,22 @@ function startBenefitsDashboard() {
   content.append(sources);
  }
  async function run(preview = false) {
-  if (!alive() || document.visibilityState !== 'visible') return;
+  if (!alive() || host.hidden || document.visibilityState !== 'visible' ||
+      preview && (!dashboardReady || activePreview !== undefined)) return;
   const version = ++revision;
-  if (preview) previews.replaceChildren();
+  const settingsVersion = settingsRevision;
+  const config = preview ? Object.fromEntries(Object.entries(fields).map(([key, node]) =>
+   [key, node.type === 'checkbox' ? node.checked : node.value.trim() === '' ? null : Number(node.value)])) : undefined;
+  activePreview = preview ? version : undefined;
+  if (preview) { previews.replaceChildren(); updateSubmit(); }
   else clearPrivate();
   status.textContent = 'Loading owner benefits...';
   try {
    if (!await verifyIdentity(version) || !current(version)) return;
-   let config;
-   if (preview) {
-    config = Object.fromEntries(Object.entries(fields).map(([key, node]) =>
-     [key, node.type === 'checkbox' ? node.checked : node.value.trim() === '' ? null : Number(node.value)]));
-   }
    const data = await json(preview ? '/api/benefits/preview' : '/api/benefits', config, version);
    if (!await verifyIdentity(version) || !current(version)) return;
    if (preview) {
+    if (settingsVersion !== settingsRevision) return;
     if (data.previewOnly !== true || data.deliveryEnabled !== false) throw Error('Reminder preview was not confirmed. Nothing was scheduled.');
     previews.replaceChildren();
     for (const reminder of data.reminders) previews.append(el('p', reminder.message));
@@ -168,12 +180,23 @@ function startBenefitsDashboard() {
     status.textContent = 'Preview only. No reminder was scheduled or delivered.';
    } else {
     render(data);
+    dashboardReady = true;
     status.textContent = 'Snapshot as of ' + data.generatedAt + '. No changes were made.';
    }
   } catch (error) {
    if (current(version)) { clearPrivate(); status.textContent = error.message; }
+  } finally {
+   if (activePreview === version) activePreview = undefined;
+   updateSubmit();
   }
  }
+ function invalidatePreview() {
+  ++settingsRevision;
+  previews.replaceChildren();
+  if (dashboardReady) status.textContent = 'Settings changed. Preview again to see matching reminders.';
+ }
+ form.oninput = invalidatePreview;
+ form.onchange = invalidatePreview;
  refresh.onclick = () => run();
  form.onsubmit = event => { event.preventDefault(); return run(true); };
  document.addEventListener('hub-session-locked', () => {
@@ -186,7 +209,7 @@ function startBenefitsDashboard() {
  for (const button of document.querySelectorAll?.('[data-view="advanced"]') ?? []) {
   button.addEventListener('click', () => run());
  }
- run();
+ if (!host.hidden) run();
  return {refresh: () => run(), preview: () => run(true)};
 }
 startBenefitsDashboard();

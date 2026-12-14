@@ -110,6 +110,7 @@ test('unavailable and malformed loader failures are explicit and sanitized, then
  for (const loadSnapshot of [undefined, async () => { throw Error('PRIVATE_TOKEN'); }, async () => null, async () => ({}), async () => ({benefits: [{}]})]) {
   const response = await handler({loadSnapshot})(request(), OWNER);
   assert.equal(response.status, 503);
+  assert.equal(response.headers.get('x-benefits-availability'), loadSnapshot === undefined ? 'not-connected' : null);
   const body = await response.json();
   assert.equal(body.ok, false);
   assert.doesNotMatch(body.error, /PRIVATE_TOKEN/);
@@ -122,6 +123,31 @@ test('unavailable and malformed loader failures are explicit and sanitized, then
  assert.equal((await route(request(), OWNER)).status, 503);
  fail = false;
  assert.equal((await route(request(), OWNER)).status, 200);
+});
+
+test('only disabled and disconnected benefits responses carry expected availability markers', async () => {
+ for (const [options, availability, error] of [
+  [{enabled: false}, 'disabled', 'Benefits dashboard is disabled. No sources were accessed.'],
+  [{loadSnapshot: undefined}, 'not-connected', 'Benefit sources are not connected. Manual confirmation cannot yet be saved.']
+ ]) {
+  const route = handler(options);
+  for (const req of [request(), request('/preview', {})]) {
+   const response = await route(req, OWNER);
+   assert.equal(response.status, 503);
+   assert.equal(response.headers.get('cache-control'), 'no-store');
+   assert.equal(response.headers.get('x-benefits-availability'), availability);
+   assert.deepEqual(await response.json(), {ok: false, error});
+  }
+  const denied = await route(request(), {...OWNER, role: 'child'});
+  assert.equal(denied.status, 403);
+  assert.equal(denied.headers.get('x-benefits-availability'), null);
+ }
+ const invalid = await handler({loadSnapshot: undefined})(request('/preview', {}, {origin: 'https://other.test'}), OWNER);
+ assert.equal(invalid.status, 403);
+ assert.equal(invalid.headers.get('x-benefits-availability'), null);
+ const success = await handler()(request(), OWNER);
+ assert.equal(success.status, 200);
+ assert.equal(success.headers.get('x-benefits-availability'), null);
 });
 
 test('interrupted preview body reports a read failure without touching sources', async () => {

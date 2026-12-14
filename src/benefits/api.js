@@ -4,6 +4,11 @@ const reply = (data, status = 200) => Response.json(data, {
  status, headers: {'cache-control': 'no-store'}
 });
 const failure = (error, status) => reply({ok: false, error}, status);
+const unavailable = (error, availability) => {
+ const response = failure(error, 503);
+ response.headers.set('x-benefits-availability', availability);
+ return response;
+};
 const configKeys = new Set(Object.keys(REMINDER_DEFAULTS));
 
 export function createBenefitsAPI({enabled = false, loadSnapshot, now = Date.now} = {}) {
@@ -19,7 +24,7 @@ export function createBenefitsAPI({enabled = false, loadSnapshot, now = Date.now
   if (url.pathname !== '/api/benefits' && !preview) return failure('Not found', 404);
   if (request.method !== (preview ? 'POST' : 'GET')) return failure('Method not allowed', 405);
   if ([...url.searchParams].length) return failure('Query parameters are not supported.', 400);
-  if (!enabled) return failure('Benefits dashboard is disabled. No sources were accessed.', 503);
+  if (!enabled) return unavailable('Benefits dashboard is disabled. No sources were accessed.', 'disabled');
 
   let reminderConfig;
   if (preview) {
@@ -67,7 +72,7 @@ export function createBenefitsAPI({enabled = false, loadSnapshot, now = Date.now
     return failure('Invalid reminder settings. Lead days must be 1-31 and the minimum must be nonnegative integer cents.', 400);
    }
   }
-  if (!loadSnapshot) return failure('Benefit sources are not connected. Manual confirmation cannot yet be saved.', 503);
+  if (!loadSnapshot) return unavailable('Benefit sources are not connected. Manual confirmation cannot yet be saved.', 'not-connected');
   const actor = Object.freeze({id: user.id, role: 'owner', active: true});
   const dashboard = createBenefitsDashboard({
    enabled: true, resolveActor: async () => actor, now,
