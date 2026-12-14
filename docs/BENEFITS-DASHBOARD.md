@@ -6,6 +6,11 @@ The Worker now mounts a **default-off read-only API adapter**, `src/benefits/api
 
 ## Read-Only UI and API Increment
 
+The separate [manual-first private page](BENEFITS.md) uses
+`/api/benefits/private` and `public/private-benefits.js`, gated independently by
+`BENEFITS_ENABLED`. It does not alter this panel's routes, read-only preview
+contract, `BENEFITS_DASHBOARD_ENABLED` gate or missing-loader behavior.
+
 - `GET /api/benefits` returns the existing domain dashboard view. `POST /api/benefits/preview` accepts only the five reminder settings below and returns `previewOnly: true` and `deliveryEnabled: false`. There is no write, confirmation, scheduling, or dispatch endpoint.
 - The adapter requires an authenticated owner, derives the owner ID from the verified actor, rejects query parameters and client-supplied snapshots/owner IDs, bounds preview requests to 2,048 bytes, and requires same-origin JSON for previews. All responses use `Cache-Control: no-store`.
 - `createBenefitsAPI({enabled, loadSnapshot, now})` accepts a trusted server-side loader for local tests and future reviewed integration. Missing, failed, or malformed loaders report unavailable rather than an empty verified portfolio. Setting `BENEFITS_DASHBOARD_ENABLED` alone is **not** sufficient for live use: the Worker deliberately has no loader.

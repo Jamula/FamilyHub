@@ -1,6 +1,6 @@
 # Uber & Uber Eats Benefits Reconciliation
 
-Status: **Implemented adapter / Unmounted (`enabled: false` by default); live access unverified**
+Status: **Live adapter unmounted (`enabled: false` by default); manual-first funding helper integrated; live access unverified**
 Parent epic: [#106](https://github.com/Jamula/FamilyHub/issues/106) · Issue: [#108](https://github.com/Jamula/FamilyHub/issues/108)
 
 This document records the official Uber and Uber Eats authorization and API boundaries for personal credit card benefits tracking, and describes the unmounted `src/benefits/uber.js` adapter.
@@ -83,11 +83,11 @@ Every reconciliation output includes `sourceFreshness` timestamps (`observedAt`,
 
 ## 4. Security, Privacy & Rollout Prerequisites
 
-`src/benefits/uber.js` is **unmounted and disabled by default** (`enabled: false`). The production Worker does not import, route, or execute it.
+The live adapter in `src/benefits/uber.js` remains **unmounted and disabled by default** (`enabled: false`). The [manual-first benefits route](BENEFITS.md) reuses only its pure funding classification helper for owner-imported evidence. The route requires exact per-entitlement allocation; it does not expose automatic pooled-wallet reconciliation or connect an Uber/email account.
 
 Before any future activation:
 - Keep all benefit reconciliation strictly **owner-only** behind verified Cloudflare Access / host authorization (`benefits:uber:read`, `benefits:uber:manual_confirm`).
 - Never store Uber passwords, session cookies, card numbers, raw receipt bodies, or personal financial records in public source, logs, or telemetry.
 - Require explicit owner consent (`confirmManualBalance: true`) for recording manual balance confirmations, with idempotency keys (`confirmationId`) to prevent duplicate writes on retry.
 - The adapter's retry/conflict cache is in memory only. A future storage implementation must enforce owner-scoped idempotency durably across instances and restarts; mocked concurrency tests do not establish durable storage behavior.
-- Provision reviewed owner-only D1 storage and wire approved upstream connectors ([#111](https://github.com/Jamula/FamilyHub/issues/111), [#112](https://github.com/Jamula/FamilyHub/issues/112)) under a separate, explicitly approved rollout.
+- Apply the reviewed manual-first D1 migration and activate only under a separate owner-approved rollout. Any future upstream connector ([#111](https://github.com/Jamula/FamilyHub/issues/111), [#112](https://github.com/Jamula/FamilyHub/issues/112)) needs its own scoped consent, owner-only durable storage and live proof.
