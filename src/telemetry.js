@@ -26,13 +26,17 @@ function enqueue(env,ctx,event){
 export async function instrumentRequest(request,env,ctx,serve){
  const id=crypto.randomUUID(),start=Date.now();let response,unhandled=false;
  try{response=await serve(id);}catch{unhandled=true;response=Response.json({error:'Service unavailable. If you submitted an external action, check its result before trying again.'},{status:503});}
+ const path=new URL(request.url).pathname,availability=response.headers.get('x-benefits-availability');
+ const expectedUnavailable=!unhandled&&response.status===503&&(availability==='disabled'||availability==='not-connected')&&
+  ((request.method==='GET'&&path==='/api/benefits')||(request.method==='POST'&&path==='/api/benefits/preview'));
  const result=new Response(response.body,response);result.headers.set('x-request-id',id);result.headers.set('cache-control','no-store');result.headers.set('x-content-type-options','nosniff');
+ result.headers.delete('x-benefits-availability');
  if(result.status>=400&&result.headers.get('content-type')?.includes('application/json')){
   try{const data=await result.clone().json();if(data&&typeof data==='object'&&!Array.isArray(data)){const enriched={...data,requestId:id,error:(typeof data.error==='string'?data.error:'Request failed. Check the operation result before retrying.')+' [Reference: '+id+']'};const revised=Response.json(enriched,{status:result.status,headers:result.headers});revised.headers.delete('content-length');response=revised;}else response=result;}catch{response=result;}
  }else response=result;
  // No diagnostics payloads, unauthenticated traffic, successful request sampling,
  // request bodies, headers, exception messages or identities enter persistent logs.
- if(result.status>=400&&result.status!==401&&!new URL(request.url).pathname.startsWith('/api/diagnostics'))enqueue(env,ctx,diagnosticMetadata(request,env,{id,status:result.status,duration:Date.now()-start,unhandled}));
+ if(result.status>=400&&result.status!==401&&!expectedUnavailable&&!path.startsWith('/api/diagnostics'))enqueue(env,ctx,diagnosticMetadata(request,env,{id,status:result.status,duration:Date.now()-start,unhandled}));
  return response;
 }
 export async function instrumentScheduled(env,run){

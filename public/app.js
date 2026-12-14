@@ -116,6 +116,7 @@ const accessCheckLink=document.createElement('a');accessCheckLink.href='/access-
 
 // Load daily task intake without adding private configuration to generated markup.
 if(document.head){const tasksModule=document.createElement('script');tasksModule.type='module';tasksModule.src='/tasks.js';document.head.append(tasksModule);}
+if(document.head){const benefitsModule=document.createElement('script');benefitsModule.type='module';benefitsModule.src='/benefits.js';document.head.append(benefitsModule);}
 document.addEventListener('hub-session-locked',lockSession);
 
 // Prepare an explicit coordinator draft; the user still reviews and sends it.

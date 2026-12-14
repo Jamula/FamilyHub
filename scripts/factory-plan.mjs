@@ -3,7 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 
 // Read-only planner. This file has no provider, network, dispatch or write capability.
-export const factoryPolicy=Object.freeze({repository:'cyrusjamula/family-hub',owner:'cyrusjamula',maxParallel:2,dispatchEnabled:false});
+export const factoryPolicy=Object.freeze({repository:'Jamula/FamilyHub',owner:'cyrusjamula',maxParallel:2,dispatchEnabled:false});
 export function issueScopeDigest(issue){
  return createHash('sha256').update(JSON.stringify({repository:factoryPolicy.repository,number:issue.number,title:issue.title,body:issue.body})).digest('hex');
 }
