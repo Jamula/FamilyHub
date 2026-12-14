@@ -115,7 +115,7 @@ export async function connectionScopes(env,user){const c=await env.DB.prepare('S
 
 export async function readPrivateRecord(env,user,id){
  if(!googleRoleAllowed(user))throw Error('Owner required');
- const r=await env.DB.prepare('SELECT * FROM private_records WHERE id=? AND owner=?').bind(id,user.email).first();if(!r)throw Error('Record not found');
+ const r=await env.DB.prepare('SELECT * FROM private_records WHERE id=? AND owner=?').bind(id,user.email).first();if(!r)throw Object.assign(Error('Hub copy unavailable. Reload the page to review current copies before reading again.'),{safeGoogle:true});
  const token=await accessToken(env,user),source=await metadata(token,r.source_id);
  if(!await sourceAllowed(token,source)||!textTypes.includes(source.mimeType))throw Object.assign(Error('Source no longer accessible; check source access, type and download permissions before retrying.'),{safeGoogle:true});
  if(typeof source.modifiedTime!=='string'||!source.modifiedTime||source.modifiedTime!==r.source_modified)throw Object.assign(Error('Source changed; reimport first'),{safeGoogle:true});

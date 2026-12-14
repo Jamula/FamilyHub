@@ -112,6 +112,8 @@ If sign-in expires while refreshing after deletion, the sign-in lock notice is
 preserved. Deletion storage errors request a list refresh rather than suggesting
 a Google connection problem; fixed private-read errors identify access/type
 checks or the need to reimport a changed source, without exposing record content.
+Stale private-read controls after replacement or deletion request a page reload
+to review current Hub copies, rather than suggesting a Google connection failure.
 
 Deletion prevents subsequent lookups. It cannot recall a read/provider request
 already in flight, remove data already delivered to another tab, or erase content

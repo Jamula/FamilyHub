@@ -313,6 +313,14 @@ test('legacy copies without an encrypted Drive version require reimport but rema
  assert.equal((await googleAPI(new Request('https://hub.test/api/google/records'),f.env,recordOwner)).status,200);
  assert.equal((await f.delete('selected-record',{DB:f.env.DB,GOOGLE_ENABLED:'false'})).status,200);
 });
+for(const change of ['reimport','delete'])test('stale private-read IDs report safe reload guidance without Google access: '+change,async t=>{
+ const f=await recordFixture(t);await f.seed();
+ assert.equal((await (change==='reimport'?f.import():f.delete('selected-record'))).status,200);
+ const requests=f.network.length,response=await f.read('selected-record');
+ assert.equal(response.status,502);
+ assert.deepEqual(await response.json(),{error:'Hub copy unavailable. Reload the page to review current copies before reading again.'});
+ assert.equal(f.network.length,requests);assert.equal(f.aiCalls.length,0);
+});
 test('import accepts the exact byte limit and rejects the next byte',async t=>{
  const f=await recordFixture(t);f.state.content='x'.repeat(64000);assert.equal((await f.import()).status,200);
  const before=f.sql.prepare('SELECT encrypted_content FROM private_records').get().encrypted_content;
@@ -325,8 +333,8 @@ for(const caseId of ['wrong-owner-aad','wrong-source-aad','tampered-ciphertext',
   else if(caseId==='disabled-google')f.env.GOOGLE_ENABLED='false';
   else{
    const aad=caseId==='wrong-owner-aad'?'record:synthetic-other-owner:'+sourceId:'record:'+recordOwner.email+':synthetic-other-source';
-   let encrypted=await seal(f.env,{content:recordText},aad);
-   if(caseId==='tampered-ciphertext'){const value=JSON.parse(await seal(f.env,{content:recordText},'record:'+recordOwner.email+':'+sourceId));const bytes=Uint8Array.from(atob(value.data),c=>c.charCodeAt(0));bytes[0]^=1;value.data=btoa(String.fromCharCode(...bytes));encrypted=JSON.stringify(value);}
+   let encrypted=await seal(f.env,{content:recordText,sourceVersion:f.file.version},aad);
+   if(caseId==='tampered-ciphertext'){const value=JSON.parse(await seal(f.env,{content:recordText,sourceVersion:f.file.version},'record:'+recordOwner.email+':'+sourceId));const bytes=Uint8Array.from(atob(value.data),c=>c.charCodeAt(0));bytes[0]^=1;value.data=btoa(String.fromCharCode(...bytes));encrypted=JSON.stringify(value);}
    f.sql.prepare('UPDATE private_records SET encrypted_content=?').run(encrypted);
   }
   assert.notEqual((await f.read('selected-record')).status,200);assert.equal((await f.ask('selected-record')).status,caseId==='disabled-google'?503:409);assert.equal(f.aiCalls.length,0);
