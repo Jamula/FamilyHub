@@ -130,6 +130,26 @@ test('reopening a legacy record cannot rewrite its immutable PR or release its o
   assert.deepEqual(reopened.get(run.id),prior);
  }finally{reopened.close();}
 });
+test('controller preserves legacy records and their locks across reconciliation, cancellation and restart',async t=>{
+ for(const state of ['claimed','uncertain','running','review','cancel_pending']){
+  const f=setup(t);f.store.setPaused(false);
+  const {run}=f.store.claim({repository:'cyrusjamula/family-hub',issue:1,scopeDigest:'legacy-digest',files:['public/synthetic.js']},timestamp,60000);
+  f.store.db.prepare('UPDATE factory_runs SET state=?,external_id=?,pr_url=?,cancel_requested=? WHERE id=?')
+   .run(state,state==='claimed'?null:'legacy-run',state==='review'?'https://github.com/cyrusjamula/family-hub/pull/999':null,state==='cancel_pending'?1:0,run.id);
+  const prior=f.store.get(run.id),reopened=new FactoryStore(f.path);
+  f.adapter.inspect=async()=>{f.calls.inspect++;return {state:f.calls.inspect===1?'running':'cancelled',externalId:'legacy-run'};};
+  try{
+   const controller=f.controller({store:reopened});
+   for(const action of ['reconcile','cancel','reconcile']){
+    assert.deepEqual(await controller[action](run.id),prior,state+' '+action);
+    assert.deepEqual(reopened.get(run.id),prior,state+' persisted');
+   }
+   assert.ok((await controller.dispatch(1)).blocked,state);
+   assert.deepEqual(f.calls,{start:0,inspect:0,cancel:0},state);
+   assert.deepEqual(reopened.active(),[prior],state);
+  }finally{reopened.close();}
+ }
+});
 test('revocation, pause and runtime expiry request cancellation without releasing unknown work',async t=>{
  for(const stop of ['budget','pause','deadline']){const f=setup(t);f.store.setPaused(false);const r=await f.controller().dispatch(1);if(stop==='budget')f.gates.budget=false;if(stop==='pause')f.store.setPaused(true);
  const c=f.controller({now:()=>stop==='deadline'?timestamp+60001:timestamp});f.adapter.inspect=async()=>({state:'unknown'});assert.equal((await c.reconcile(r.run.id)).state,'cancel_pending');assert.equal(f.store.active().length,1);assert.equal(f.calls.start,1);}

@@ -6,6 +6,8 @@ Factory collection, task API requests and simulated PR correlation use the fixed
 
 The approval owner remains `cyrusjamula`, not the organization name or its members. Repository identity is part of `issueScopeDigest`, so approvals computed for the former slug are invalid and require a new exact owner approval. Old snapshots are rejected, not translated. Existing local run records, scope digests and PR identities are never rewritten or unlocked by this change; a legacy record that cannot reconcile stays locked for separately reviewed recovery.
 
+Former-slug closing references in open PRs still add issue-conflict locks, even when their file scopes do not overlap. This deny-only compatibility does not authorize an old snapshot or approval. Normal simulation-controller reconciliation and cancellation leave former-repository records untouched, without inspecting or cancelling their provider work or releasing their occupied slots.
+
 This identity correction does not enable dispatch, supply production authentication, prove provider stop/budget controls or authorize a live trial. The simulation controller and unmounted default-off start/recovery components retain their existing boundaries.
 
 ## Shared claim storage candidate

@@ -44,6 +44,25 @@ test('PR conflict collection includes renamed paths and review work without cons
  const snapshot=await collectFactorySnapshot({send:p.send});assert.deepEqual(snapshot.active[0].files,['public/new.js','public/task-1.js']);assert.equal(snapshot.active[0].state,'review');assert.deepEqual(snapshot.active[0].relatedIssues,[1]);assert.equal(planFactory(snapshot,now).selected.length,0);
  const unrelated=issue(2);snapshot.issues.push({...unrelated,comments:[{author:{login:'cyrusjamula'},body:approval(unrelated).body,created_at:approval(unrelated).created_at}]});assert.deepEqual(planFactory(snapshot,now).selected.map(i=>i.issue),[2]);
 });
+test('former-slug closing references retain issue locks without authorizing the old repository',async()=>{
+ for(const [body,locked] of [
+  ['Fixes cyrusjamula/family-hub#1',true],
+  ['Closes https://github.com/cyrusjamula/family-hub/issues/1',true],
+  ['Resolves CYRUSJAMULA/FAMILY-HUB#1',true],
+  ['Fixes Jamula/FamilyHub#1',true],
+  ['Closes #1',true],
+  ['Fixes other/family-hub#1',false],
+  ['Closes https://github.com/cyrusjamula/other/issues/1',false]
+ ]){
+  const i=issue(1),detail={number:9,state:'open',head:{sha:'a'.repeat(40)},changed_files:1,draft:false,user:{type:'User'},body};
+  const p=provider({'/issues':[i],'/issues/1/comments':[approval(i)],'/issues/1':i,'/pulls':[{number:9}],'/pulls/9':detail,'/pulls/9/files':[{filename:'public/unrelated.js'}]});
+  const snapshot=await collectFactorySnapshot({send:p.send}),plan=planFactory(snapshot,now);
+  assert.equal(snapshot.repository,'Jamula/FamilyHub');
+  assert.deepEqual(snapshot.active[0].relatedIssues,locked?[1]:[],body);
+  assert.deepEqual(plan.selected.map(item=>item.issue),locked?[]:[1],body);
+  if(locked)assert.equal(plan.blocked[0].reason,'already active',body);
+ }
+});
 test('truncated or changing PR scopes and empty drafts stop the entire proposal',async()=>{
  for(const mode of ['truncated','changed','empty']){
   let reads=0;const detail={number:9,state:'open',head:{sha:'a'.repeat(40)},changed_files:mode==='empty'?0:2},p=provider({'/issues':[], '/pulls':[{number:9}],'/pulls/9':()=>({...detail,head:{sha:mode==='changed'&&++reads>1?'b'.repeat(40):'a'.repeat(40)}}),'/pulls/9/files':mode==='truncated'?[{filename:'public/a.js'}]:[{filename:'public/a.js'},{filename:'public/b.js'}]});
