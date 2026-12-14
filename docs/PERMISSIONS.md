@@ -24,8 +24,8 @@ Record only person, role, check results and time in the private rollout notes. A
 
 ## Regression coverage
 
-`test/permission-boundaries.test.js` exercises signed tokens for all four roles, forged role claims, forbidden owner routes and mutations, child Parents-room access, positive room separation, removed aliases and invalid credentials. Provider calls are blocked by fixtures. Audit assertions allow only the expected synthetic attempt provenance.
+`test/permission-boundaries.test.js` exercises signed tokens for all four roles, forged role claims, forbidden owner routes and mutations, child Parents-room and task access, positive room separation, removed aliases and invalid credentials. Provider calls are blocked by fixtures. Audit assertions allow only the expected synthetic attempt provenance.
 
-`test/client.test.js` covers room drafts, stale responses, hidden owner controls and removal of private UI on authentication denial or login redirects. `test/access-check.test.js` verifies explicit initiation, all roles, response cancellation, stop-on-mismatch, invalid identities, auth/transport failures and overlapping clicks. All fixtures are synthetic.
+`test/client.test.js` covers room drafts, stale responses, hidden owner controls and removal of private UI on authentication denial or login redirects. `test/tasks-client.test.js` verifies that same-account 403 responses preserve task drafts while changed or unverifiable identities and login redirects lock private task UI. `test/access-check.test.js` verifies explicit initiation, all roles, response cancellation, stop-on-mismatch, invalid identities, auth/transport failures and overlapping clicks. All fixtures are synthetic.
 
 The checker verifies Hub routes. It does not prove Drive folder inheritance, Google Calendar sharing, provider entitlements or external integrations; those need their own checks.

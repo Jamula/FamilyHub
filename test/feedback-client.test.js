@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 const html=await readFile(new URL('../public/index.html',import.meta.url),'utf8');
-const source=(await readFile(new URL('../public/feedback.js',import.meta.url),'utf8')).replace("import {captureFeedbackPage} from './feedback-capture.js';\n",'');
+const source=(await readFile(new URL('../public/feedback.js',import.meta.url),'utf8')).replace(/^import \{captureFeedbackPage\} from '.\/feedback-capture\.js';\r?\n/,'');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 async function client({capture=async()=>null,autoOpen=true}={}){
  const elements={},requests=[],objects=[],events=[];let intercept;
