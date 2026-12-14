@@ -10,10 +10,18 @@ delete or ask about them. Another adult does not inherit this access.
   existing approved Drive root, with confirmation for that import. Downloads are
   limited to 64,000 bytes. It checks access, ancestry, supported type and explicit
   download restrictions before downloading, then rechecks access, ancestry,
-  type and source modification time before storing anything.
+  type and source modification time before storing document content.
 - Document content is encrypted with AES-GCM associated data bound to its
   canonical owner and source ID. Record titles, source IDs and timestamps are
-  metadata, not encrypted content. Listing exposes metadata only to the owner.
+  metadata, not encrypted content. Listing exposes metadata only to the owner,
+  retaining the existing newest-30-record limit; this PR does not add pagination.
+  Import reserves an owner/source row with encrypted empty content before the
+  download and updates only that row. Deletion invalidates imports using that row,
+  including simultaneous first imports, rather than allowing them to recreate
+  the deleted copy. Failed initial imports remove their unfinished reservation.
+  An interrupted request can leave a metadata-only entry: reimport or delete
+  that entry explicitly. It cannot be read or sent to AI without a completed,
+  source-validated import.
 - Reads and private AI questions recheck current Google access, ancestry,
   restrictions and source modification time before decrypting. Changed sources
   require a new confirmed import. Google being disabled or disconnected blocks
@@ -41,6 +49,8 @@ choose **Delete Hub copy**. This atomically deletes only that owner's imported
 row. The Google source, unrelated records and connection credentials are
 unchanged. No Google request is needed, and metadata listing/deletion remains
 available when Google is disabled or disconnected.
+Same-named entries include their source ID in the existing selection, read and
+deletion controls so the owner can distinguish the copies before confirming.
 
 `POST /api/google/delete` requires same-origin JSON with
 `{recordId, confirmPrivateDelete: true}`. A successful deletion returns 200;
@@ -51,8 +61,12 @@ the other. Storage failure is an error, not deletion success.
 The browser clears cached content, answer, selection and consent, then refreshes
 the list. If refresh fails after deletion, it reports deletion success separately
 and requires reloading rather than offering stale read/delete controls.
-Disconnect clears displayed private data but retains Hub copies until explicitly
-deleted. It does not erase the Google source.
+If deletion fails or its response is lost, the browser checks metadata without
+retrying deletion. If that check fails, stale controls stay cleared and the owner
+must reload. Disconnect clears displayed private data but retains Hub copies
+until explicitly deleted. A failed disconnect restores metadata cleanup controls
+when the metadata check succeeds, without restoring private output or consent.
+It does not erase the Google source.
 
 Deletion prevents subsequent lookups. It cannot recall a read/provider request
 already in flight, remove data already delivered to another tab, or erase content

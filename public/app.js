@@ -74,24 +74,31 @@ act(async()=>{me=await call('me');$('identity').textContent='Welcome, '+me.name+
 
 async function googleStatus(){const state=await call('google/status');$('google-state').textContent=state.connected?('Google connected · '+((state.scopes||'').includes('gmail.send')?'calendar/email permissions granted':'read only')):'Google '+(state.configured?'ready to authorize':'setup pending');$('google-connect').disabled=!state.configured;$('google-disconnect').disabled=!state.connected;await listRecords();}
 $('google-connect').onclick=()=>act(async()=>{const r=await call('google/connect',{});window.location.assign(r.authorizationUrl);});
-$('google-disconnect').onclick=()=>act(async()=>{clearRecordList();await call('google/disconnect',{});await googleStatus();});
+$('google-disconnect').onclick=()=>act(async()=>{clearRecordList();try{await call('google/disconnect',{});}catch(error){await recoverRecordList(error);}await googleStatus();});
 $('google-calendar').onclick=()=>act(async()=>{const start=$('calendar-start').value,end=$('calendar-end').value;if(!start||!end)throw Error('Choose start and end dates.');const r=await call('google/calendar&start='+encodeURIComponent(calendarBoundary(start))+'&end='+encodeURIComponent(calendarBoundary(end)));$('calendar-results').replaceChildren();for(const e of r.events)$('calendar-results').append(p((e.start.dateTime||e.start.date)+' · '+e.summary));if(!r.events.length)$('calendar-results').append(p('No events in this window.'));if(r.moreAvailable)$('calendar-results').append(p('More events exist; shorten the date window.'));});
 $('google-import').onclick=()=>act(async()=>{if(!$('import-consent').checked)throw Error('Confirm this document’s private import first.');const r=await call('google/import',{fileId:$('drive-file').value.trim(),confirmPrivateImport:true});await listRecords();$('import-consent').checked=false;});
 
+async function recoverRecordList(error){
+ if(sessionLocked)throw error;
+ try{await listRecords();}catch(refreshError){if(sessionLocked)throw refreshError;throw Error(error.message+' Record list refresh failed: '+refreshError.message+'. Reload before another action.');}
+ throw error;
+}
 async function listRecords(){
  clearRecordList();const version=recordListVersion,rows=await call('google/records');if(sessionLocked||version!==recordListVersion)return;
  $('record-results').append(p('Hub copies remain after disconnect. You can delete them here even when Google is disabled; the Google source stays unchanged.'));
  for(const row of rows){
-  $('private-record').append(new Option(row.title,row.id));
-  const button=document.createElement('button');button.type='button';button.textContent='Read privately: '+row.title;
+  const title=row.title+(rows.some(other=>other.id!==row.id&&other.title===row.title)?' (source: '+row.source_id+')':'');
+  $('private-record').append(new Option(title,row.id));
+  const button=document.createElement('button');button.type='button';button.textContent='Read privately: '+title;
   button.onclick=()=>act(async()=>{const generation=privateVersion,r=await call('google/record&id='+encodeURIComponent(row.id));if(generation!==privateVersion||sessionLocked)return;const text=p(r.content);text.style.whiteSpace='pre-wrap';privateReadouts.push(text);$('record-results').append(text);});
   const label=document.createElement('label'),check=document.createElement('input');check.type='checkbox';
-  label.append(check,document.createTextNode(' Delete only the Hub copy of '+row.title+'. Leave the Google source unchanged.'));
-  const remove=document.createElement('button');remove.type='button';remove.textContent='Delete Hub copy: '+row.title;
+  label.append(check,document.createTextNode(' Delete only the Hub copy of '+title+'. Leave the Google source unchanged.'));
+  const remove=document.createElement('button');remove.type='button';remove.textContent='Delete Hub copy: '+title;
   remove.onclick=()=>act(async()=>{
    $('drive-status').textContent='';
    const confirmed=check.checked;check.checked=false;if(!confirmed)throw Error('Confirm deleting this record’s Hub copy first.');
-   clearPrivate({selection:true});await call('google/delete',{recordId:row.id,confirmPrivateDelete:true});
+   clearPrivate({selection:true});
+   try{await call('google/delete',{recordId:row.id,confirmPrivateDelete:true});}catch(error){await recoverRecordList(Error(error.message+' Deletion was not confirmed.'));}
    clearRecordList();$('drive-status').textContent='Hub copy deleted. The Google source is unchanged.';
    try{await listRecords();}catch{throw Error('Hub copy deleted, but the record list could not refresh. Reload before another action.');}
   });

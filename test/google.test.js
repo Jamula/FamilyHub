@@ -107,13 +107,17 @@ async function recordFixture(t){
  const original=globalThis.fetch;
  globalThis.fetch=async(url,options={})=>{
   const parsed=new URL(url);network.push({url:parsed,options});
-  assert.equal(parsed.origin,'https://www.googleapis.com');assert.equal(options.redirect,'manual');assert.equal(options.headers.authorization,'Bearer synthetic-token');
-  assert.ok(!options.method||options.method==='GET','Google source must never be mutated');
-  if(parsed.searchParams.get('alt')==='media'||parsed.pathname.endsWith('/export')){state.downloaded=true;return new Response(state.content);}
+  if(parsed.searchParams.get('alt')==='media'||parsed.pathname.endsWith('/export')){state.downloaded=true;await state.download?.();return new Response(state.content);}
   const id=decodeURIComponent(parsed.pathname.split('/').at(-1)),value=id===sourceId?state.metadata():state.parent(id);
   return value instanceof Response?value:Response.json(value);
  };
- t.after(()=>{globalThis.fetch=original;sql.close();});
+ t.after(()=>{
+  globalThis.fetch=original;sql.close();
+  for(const {url,options} of network){
+   assert.equal(url.origin,'https://www.googleapis.com');assert.equal(options.redirect,'manual');assert.equal(options.headers.authorization,'Bearer synthetic-token');
+   assert.ok(!options.method||options.method==='GET','Google source must never be mutated');
+  }
+ });
  const seed=async(id='selected-record',email=recordOwner.email,source=sourceId)=>{
   const ciphertext=await seal(env,{content:recordText},'record:'+email+':'+source);
   sql.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content,source_modified) VALUES(?,?,?,?,?,?)').run(id,email,source,'Synthetic blue project',ciphertext,file.modifiedTime);return ciphertext;
@@ -148,6 +152,7 @@ const sourceDenials=[
  {id:'download-denied',patch:{capabilities:{canDownload:false}}},
  {id:'shortcut',patch:{mimeType:'application/vnd.google-apps.shortcut',shortcutDetails:{targetId:'synthetic-target'}}},
  {id:'unsupported-mime',patch:{mimeType:'application/pdf'}},
+ {id:'missing-mime',patch:{mimeType:undefined}},
  {id:'permission-removed',response:()=>Response.json({error:{status:'PERMISSION_DENIED'}},{status:403})}
 ];
 for(const scenario of sourceDenials){
@@ -233,6 +238,21 @@ test('concurrent deletes report one success and prevent subsequent reads and AI'
  const results=await Promise.all([f.delete('selected-record'),f.delete('selected-record')]);assert.deepEqual(results.map(r=>r.status).sort(),[200,404]);
  assert.notEqual((await f.read('selected-record')).status,200);assert.equal((await f.ask('selected-record')).status,409);assert.equal(f.network.length,0);assert.equal(f.aiCalls.length,0);
 });
+for(const caseId of ['existing-copy','first-import','concurrent-first-imports'])test('deletion fences an in-flight import: '+caseId,async t=>{
+ const existing=caseId==='existing-copy',concurrent=caseId==='concurrent-first-imports';
+ const f=await recordFixture(t);if(existing)await f.seed();
+ let signal,release,downloads=0;const downloading=new Promise(resolve=>{signal=resolve;}),gate=new Promise(resolve=>{release=resolve;});
+ t.after(()=>release());
+ f.state.download=async()=>{if(++downloads===(concurrent?2:1)){signal();await gate;}};
+ const first=f.import(),pending=concurrent?f.import():first;await downloading;
+ if(concurrent)assert.equal((await first).status,200);
+ const row=f.sql.prepare('SELECT id FROM private_records WHERE owner=? AND source_id=?').get(recordOwner.email,sourceId);
+ assert.ok(row);
+ if(caseId==='first-import'){assert.notEqual((await f.read(row.id)).status,200);assert.equal((await f.ask(row.id)).status,409);}
+ assert.equal((await f.delete(row.id)).status,200);
+ release();assert.equal((await pending).status,409);
+ assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,0);assert.equal(f.aiCalls.length,0);
+});
 const invalidDeletes=[
  {id:'cross-origin',body:{recordId:'selected-record',confirmPrivateDelete:true},headers:{origin:'https://other.test'},status:403},
  {id:'wrong-content-type',body:{recordId:'selected-record',confirmPrivateDelete:true},headers:{'content-type':'text/plain'},status:415},
@@ -268,6 +288,13 @@ test('storage failures never report import or deletion success',async t=>{
  f.env.DB.prepare=query=>{if(/(?:DELETE FROM|INSERT INTO) private_records/i.test(query))throw Error('synthetic storage failure');return original(query);};
  assert.equal((await f.import()).status,502);assert.equal((await f.delete('selected-record')).status,502);
  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,1);
+});
+for(const existing of [false,true])test('failed import update cleans only unfinished content: '+(existing?'existing-copy':'first-import'),async t=>{
+ const f=await recordFixture(t),ciphertext=existing?await f.seed():null,prepare=f.env.DB.prepare;
+ f.env.DB.prepare=query=>{if(query.startsWith('UPDATE private_records'))throw Error('synthetic update failure');return prepare(query);};
+ assert.equal((await f.import()).status,502);
+ const rows=f.sql.prepare('SELECT encrypted_content FROM private_records').all();
+ assert.equal(rows.length,existing?1:0);if(existing)assert.equal(rows[0].encrypted_content,ciphertext);
 });
 test('source rejection persists only safe diagnostics and never shared private content',async t=>{
  const f=await recordFixture(t);await f.seed();f.env.TELEMETRY_ENABLED='true';f.file.trashed=true;

@@ -77,7 +77,7 @@ test('existing encrypted credentials and private records work through an alias w
  assert.equal(await accessToken(env,owner),'synthetic-token');
  const original=globalThis.fetch;
  try{
-  globalThis.fetch=async url=>{assert.match(url,/\/drive\/v3\/files\/source-test\?/);return Response.json({parents:['1uRQtQdhwHUIdCZVneu1mlPIn0zb8KHIw'],modifiedTime:'version-1'});};
+  globalThis.fetch=async url=>{assert.match(url,/\/drive\/v3\/files\/source-test\?/);return Response.json({parents:['1uRQtQdhwHUIdCZVneu1mlPIn0zb8KHIw'],mimeType:'text/plain',modifiedTime:'version-1'});};
   assert.equal((await readPrivateRecord(env,owner,'record-test')).content,'Synthetic harmless record');
   await assert.rejects(readPrivateRecord(env,resolve('child.alias@example.test'),'record-test'),/Owner required/);
  }finally{globalThis.fetch=original;}
@@ -152,7 +152,7 @@ test('real JWT verification resolves aliases and denies forged, revoked, unknown
   for(const path of ['messages?room=parents','briefs?room=parents','approvals?room=parents','notifications?room=parents','google/status','google/records','actions','reminders','private-ai'])assert.equal((await worker.fetch(signedRequest(path,childToken),env)).status,403,path);
   for(const email of ['child.alias@example.test','adult.alias@example.test']){
    const jwt=await sign(email);
-   for(const path of ['actions/propose','actions/execute','reminders','reminders/cancel','private-ai','google/connect','google/import','google/disconnect','approve','feedback/preview','feedback/publish','feedback/reject','feedback/reconcile']){
+   for(const path of ['actions/propose','actions/execute','reminders','reminders/cancel','private-ai','google/connect','google/import','google/delete','google/disconnect','approve','feedback/preview','feedback/publish','feedback/reject','feedback/reconcile']){
     const post=new Request('https://hub.test/api/'+path,{method:'POST',headers:{'Cf-Access-Jwt-Assertion':jwt,origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify({state:'approved',content:'Synthetic',confirmExactAction:true})});
     assert.equal((await worker.fetch(post,env)).status,403,email+': '+path);
    }
@@ -160,6 +160,10 @@ test('real JWT verification resolves aliases and denies forged, revoked, unknown
   // Audit failure must prevent a mutation before any AI or provider call.
   let modelCalls=0;const ai={run(){modelCalls++;return {response:'Synthetic response'};}};
   const failedEnv={...env,AI_ENABLED:'true',AI:ai,DB:{...env.DB,prepare(query){if(query.startsWith('INSERT INTO identity_audit'))throw Error('audit unavailable');return env.DB.prepare(query);}}};
+  sql.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content) VALUES(?,?,?,?,?)').run('synthetic-audit-delete',owner.email,'synthetic-audit-source','Synthetic audit fixture','synthetic-ciphertext');
+  const deletion=new Request('https://hub.test/api/google/delete',{method:'POST',headers:{'Cf-Access-Jwt-Assertion':token,origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify({recordId:'synthetic-audit-delete',confirmPrivateDelete:true})});
+  assert.equal((await worker.fetch(deletion,failedEnv)).status,503);
+  assert.equal(sql.prepare('SELECT encrypted_content FROM private_records WHERE id=?').get('synthetic-audit-delete').encrypted_content,'synthetic-ciphertext');
   const recovery=new Request('https://hub.test/api/feedback/reconcile',{method:'POST',headers:{'Cf-Access-Jwt-Assertion':token,origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify({id:crypto.randomUUID(),issueNumber:73,confirmExistingIssue:true})});
   assert.equal((await worker.fetch(recovery,failedEnv)).status,503,'recovery must fail before storage/provider when identity audit is unavailable');
   const post=new Request('https://hub.test/api/chat',{method:'POST',headers:{'Cf-Access-Jwt-Assertion':token,origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify({content:'Synthetic'})});
