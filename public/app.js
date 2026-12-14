@@ -88,7 +88,7 @@ async function listRecords(){
  clearRecordList();const version=recordListVersion,rows=await call('google/records');if(sessionLocked||version!==recordListVersion)return;
  $('record-results').append(p('Hub copies remain after disconnect. You can delete them here even when Google is disabled; the Google source stays unchanged.'));
  for(const row of rows){
-  const title=row.title+(rows.some(other=>other.id!==row.id&&other.title===row.title)?' (source: '+row.source_id+')':'');
+  const title=row.title+' (source: '+row.source_id+')';
   $('private-record').append(new Option(title,row.id));
   const button=document.createElement('button');button.type='button';button.textContent='Read privately: '+title;
   button.onclick=()=>act(async()=>{const generation=privateVersion,r=await call('google/record&id='+encodeURIComponent(row.id));if(generation!==privateVersion||sessionLocked)return;const text=p(r.content);text.style.whiteSpace='pre-wrap';privateReadouts.push(text);$('record-results').append(text);});
@@ -101,7 +101,7 @@ async function listRecords(){
    clearPrivate({selection:true});
    try{await call('google/delete',{recordId:row.id,confirmPrivateDelete:true});}catch(error){await recoverRecordList(Error(error.message+' Deletion was not confirmed.'));}
    clearRecordList();$('drive-status').textContent='Hub copy deleted. The Google source is unchanged.';
-   try{await listRecords();}catch{throw Error('Hub copy deleted, but the record list could not refresh. Reload before another action.');}
+   try{await listRecords();}catch(error){if(sessionLocked)throw error;throw Error('Hub copy deleted, but the record list could not refresh. Reload before another action.');}
   });
   $('record-results').append(button,label,remove);
  }

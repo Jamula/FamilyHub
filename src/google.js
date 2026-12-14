@@ -101,7 +101,7 @@ async function googleHandler(request,env,user){
  return json({error:'Not found'},404);
 }
 
-export async function googleAPI(request,env,user){try{return await googleHandler(request,env,user);}catch(error){if(error.safeGoogle)return json({error:error.message},502);return json({error:'Google connection check failed ('+(/^[A-Za-z]+$/.test(error.name)?error.name:'Error')+'). No external action was executed.'},502);}}
+export async function googleAPI(request,env,user){try{return await googleHandler(request,env,user);}catch(error){if(error.safeGoogle)return json({error:error.message},502);if(request.method==='POST'&&new URL(request.url).pathname==='/api/google/delete')return json({error:'Hub copy deletion could not be confirmed. Refresh the record list before retrying.'},502);return json({error:'Google connection check failed ('+(/^[A-Za-z]+$/.test(error.name)?error.name:'Error')+'). No external action was executed.'},502);}}
 
 export async function connectionScopes(env,user){const c=await env.DB.prepare('SELECT scopes FROM google_connections WHERE owner=?').bind(user.email).first();return new Set((c?.scopes||'').split(' '));}
 
@@ -109,8 +109,8 @@ export async function readPrivateRecord(env,user,id){
  if(!googleRoleAllowed(user))throw Error('Owner required');
  const r=await env.DB.prepare('SELECT * FROM private_records WHERE id=? AND owner=?').bind(id,user.email).first();if(!r)throw Error('Record not found');
  const token=await accessToken(env,user),source=await metadata(token,r.source_id);
- if(!await sourceAllowed(token,source)||!textTypes.includes(source.mimeType))throw Error('Source no longer accessible');
- if(typeof source.modifiedTime!=='string'||!source.modifiedTime||source.modifiedTime!==r.source_modified)throw Error('Source changed; reimport first');
+ if(!await sourceAllowed(token,source)||!textTypes.includes(source.mimeType))throw Object.assign(Error('Source no longer accessible; check source access, type and download permissions before retrying.'),{safeGoogle:true});
+ if(typeof source.modifiedTime!=='string'||!source.modifiedTime||source.modifiedTime!==r.source_modified)throw Object.assign(Error('Source changed; reimport first'),{safeGoogle:true});
  const stored=await open(env,r.encrypted_content,'record:'+user.email+':'+r.source_id);
  return {title:r.title,content:stored.content,sourceId:r.source_id,modified:r.source_modified,note:'Owner-only view. Not sent to AI by this read.'};
 }

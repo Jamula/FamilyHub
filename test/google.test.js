@@ -158,7 +158,9 @@ const sourceDenials=[
 for(const scenario of sourceDenials){
  test('source validation blocks private reads and AI dispatch: '+scenario.id,async t=>{
   const f=await recordFixture(t);await f.seed();f.state.metadata=()=>scenario.response?.()||({...f.file,...scenario.patch});if(scenario.parent)f.state.parent=scenario.parent;
-  const read=await f.read('selected-record');assert.notEqual(read.status,200);assert.equal((await read.text()).includes(recordText),false);
+  const read=await f.read('selected-record');assert.notEqual(read.status,200);const payload=await read.json();assert.equal(JSON.stringify(payload).includes(recordText),false);
+  if(scenario.id==='changed-version')assert.match(payload.error,/Source changed; reimport first/);
+  if(['missing-mime','download-denied'].includes(scenario.id))assert.match(payload.error,/Source no longer accessible/);
   assert.equal((await f.ask('selected-record')).status,409);assert.equal(f.aiCalls.length,0);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM usage').get().n,0);
  });
 }
@@ -308,7 +310,8 @@ test('delete rejects malformed JSON and oversized bodies without removing record
 test('storage failures never report import or deletion success',async t=>{
  const f=await recordFixture(t);await f.seed();const original=f.env.DB.prepare;
  f.env.DB.prepare=query=>{if(/(?:DELETE FROM|INSERT INTO) private_records/i.test(query))throw Error('synthetic storage failure');return original(query);};
- assert.equal((await f.import()).status,502);assert.equal((await f.delete('selected-record')).status,502);
+ assert.equal((await f.import()).status,502);const deletion=await f.delete('selected-record');assert.equal(deletion.status,502);
+ const error=(await deletion.json()).error;assert.match(error,/deletion could not be confirmed.*Refresh the record list/);assert.doesNotMatch(error,/Google connection check/);
  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,1);
 });
 test('generation storage failure rolls back deletion atomically',async t=>{

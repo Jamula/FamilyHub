@@ -50,8 +50,8 @@ choose **Delete Hub copy**. This atomically deletes only that owner's imported
 row. The Google source, unrelated records and connection credentials are
 unchanged. No Google request is needed, and metadata listing/deletion remains
 available when Google is disabled or disconnected.
-Same-named entries include their source ID in the existing selection, read and
-deletion controls so the owner can distinguish the copies before confirming.
+Every entry includes its source ID in the existing selection, read and deletion
+controls, preventing ambiguity even when a title itself resembles a source label.
 
 `POST /api/google/delete` requires same-origin JSON with
 `{recordId, confirmPrivateDelete: true}`. A successful deletion returns 200;
@@ -68,6 +68,10 @@ must reload. Disconnect clears displayed private data but retains Hub copies
 until explicitly deleted. A failed disconnect restores metadata cleanup controls
 when the metadata check succeeds, without restoring private output or consent.
 It does not erase the Google source.
+If sign-in expires while refreshing after deletion, the sign-in lock notice is
+preserved. Deletion storage errors request a list refresh rather than suggesting
+a Google connection problem; fixed private-read errors identify access/type
+checks or the need to reimport a changed source, without exposing record content.
 
 Deletion prevents subsequent lookups. It cannot recall a read/provider request
 already in flight, remove data already delivered to another tab, or erase content

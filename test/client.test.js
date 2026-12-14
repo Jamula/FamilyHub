@@ -139,10 +139,10 @@ test('reminder scheduling explains the selected-room audience and generic push b
 });
 
 function descendants(element){return [element,...element.children.filter(x=>typeof x!=='string').flatMap(descendants)];}
-function buttonNamed(c,label){const found=descendants(c.elements['record-results']).find(el=>el.tag==='button'&&el.textContent===label);assert.ok(found,'Missing observable control: '+label);return found;}
+function buttonNamed(c,label){const found=descendants(c.elements['record-results']).find(el=>el.tag==='button'&&(el.textContent===label||el.textContent.startsWith(label+' (source: ')));assert.ok(found,'Missing observable control: '+label);return found;}
 async function changeInput(c,id,value,event='input'){const el=c.elements[id];el.value=value;await (el.events[event]||el['on'+event])?.({target:el});}
 async function privateClient(connected=true){
- let rows=[{id:'record-blue',title:'Synthetic blue project'},{id:'record-green',title:'Synthetic green project'}];
+ let rows=[{id:'record-blue',title:'Synthetic blue project',source_id:'synthetic-blue-source'},{id:'record-green',title:'Synthetic green project',source_id:'synthetic-green-source'}];
  const c=await client(undefined,r=>{
   if(r.path==='/api/google/status')return Response.json({configured:connected,connected});
   if(r.path==='/api/google/records')return Response.json(rows);
@@ -214,7 +214,7 @@ test('owner can discover offline records and must confirm each Hub-copy deletion
  blue.check.checked=true;await blue.button.onclick();
  const deleted=c.requests.filter(r=>r.path==='/api/google/delete');assert.equal(deleted.length,1);assert.deepEqual(deleted[0].body,{recordId:'record-blue',confirmPrivateDelete:true});
  assert.equal(c.elements['private-record'].value,'');assert.equal(c.elements['private-ai-consent'].checked,false);assert.equal(c.elements['private-answer'].textContent,'');
- assert.equal(descendants(c.elements['record-results']).some(el=>el.tag==='button'&&el.textContent==='Read privately: Synthetic blue project'),false);
+ assert.equal(descendants(c.elements['record-results']).some(el=>el.tag==='button'&&el.textContent.startsWith('Read privately: Synthetic blue project')),false);
  buttonNamed(c,'Read privately: Synthetic green project');
  assert.equal(c.requests.some(r=>r.path==='/api/google/disconnect'),false);
 });
@@ -225,7 +225,7 @@ test('successful deletion followed by list failure does not offer a duplicate de
  const notices=descendants(c.document.body).filter(el=>!['button','label','input','option'].includes(el.tag)).map(el=>el._text).join(' ');
  assert.match(notices,/deleted|removed/i);
  assert.match(c.document.body.textContent,/refresh|reload/i);
- assert.equal(descendants(c.elements['record-results']).some(el=>el.tag==='button'&&el.textContent==='Read privately: Synthetic blue project'),false);
+ assert.equal(descendants(c.elements['record-results']).some(el=>el.tag==='button'&&el.textContent.startsWith('Read privately: Synthetic blue project')),false);
 });
 test('deletion completion is announced through an initialized status role',async()=>{
  const c=await privateClient(),controls=deletionControls(c);
@@ -248,12 +248,12 @@ for(const refreshFails of [false,true])test('uncertain deletion refreshes or rem
  const c=await privateClient(),controls=deletionControls(c);controls.check.checked=true;
  c.setIntercept(r=>{
   if(r.path==='/api/google/delete')throw Error('Synthetic lost deletion response');
-  if(r.path==='/api/google/records')return refreshFails?Response.json({error:'Synthetic refresh failure'},{status:503}):Response.json([{id:'record-green',title:'Synthetic green project'}]);
+  if(r.path==='/api/google/records')return refreshFails?Response.json({error:'Synthetic refresh failure'},{status:503}):Response.json([{id:'record-green',title:'Synthetic green project',source_id:'synthetic-green-source'}]);
   return null;
  });
  await controls.button.onclick();
  assert.match(c.elements.error.textContent,/Synthetic lost deletion response/);
- assert.equal(descendants(c.elements['record-results']).some(el=>el.tag==='button'&&el.textContent==='Read privately: Synthetic blue project'),false);
+ assert.equal(descendants(c.elements['record-results']).some(el=>el.tag==='button'&&el.textContent.startsWith('Read privately: Synthetic blue project')),false);
  if(refreshFails)assert.match(c.elements.error.textContent,/reload/i);else buttonNamed(c,'Read privately: Synthetic green project');
  assert.equal(c.requests.filter(r=>r.path==='/api/google/delete').length,1);
 });
@@ -266,6 +266,20 @@ test('same-named deletion confirmations distinguish their source without sharing
  }
  assert.equal(c.requests.some(r=>['/api/chat','/api/propose'].includes(r.path)),false);
 });
+test('crafted source-like titles cannot collide with deletion labels',async()=>{
+ const c=await privateClient(),rows=[{id:'first',title:'Plan',source_id:'synthetic-first-source'},{id:'second',title:'Plan',source_id:'synthetic-second-source'},{id:'third',title:'Plan (source: synthetic-first-source)',source_id:'synthetic-third-source'}];
+ c.setIntercept(r=>r.path==='/api/google/records'?Response.json(rows):null);await c.hooks.listRecords();
+ const controls=descendants(c.elements['record-results']),buttons=controls.filter(el=>el.tag==='button'&&el.textContent.startsWith('Delete Hub copy: ')),labels=controls.filter(el=>el.tag==='label');
+ assert.equal(buttons.length,3);assert.equal(new Set(buttons.map(el=>el.textContent)).size,3);
+ assert.equal(new Set(labels.map(el=>el.textContent)).size,3);
+ for(const row of rows)assert.ok(buttons.some(el=>el.textContent==='Delete Hub copy: '+row.title+' (source: '+row.source_id+')'));
+});
+test('session lock during deletion refresh preserves the sign-in notice',async()=>{
+ const c=await privateClient(),controls=deletionControls(c);controls.check.checked=true;
+ c.setIntercept(r=>r.path==='/api/google/records'?Response.json({error:'Synthetic expired sign-in'},{status:401}):null);
+ await controls.button.onclick();assert.match(c.elements.error.textContent,/sign-in changed or expired/);
+ assert.doesNotMatch(c.elements.error.textContent,/record list could not refresh/);
+});
 
 for(const operation of ['read','ai'])for(const invalidation of ['question','selection','list','view','delete','disconnect','lock']){
  test('late private '+operation+' response stays cleared after '+invalidation,async()=>{
@@ -274,7 +288,7 @@ for(const operation of ['read','ai'])for(const invalidation of ['question','sele
   let controls;if(invalidation==='delete')controls=deletionControls(c);
   c.setIntercept(r=>{
    if(r.path===(operation==='ai'?'/api/private-ai':'/api/google/record'))return gate.promise;
-   if(r.path==='/api/google/records')return Response.json(invalidation==='delete'?[]:[{id:'record-blue',title:'Synthetic blue project'}]);
+   if(r.path==='/api/google/records')return Response.json(invalidation==='delete'?[]:[{id:'record-blue',title:'Synthetic blue project',source_id:'synthetic-blue-source'}]);
    if(r.path==='/api/google/delete')return Response.json({deleted:true});
    if(r.path==='/api/google/disconnect')return Response.json({disconnected:true});
    if(r.path==='/api/google/status')return Response.json({configured:false,connected:false});
