@@ -8,7 +8,8 @@ import {NOW, OWNER, snapshot} from './fixtures/benefits.mjs';
 
 const source = await readFile(new URL('../public/benefits.js', import.meta.url), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
-async function client({user = OWNER, loadSnapshot = async () => snapshot(), enabled = true, host = true} = {}) {
+async function client({user = OWNER, loadSnapshot = async () => snapshot(), enabled = true, host = true,
+ visibilityState = 'visible'} = {}) {
  const elements = {}, events = [], listeners = {}, calls = [];
  let intercept, currentUser = user;
  class Element {
@@ -28,7 +29,7 @@ async function client({user = OWNER, loadSnapshot = async () => snapshot(), enab
  advanced.id = 'benefits-test-advanced';
  const route = createBenefitsAPI({enabled, loadSnapshot, now: () => NOW});
  const document = {
-  visibilityState: 'visible', getElementById: id => elements[id],
+  visibilityState, getElementById: id => elements[id],
   createElement: tag => new Element(tag),
   querySelectorAll: () => [advanced],
   addEventListener(name, listener) { (listeners[name] ??= []).push(listener); },
@@ -45,7 +46,7 @@ async function client({user = OWNER, loadSnapshot = async () => snapshot(), enab
    }), currentUser);
   }
  };
- vm.runInNewContext(source + '\nglobalThis.ui = benefitsDashboardUI;', sandbox, {
+ vm.runInNewContext(source.replace(/\nstartBenefitsDashboard\(\);\s*$/, '\nglobalThis.ui = startBenefitsDashboard();'), sandbox, {
   filename: fileURLToPath(new URL('../public/benefits.js', import.meta.url))
  });
  const settle = async () => { for (let i = 0; i < 15; i++) await tick(); };
@@ -73,18 +74,22 @@ test('owner renders real domain values safely, shows evidence and exclusions, an
 
 test('preview uses validated settings only, explicitly reports no delivery, and supports empty results', async () => {
  const c = await client();
+ const dashboard = c.elements['benefits-content'].textContent;
  await c.ui.preview();
+ assert.equal(c.elements['benefits-content'].textContent, dashboard);
  assert.match(c.elements['benefits-status'].textContent, /No reminder was scheduled or delivered/);
  assert.match(c.elements['benefits-previews'].textContent, /normal spending/);
  assert.deepEqual(Object.keys(JSON.parse(c.calls.findLast(call => call.options.body).options.body)).sort(),
   ['daysBeforeExpiry', 'enabled', 'includeUnverified', 'minRemainingValueCents', 'monthEndLeadDays']);
  c.elements['benefits-enabled'].checked = false;
  await c.elements['benefits-preview-form'].onsubmit({preventDefault() {}});
+ assert.equal(c.elements['benefits-content'].textContent, dashboard);
  assert.match(c.elements['benefits-previews'].textContent, /No reminders match/);
  c.elements['benefits-daysBeforeExpiry'].value = '';
  await c.ui.preview();
  assert.match(c.elements['benefits-status'].textContent, /Invalid reminder settings/);
  assert.equal(c.elements['benefits-previews'].textContent, '');
+ assert.equal(c.elements['benefits-content'].textContent, '');
 });
 
 test('disabled and failed sources are explicit, retry recovers, and no prior data survives failures', async () => {
@@ -173,6 +178,169 @@ test('late refresh cannot replace newer data, and visibility refresh clears stal
  c.document.dispatchEvent(new Event('visibilitychange'));
  await c.settle();
  assert.equal(c.elements['benefits-dashboard'].textContent, '');
+});
+
+test('superseded authentication responses cannot lock a successful newer refresh', async () => {
+ for (const response of [
+  Response.json({error: 'expired'}, {status: 401}),
+  Response.json({error: 'denied'}, {status: 403}),
+  new Response(null, {status: 302}),
+  {type: 'opaqueredirect'},
+  {redirected: true},
+  new Response('login', {headers: {'content-type': 'text/html'}})
+ ]) {
+  const c = await client();
+  const delayed = Promise.withResolvers(), started = Promise.withResolvers();
+  let first = true;
+  c.intercept(path => {
+   if (path === '/api/benefits' && first) {
+    first = false;
+    started.resolve();
+    return delayed.promise;
+   }
+  });
+  const older = c.ui.refresh();
+  await started.promise;
+  await c.ui.refresh();
+  const requests = c.calls.length;
+  delayed.resolve(response);
+  await older;
+  assert.equal(c.events.some(event => event.type === 'hub-session-locked'), false);
+  assert.equal(c.elements['benefits-dashboard'].hidden, false);
+  assert.match(c.elements['benefits-content'].textContent, /Verified remaining: \$15.00/);
+  assert.equal(c.calls.length, requests);
+ }
+});
+
+test('superseded body cancellation cannot lock newer data, even when cancellation rejects', async () => {
+ for (const rejects of [false, true]) {
+  const c = await client();
+  const cancelled = Promise.withResolvers(), started = Promise.withResolvers();
+  let first = true;
+  c.intercept(path => {
+   if (path === '/api/benefits' && first) {
+    first = false;
+    return {status: 401, body: {cancel() { started.resolve(); return cancelled.promise; }}};
+   }
+  });
+  const older = c.ui.refresh();
+  await started.promise;
+  await c.ui.refresh();
+  if (rejects) cancelled.reject(Error('Cancellation unavailable'));
+  else cancelled.resolve();
+  await older;
+  assert.equal(c.events.some(event => event.type === 'hub-session-locked'), false);
+  assert.match(c.elements['benefits-content'].textContent, /Verified remaining: \$15.00/);
+  await c.ui.preview();
+  assert.match(c.elements['benefits-previews'].textContent, /normal spending/);
+ }
+ const c = await client();
+ c.intercept(() => ({status: 403, body: {cancel: async () => { throw Error('Cancellation unavailable'); }}}));
+ await c.ui.refresh();
+ assert.equal(c.elements['benefits-dashboard'].hidden, true);
+ assert.equal(c.elements['benefits-dashboard'].textContent, '');
+ assert.equal(c.events.filter(event => event.type === 'hub-session-locked').length, 1);
+});
+
+test('superseded JSON parsing cannot change identity, render values, or issue identity rechecks', async () => {
+ for (const [path, data] of [
+  ['/api/me', {...OWNER, id: 'superseded-owner'}],
+  ['/api/me', {...OWNER, role: 'parent'}],
+  ['/api/benefits', {}]
+ ]) {
+  const c = await client();
+  const parsed = Promise.withResolvers(), started = Promise.withResolvers();
+  let first = true;
+  c.intercept(requestPath => {
+   if (requestPath === path && first) {
+    first = false;
+    return {ok: true, status: 200, headers: new Headers({'content-type': 'application/json'}),
+     json() { started.resolve(); return parsed.promise; }};
+   }
+  });
+  const older = c.ui.refresh();
+  await started.promise;
+  await c.ui.refresh();
+  const requests = c.calls.length;
+  parsed.resolve(data);
+  await older;
+  assert.equal(c.calls.length, requests);
+  assert.equal(c.events.some(event => event.type === 'hub-session-locked'), false);
+  assert.equal(c.elements['benefits-dashboard'].hidden, false);
+  assert.match(c.elements['benefits-content'].textContent, /Verified remaining: \$15.00/);
+  await c.ui.refresh();
+  assert.equal(c.events.some(event => event.type === 'hub-session-locked'), false);
+ }
+});
+
+test('identity continuations check revision after JSON returns and before identity side effects', async () => {
+ const c = await client();
+ let first = true, newer;
+ c.intercept(path => {
+  if (path === '/api/me' && first) {
+   first = false;
+   return {ok: true, status: 200, headers: new Headers({'content-type': 'application/json'}),
+    json: () => Promise.resolve({...OWNER, id: 'superseded-owner'}).then(data => {
+     queueMicrotask(() => queueMicrotask(() => { newer = c.ui.refresh(); }));
+     return data;
+    })};
+  }
+ });
+ await c.ui.refresh();
+ await newer;
+ assert.equal(c.events.some(event => event.type === 'hub-session-locked'), false);
+ assert.equal(c.elements['benefits-dashboard'].hidden, false);
+ assert.match(c.elements['benefits-content'].textContent, /Verified remaining: \$15.00/);
+});
+
+test('hidden startup and manual actions make no requests until the document becomes visible', async () => {
+ const c = await client({visibilityState: 'hidden'});
+ await c.ui.refresh();
+ await c.ui.preview();
+ await c.elements['benefits-test-advanced'].click();
+ await c.elements['benefits-preview-form'].onsubmit({preventDefault() {}});
+ assert.equal(c.calls.length, 0);
+ assert.equal(c.elements['benefits-dashboard'].hidden, true);
+ assert.equal(c.elements['benefits-content'].textContent, '');
+ assert.equal(c.elements['benefits-previews'].textContent, '');
+ c.document.visibilityState = 'visible';
+ c.document.dispatchEvent(new Event('visibilitychange'));
+ await c.settle();
+ assert.match(c.elements['benefits-content'].textContent, /Verified remaining: \$15.00/);
+});
+
+test('preview keeps balances while pending but errors, identity changes, and backgrounding clear them', async () => {
+ for (const outcome of ['failure', 'identity', 'background']) {
+  const c = await client();
+  await c.ui.preview();
+  const dashboard = c.elements['benefits-content'].textContent;
+  const response = Promise.withResolvers(), started = Promise.withResolvers();
+  c.intercept(path => {
+   if (path === '/api/benefits/preview') { started.resolve(); return response.promise; }
+  });
+  const pending = c.ui.preview();
+  await started.promise;
+  assert.equal(c.elements['benefits-content'].textContent, dashboard);
+  assert.equal(c.elements['benefits-previews'].textContent, '');
+  if (outcome === 'identity') c.user({...OWNER, id: 'other-owner'});
+  if (outcome === 'background') {
+   c.document.visibilityState = 'hidden';
+   c.document.dispatchEvent(new Event('visibilitychange'));
+   assert.equal(c.elements['benefits-content'].textContent, '');
+   assert.equal(c.elements['benefits-previews'].textContent, '');
+  }
+  response.resolve(outcome === 'failure'
+   ? Response.json({error: 'Preview unavailable'}, {status: 503})
+   : Response.json({previewOnly: true, deliveryEnabled: false, reminders: [{message: 'STALE_PREVIEW'}]}));
+  await pending;
+  assert.equal(c.elements['benefits-content'].textContent, '');
+  assert.equal(c.elements['benefits-previews'].textContent, '');
+  if (outcome === 'failure') assert.match(c.elements['benefits-status'].textContent, /Preview unavailable/);
+  if (outcome === 'identity') {
+   assert.equal(c.elements['benefits-dashboard'].hidden, true);
+   assert.equal(c.events.filter(event => event.type === 'hub-session-locked').length, 1);
+  }
+ }
 });
 
 test('empty and uncertain portfolios retain explicit labels and manual-only previews', async () => {

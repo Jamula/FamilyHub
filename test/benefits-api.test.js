@@ -55,6 +55,33 @@ test('trusted snapshot produces deduplicated owner-only values and preview witho
  assert.deepEqual(calls.map(call => call.scope), [{ownerId: OWNER.id}, {ownerId: OWNER.id}]);
 });
 
+test('month-end preview includes exclusive midnight expiry without widening next-month eligibility', async t => {
+ for (const {name, expiresAt, settings = {}, trigger} of [
+  {name: 'last current-month millisecond', expiresAt: '2026-03-31T23:59:59.999Z', trigger: 'month_end'},
+  {name: 'exclusive month-end midnight', expiresAt: '2026-04-01T00:00:00.000Z', trigger: 'month_end'},
+  {name: 'one millisecond into next month', expiresAt: '2026-04-01T00:00:00.001Z'},
+  {name: 'later next-month expiry', expiresAt: '2026-04-02T00:00:00.000Z'},
+  {name: 'next-month expiry inside expiry lead', expiresAt: '2026-04-01T00:00:00.001Z',
+   settings: {daysBeforeExpiry: 5}, trigger: 'expiry_window'},
+  {name: 'exclusive midnight outside month-end lead', expiresAt: '2026-04-01T00:00:00.000Z',
+   settings: {monthEndLeadDays: 1}}
+ ]) await t.test(name, async () => {
+  const data = snapshot();
+  data.benefits = [{...data.benefits[0], expiresAt}];
+  const route = handler({loadSnapshot: async () => data});
+  const response = await route(request('/preview', {daysBeforeExpiry: 1, monthEndLeadDays: 5, ...settings}), OWNER);
+  assert.equal(response.status, 200);
+  const preview = await response.json();
+  assert.equal(preview.generatedAt, new Date(NOW).toISOString());
+  assert.equal(preview.previewOnly, true);
+  assert.equal(preview.deliveryEnabled, false);
+  assert.deepEqual(preview.reminders.map(reminder => ({
+   expiresAt: reminder.expiresAt, trigger: reminder.trigger, remainingValueCents: reminder.remainingValueCents
+  })), trigger ? [{expiresAt, trigger, remainingValueCents: 1500}] : []);
+  assert.deepEqual(preview.skipped.map(item => item.reason), trigger ? [] : ['outside_reminder_window']);
+ });
+});
+
 test('forged data, invalid settings, methods, origin, and oversized bodies fail before loading', async () => {
  let calls = 0;
  const route = handler({loadSnapshot: async () => { calls++; return snapshot(); }});

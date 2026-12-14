@@ -54,6 +54,8 @@ function startBenefitsDashboard() {
   el('p', 'Previews are not scheduled or delivered. Settings are not saved. Check the provider directly for manual confirmation; confirmations and provider writes are not available here.'));
  let identity, locked = false, revision = 0;
  const alive = () => !locked && panel.isConnected;
+ const current = version => alive() && version === revision && document.visibilityState === 'visible';
+ function checkCurrent(version) { if (!current(version)) throw Error('Verify your sign-in.'); }
  function clearPrivate() { content.replaceChildren(); previews.replaceChildren(); }
  function lock() {
   if (locked) return;
@@ -61,41 +63,44 @@ function startBenefitsDashboard() {
   ++revision;
   identity = undefined;
   panel.hidden = true;
+  clearPrivate();
   panel.replaceChildren();
   document.dispatchEvent(new Event('hub-session-locked'));
  }
- async function json(path, body) {
+ async function json(path, body, version) {
+  checkCurrent(version);
   const response = await fetch(path, {
    method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin',
    cache: 'no-store', redirect: 'manual',
    headers: body === undefined ? {} : {'content-type': 'application/json'},
    body: body === undefined ? undefined : JSON.stringify(body)
   });
-  if (!alive()) throw Error('Verify your sign-in.');
+  checkCurrent(version);
   if (response.type === 'opaqueredirect' || response.redirected || response.status === 401 ||
       response.status === 403 || response.status >= 300 && response.status < 400 ||
       !response.headers.get('content-type')?.includes('application/json')) {
-   await response.body?.cancel();
-   lock();
+   try { await response.body?.cancel(); }
+   finally { if (current(version)) lock(); }
    throw Error('Verify your sign-in.');
   }
   const data = await response.json();
-  if (!alive()) throw Error('Verify your sign-in.');
+  checkCurrent(version);
   if (!response.ok) throw Error(data.error || 'Benefits unavailable. Check the provider directly.');
   return data;
  }
- async function verifyIdentity() {
-  const current = await json('/api/me');
-  if (identity && (current.id !== identity.id || current.role !== identity.role)) {
+ async function verifyIdentity(version) {
+  const user = await json('/api/me', undefined, version);
+  checkCurrent(version);
+  if (identity && (user.id !== identity.id || user.role !== identity.role)) {
    lock();
    throw Error('Your sign-in changed.');
   }
-  if (current.role !== 'owner') {
+  if (user.role !== 'owner') {
    panel.hidden = true;
    clearPrivate();
    return false;
   }
-  identity = {id: current.id, role: current.role};
+  identity = {id: user.id, role: user.role};
   panel.hidden = false;
   return true;
  }
@@ -141,19 +146,20 @@ function startBenefitsDashboard() {
   content.append(sources);
  }
  async function run(preview = false) {
-  if (!alive()) return;
+  if (!alive() || document.visibilityState !== 'visible') return;
   const version = ++revision;
-  clearPrivate();
+  if (preview) previews.replaceChildren();
+  else clearPrivate();
   status.textContent = 'Loading owner benefits...';
   try {
-   if (!await verifyIdentity() || version !== revision) return;
+   if (!await verifyIdentity(version) || !current(version)) return;
    let config;
    if (preview) {
     config = Object.fromEntries(Object.entries(fields).map(([key, node]) =>
      [key, node.type === 'checkbox' ? node.checked : node.value.trim() === '' ? null : Number(node.value)]));
    }
-   const data = await json(preview ? '/api/benefits/preview' : '/api/benefits', config);
-   if (!await verifyIdentity() || version !== revision) return;
+   const data = await json(preview ? '/api/benefits/preview' : '/api/benefits', config, version);
+   if (!await verifyIdentity(version) || !current(version)) return;
    if (preview) {
     if (data.previewOnly !== true || data.deliveryEnabled !== false) throw Error('Reminder preview was not confirmed. Nothing was scheduled.');
     previews.replaceChildren();
@@ -165,13 +171,13 @@ function startBenefitsDashboard() {
     status.textContent = 'Snapshot as of ' + data.generatedAt + '. No changes were made.';
    }
   } catch (error) {
-   if (alive() && version === revision) { clearPrivate(); status.textContent = error.message; }
+   if (current(version)) { clearPrivate(); status.textContent = error.message; }
   }
  }
  refresh.onclick = () => run();
  form.onsubmit = event => { event.preventDefault(); return run(true); };
  document.addEventListener('hub-session-locked', () => {
-  if (!locked) { locked = true; ++revision; identity = undefined; panel.hidden = true; panel.replaceChildren(); }
+  if (!locked) { locked = true; ++revision; identity = undefined; panel.hidden = true; clearPrivate(); panel.replaceChildren(); }
  });
  document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') { ++revision; clearPrivate(); return; }
@@ -183,4 +189,4 @@ function startBenefitsDashboard() {
  run();
  return {refresh: () => run(), preview: () => run(true)};
 }
-const benefitsDashboardUI = startBenefitsDashboard();
+startBenefitsDashboard();

@@ -1511,7 +1511,8 @@ export function createBenefitsDashboard(options = {}) {
    return { ok: true, enabled: false, reminders: [], skipped: [] };
   }
   const nowDate = new Date(nowMs);
-  const monthEndMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth() + 1, 0, 23, 59, 59, 999);
+  const nextMonthStartMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth() + 1, 1);
+  const monthEndMs = nextMonthStartMs - 1;
   const msToMonthEnd = monthEndMs - nowMs;
   const inMonthEndWindow = msToMonthEnd >= 0 && msToMonthEnd <= cfg.monthEndLeadDays * DAY_MS;
 
@@ -1538,7 +1539,8 @@ export function createBenefitsDashboard(options = {}) {
     continue;
    }
    const inExpiryWindow = msRemaining <= cfg.daysBeforeExpiry * DAY_MS;
-   const expiresThisMonth = expiresAtMs <= monthEndMs;
+   // Monthly benefits may encode month end as an exclusive next-month midnight.
+   const expiresThisMonth = expiresAtMs <= nextMonthStartMs;
    const trigger = inExpiryWindow ? 'expiry_window' : (inMonthEndWindow && expiresThisMonth ? 'month_end' : null);
    if (!trigger) {
     skipped.push({ dedupeKey: benefit.dedupeKey, reason: 'outside_reminder_window' });

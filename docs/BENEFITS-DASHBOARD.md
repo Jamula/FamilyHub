@@ -11,6 +11,7 @@ The Worker now mounts a **default-off read-only API adapter**, `src/benefits/api
 - `createBenefitsAPI({enabled, loadSnapshot, now})` accepts a trusted server-side loader for local tests and future reviewed integration. Missing, failed, or malformed loaders report unavailable rather than an empty verified portfolio. Setting `BENEFITS_DASHBOARD_ENABLED` alone is **not** sufficient for live use: the Worker deliberately has no loader.
 - `public/benefits.js` renders financial values and source evidence as text, separates verified, likely, unverified nominal, and expired values, and explains excluded offers. It verifies identity before and after financial reads, discards superseded refreshes, clears data on backgrounding/errors/sign-in changes, and shares the Hub's session-lock boundary.
 - Reminder settings are page-local: enabled, expiry lead days (1-31, default 5), UTC month-end lead days (1-31, default 5), minimum remaining cents (default 100), and inclusion of unverified manual-check previews (default false). Nothing is saved in browser storage. Previews never schedule or deliver reminders.
+- Month-end previews include benefits whose exclusive expiry is exactly next-month midnight, not later next-month instants outside the expiry lead window. Successful previews preserve the displayed balances and evidence; errors, sign-in changes, and backgrounding still clear private content. Hidden startup/manual runs perform no reads, and obsolete responses cannot lock or overwrite newer sessions.
 - Manual guidance directs the owner to check the provider directly. This increment does **not** implement persisted manual confirmations, provider synchronization, or real reminder delivery; it does not by itself complete #112.
 
 ### Synthetic local verification
@@ -26,17 +27,17 @@ The preview prints a random loopback URL. It serves only synthetic fixtures and 
 
 Run `npm run ci -- --coverage` before proposing merge and report actual line/branch coverage and deficits against the contributor standard. Local synthetic verification does not establish live provider or deployed behavior.
 
-### Validation record for the read-only increment
+### Validation record for the read-only increment and review fixes
 
-The implementation working tree was exercised with pinned Node `26.12.1`: 30 focused API/client/domain/harness tests passed, the synthetic browser dashboard and preview were inspected, and the asset-generation/Worker dry-run build passed. The generated fallback was also verified to serve `/benefits.js`; generated asset/version files were then restored to their committed placeholders.
+After merging the latest base and addressing the six review comments, pinned Node `26.12.1` passed 43 focused API/client/domain/harness tests. A further 48 routing, identity, permission, client, and runtime tests passed for the merged integration. The synthetic browser dashboard and preview were inspected during the initial increment, and the final asset-generation/Worker dry-run build passed. The generated fallback was verified to retain `/benefits.js`, `/parking.js`, and `/parking.html`; generated asset/version files were then restored to their committed placeholders.
 
 | Measured component | Line coverage | Branch coverage |
 |---|---:|---:|
 | Read-only API | 100.00% | 100.00% |
-| Benefits browser client | 100.00% | 93.58% |
+| Benefits browser client | 100.00% | 95.73% |
 | Existing dashboard domain | 98.84% | 96.31% |
 
-The full coverage command reported 616 tests, 573 passing, 41 failing, and 2 skipped; it is **not green**. Failures are outside the benefits increment: deployment subprocesses cannot spawn `npm` on Windows, unchanged feedback-client tests execute module imports as VM scripts, and other existing filesystem/concurrency/payment tests fail. The full observed report was 98.24% lines and 92.42% branches, but unexecuted files and unnamed VM/subprocess sources are not all represented; this is not proof of complete repository-wide source coverage.
+The post-merge full coverage command reported 797 tests, 754 passing, 41 failing, and 2 skipped; it is **not green**. Failures are outside the benefits increment: deployment subprocesses cannot spawn `npm` on Windows, unchanged feedback-client tests execute module imports as VM scripts, and other existing filesystem/concurrency tests fail. The full observed report was 98.36% lines and 92.95% branches, but unexecuted files and unnamed VM/subprocess sources are not all represented; this is not proof of complete repository-wide source coverage. The portable harness path is now resolved from its module URL; it was exercised locally on Windows, not on Ubuntu in this session.
 
 `npm run ci -- --coverage` itself stops at its existing `spawnSync npm ENOENT` boundary. Its syntax/configuration phase completed, and coverage/build stages were run directly rather than claiming CI passed. On this Windows ARM64 host, missing x64 optional build binaries were restored with `npm ci --cpu=x64 --no-audit --no-fund`, and the successful dry run used the installed x64 `ESBUILD_BINARY_PATH`. Install-script approval controls were not changed. Full CI/current-head review remain prerequisites before merge; no live provider or production behavior was verified.
 
