@@ -33,6 +33,8 @@ Run `npm run ci -- --coverage` before proposing merge and report actual line/bra
 
 After merging the updated base and addressing both review batches, pinned Node `26.12.1` passed 72 focused API/client/domain/harness/capture/telemetry tests. A further 76 Uber, routing, identity, permission, client, and runtime tests passed for the merged integration. The final synthetic browser check verified that previewing and editing settings retain balances, edits clear obsolete previews, and the financial panel carries its capture-exclusion marker. The final asset-generation/Worker dry-run build passed. The generated fallback was verified to retain `/benefits.js`, `/parking.js`, and `/parking.html`; generated asset/version files were then restored to their committed placeholders.
 
+After incorporating the subsequent main-branch documentation and canonical factory-repository fixes, the combined benefits and changed factory regression selection passed all 165 tests. These local results do not replace required checks or independent review of the final PR head.
+
 | Measured component | Line coverage | Branch coverage |
 |---|---:|---:|
 | Read-only API | 100.00% | 100.00% |
