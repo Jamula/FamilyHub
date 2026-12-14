@@ -45,6 +45,11 @@ at or before that credit. Rejected overclaims cannot consume the grant cap and
 hide later valid credits. An unsupported credit remains unverified. Historical redeemed
 and forfeited promo value survives freshness expiry and an unknown manual remainder,
 while uncertain remaining balances become unknown.
+Manual promotion confirmations retain previously known forfeiture when the
+remaining balance becomes unknown. A later explicit correction can replace that
+amount; an uncertain observation cannot claim redeemed value that exceeds the
+grant after known forfeiture. Tracker drift uses the latest tracker observation,
+and warns only when it still says unused at or after the redemption observation.
 For DoorDash, a smaller discounted order consumes
 one unit and forfeits its unused cap: a $6.50 redemption of a $10 unit records
 $6.50 redeemed and $3.50 forfeited, not $10 redeemed. Manual promo confirmations
@@ -215,6 +220,9 @@ Hiding clears errors and private inputs while restoring non-sensitive HTML form
 defaults; locked pages ignore subsequent visibility events. Repeated confirmation
 controls include the benefit title and card label in their accessible names
 without changing visible labels or moving keyboard focus.
+Amount-dependent confirmation actions reject a blank redeemed input rather than
+coercing it to zero; an explicitly entered zero remains valid. A full non-promo
+redemption uses the known grant value without requiring the partial-amount input.
 Private notice planning also runs after a shared scheduling failure, while preserving
 the original shared-job error rather than silently swallowing it.
 
@@ -336,6 +344,22 @@ benefits, parking, push, reminder-delivery and reliability selection passed
 component target. The dry-run build passed. Canonical pinned `npm run ci`
 passed syntax but again failed to launch tests with `spawnSync npm ENOENT`;
 the full local CI suite did not pass.
+
+Three newly surfaced comments were also reproduced and corrected: blank
+redemption input, lost manual forfeiture after an uncertain observation, and
+tracker drift based on superseded or pre-redemption observations. The focused
+client/composition/API selection passed **47 tests** after all three new
+regressions failed before their fixes.
+
+The final combined selection recorded **328 passed, zero failed assertions and
+one cancelled workerd test**, not a passing full suite. The local workerd fixture
+hit its unchanged 60-second limit in the combined run and isolated retries; a
+synthetic request probe reached no fixture HTTP request before timing out.
+No timeout or assertion was weakened. Executed selected source measured
+**99.00% lines, 94.11% branches and 97.60% functions**; cancellation limits this
+evidence. Final canonical CI passed syntax and again failed at the bare-npm
+launcher before tests. The final dry-run build passed. Current-head required CI and independent review remain
+mandatory before merge.
 
 No live provider discovery, credentials, subscription, deployment, remote
 migration or additional spending is authorized by this implementation.

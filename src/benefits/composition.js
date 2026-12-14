@@ -158,7 +158,10 @@ export function applyConfirmation(state, raw, nowMs) {
  const key = benefitKey(benefit);
  const previous = state.confirmations.find(c => c.key === key);
  if (previous && previous.observedAt > observedAt) throw new BenefitsError('stale_confirmation', 409);
- return {...state, confirmations: [...state.confirmations.filter(c => c.key !== key), {key, status: raw.status, redeemedCents, remainingCents, observedAt}]};
+ const unutilizedValueCents = remainingCents !== null ? benefit.totalValueCents - redeemedCents - remainingCents
+  : previous?.unutilizedValueCents ?? (previous?.remainingCents != null ? benefit.totalValueCents - previous.redeemedCents - previous.remainingCents : 0);
+ if (unutilizedValueCents > benefit.totalValueCents - redeemedCents) throw new BenefitsError('conflicting_confirmation');
+ return {...state, confirmations: [...state.confirmations.filter(c => c.key !== key), {key, status: raw.status, redeemedCents, remainingCents, unutilizedValueCents, observedAt}]};
 }
 
 export async function composeBenefits(state, actor, nowMs = Date.now()) {
@@ -254,15 +257,19 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
    redeemed = Math.min(b.totalValueCents, redeemed);
    if (redeemed >= b.totalValueCents && b.totalValueCents > 0) { status = 'verified_redeemed'; remaining = 0; reason = 'Owner-attested redemption evidence'; }
   }
-  const unusedTracker = evidence.filter(e => e.kind === 'tracker_unused' && nowMs - Date.parse(e.occurredAt) <= DAY && !evidence.some(other => other.kind === 'tracker_redeemed' && other.occurredAt >= e.occurredAt)).at(-1);
+  const latestTracker = evidence.filter(e => e.kind.startsWith('tracker_')).sort((a, b) => a.occurredAt.localeCompare(b.occurredAt) || Number(a.kind === 'tracker_redeemed') - Number(b.kind === 'tracker_redeemed')).at(-1);
+  const unusedTracker = latestTracker?.kind === 'tracker_unused' && nowMs - Date.parse(latestTracker.occurredAt) <= DAY ? latestTracker : null;
   if (status === 'unverified' && unusedTracker && !evidence.some(e => !e.kind.startsWith('tracker_'))) {
    status = 'likely_unused'; remaining = b.totalValueCents; reason = 'Owner-imported tracker suggests unused; not independently verified';
   }
   const confirmation = state.confirmations.find(c => c.key === key);
   const newestActivity = Math.max(0, ...evidence.filter(e => !e.kind.startsWith('tracker_')).map(e => Date.parse(e.occurredAt)));
+  let redemptionObservedAt = Math.max(0, ...evidence.filter(e => ['posted_credit', 'wallet_redemption', 'promo_redemption'].includes(e.kind)).map(e => Date.parse(e.occurredAt)));
   if (confirmation && Date.parse(confirmation.observedAt) >= newestActivity) {
    redeemed = confirmation.redeemedCents;
+   redemptionObservedAt = Date.parse(confirmation.observedAt);
    if (confirmation.remainingCents !== null) unutilizedValueCents = b.totalValueCents - redeemed - confirmation.remainingCents;
+   else unutilizedValueCents = Math.max(unutilizedValueCents, confirmation.unutilizedValueCents ?? 0);
    if (confirmation.status === 'verified_redeemed' || nowMs - Date.parse(confirmation.observedAt) <= DAY) {
     status = confirmation.status;
     remaining = confirmation.remainingCents;
@@ -281,7 +288,7 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
    pendingValueCents: pending, unutilizedValueCents, confidence: status.startsWith('verified_') ? 'high' : status === 'likely_unused' ? 'medium' : 'none', statusReason: reason,
    relevance, expired: b.expiresAt !== null && Date.parse(b.expiresAt) <= nowMs, informational: b.entitlementType === 'wallet_cash',
    sourceFreshness: {state: sourceState, observedAt}, evidence: evidence.map(e => ({...e, source: 'owner_attested_import'})),
-   syncDrift: status === 'verified_redeemed' && evidence.some(e => e.kind === 'tracker_unused'),
+   syncDrift: status === 'verified_redeemed' && latestTracker?.kind === 'tracker_unused' && Date.parse(latestTracker.occurredAt) >= redemptionObservedAt,
    manualFallbackRequired: status === 'unverified', writeCapability: 'manual_only'
   });
  }

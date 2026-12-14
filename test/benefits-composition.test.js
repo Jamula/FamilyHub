@@ -35,6 +35,40 @@ test('manual confirmations are period-bound, conservative when stale, and distin
  }
  await assert.rejects(composeBenefits(s, {id: 'child', role: 'child'}, NOW), /owner_required/);
 });
+test('unknown manual promo observations retain historical forfeiture across persistence and explicit corrections', async () => {
+ const promo = benefit({provider: 'doordash', merchant: 'doordash', category: 'restaurant', entitlementType: 'promo_credit', totalValueCents: 2000, perOrderCapCents: 1000, maxRedemptions: 2});
+ const observation = {benefitId: promo.id, status: 'verified_unused', redeemedCents: 650, remainingCents: 1000, observedAt: new Date(NOW).toISOString()};
+ let s = applyConfirmation(state([promo]), observation, NOW);
+ assert.equal((await composeBenefits(s, OWNER, NOW)).items[0].unutilizedValueCents, 350);
+ delete s.confirmations[0].unutilizedValueCents;
+ s = applyConfirmation(JSON.parse(JSON.stringify(s)), {...observation, status: 'unverified'}, NOW);
+ s = applyConfirmation(JSON.parse(JSON.stringify(s)), {...observation, status: 'unverified', observedAt: new Date(NOW + 100).toISOString()}, NOW + 100);
+ const item = (await composeBenefits(s, OWNER, NOW + 86400101)).items[0];
+ assert.equal(item.remainingValueCents, null); assert.equal(item.redeemedValueCents, 650); assert.equal(item.unutilizedValueCents, 350);
+ assert.throws(() => applyConfirmation(s, {...observation, status: 'unverified', redeemedCents: 2000, observedAt: new Date(NOW + 100).toISOString()}, NOW + 100), /conflicting_confirmation/);
+ s = applyConfirmation(s, {...observation, redeemedCents: 1000, observedAt: new Date(NOW + 100).toISOString()}, NOW + 100);
+ assert.equal((await composeBenefits(s, OWNER, NOW + 100)).items[0].unutilizedValueCents, 0);
+});
+test('tracker drift uses the latest tracker observation at or after the redemption observation', async () => {
+ const HOUR = 3600000;
+ for (const [trackers, drift] of [
+  [[['tracker_unused', -5]], false],
+  [[['tracker_unused', -3], ['tracker_redeemed', -2]], false],
+  [[['tracker_unused', -1], ['tracker_redeemed', -2]], true],
+  [[['tracker_unused', -1], ['tracker_redeemed', -1]], false]
+ ]) {
+  const entries = [evidence('posted_charge', 1500, {occurredAt: new Date(NOW - 4 * HOUR).toISOString()}), evidence('posted_credit', 1500, {occurredAt: new Date(NOW - 4 * HOUR).toISOString()}),
+   ...trackers.map(([kind, offset], index) => evidence(kind, 0, {referenceId: `tracker-${index}`, occurredAt: new Date(NOW + offset * HOUR).toISOString()}))];
+  const item = (await composeBenefits(state(undefined, entries), OWNER, NOW)).items[0];
+  assert.equal(item.status, 'verified_redeemed'); assert.equal(item.syncDrift, drift);
+ }
+ for (const [offset, drift] of [[-1, false], [0, true]]) {
+  const s = applyConfirmation(state(undefined, [evidence('tracker_unused', 0, {occurredAt: new Date(NOW + offset * HOUR).toISOString()})]), {benefitId: 'ben-one', status: 'verified_redeemed', redeemedCents: 1500, observedAt: new Date(NOW).toISOString()}, NOW);
+  assert.equal((await composeBenefits(s, OWNER, NOW)).items[0].syncDrift, drift);
+ }
+ const trackerOnly = state(undefined, [evidence('tracker_unused', 0, {occurredAt: new Date(NOW - HOUR).toISOString()}), evidence('tracker_redeemed', 0, {occurredAt: new Date(NOW - 2 * HOUR).toISOString()})]);
+ assert.equal((await composeBenefits(trackerOnly, OWNER, NOW)).items[0].status, 'likely_unused');
+});
 test('account aliases collapse duplicate sightings but preserve currency, card and promotion entitlements', async () => {
  const one = benefit();
  const s = state([one, {...one, id: 'ben-copy', accountIdentity: 'acct-old'}, {...one, id: 'ben-cad', currency: 'CAD'}, {...one, id: 'ben-other-card', accountIdentity: 'acct-two'}, {...one, id: 'ben-other-promo', promotionTermsKey: 'another-promo'}]);
