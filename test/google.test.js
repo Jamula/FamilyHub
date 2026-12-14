@@ -168,6 +168,7 @@ for(const scenario of sourceDenials.filter(s=>s.id!=='changed-version')){
  test('import rejects invalid source metadata before downloading: '+scenario.id,async t=>{
   const f=await recordFixture(t);f.state.metadata=()=>scenario.response?.()||({...f.file,...scenario.patch});if(scenario.parent)f.state.parent=scenario.parent;
   assert.notEqual((await f.import()).status,200);assert.equal(f.state.downloaded,false);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,0);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_record_generations').get().n,0);
  });
 }
 for(const scenario of [...sourceDenials.filter(s=>!['changed-version'].includes(s.id)),{id:'changed-version',patch:{modifiedTime:'synthetic-version-2'}},{id:'ancestor-moved',patch:{parents:['synthetic-parent']},parent:downloaded=>({parents:downloaded?['synthetic-outside-root']:[approvedRoot]})}]){
@@ -231,6 +232,7 @@ test('owner can list metadata and delete only the Hub copy with Google disabled'
 });
 test('disconnected owners can list and delete retained Hub copies without Google calls',async t=>{
  const f=await recordFixture(t);await f.seed();f.sql.exec('DELETE FROM google_connections');
+ assert.equal((await f.import()).status,502);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_record_generations').get().n,0);
  const list=await googleAPI(new Request('https://hub.test/api/google/records'),f.env,recordOwner);
  assert.equal(list.status,200);assert.deepEqual((await list.json()).map(row=>row.id),['selected-record']);
  assert.equal((await f.delete('selected-record')).status,200);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,0);assert.equal(f.network.length,0);

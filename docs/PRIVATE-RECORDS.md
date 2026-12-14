@@ -23,6 +23,8 @@ delete or ask about them. Another adult does not inherit this access.
   another import's work. A newly confirmed import after deletion is allowed.
   Minimal owner/source generation counters remain after deletion, without
   titles, document ciphertext, questions or answers, to prevent stale writes.
+  Imports only read these counters (absence means generation zero); rejected or
+  disconnected imports do not retain new owner/source identifiers.
 - Reads and private AI questions recheck current Google access, ancestry,
   restrictions and source modification time before decrypting. Changed sources
   require a new confirmed import. Google being disabled or disconnected blocks
@@ -100,6 +102,42 @@ isolation. Providers are mocked and storage is local/in-memory.
 Passing tests or CI do not close [issue #8](https://github.com/Jamula/FamilyHub/issues/8).
 Merged code, deployed source verification and real owner acceptance must be
 reported separately.
+
+## Required rollout and rollback ordering
+
+This is a proposed owner-run procedure, not authorization or evidence that it
+has been performed. **Do not merge into the deployment-triggering branch until
+the owner has approved this concrete rollout and completed the pre-merge gates.**
+Preserve the existing manual review and deployment validation gates.
+
+1. On the existing deployed revision, use a separately authorized configuration
+   change to disable Google imports (`GOOGLE_ENABLED=false`). Preserve source
+   permissions, credentials and Access policies.
+2. Before deploying the new deletion endpoint, retire/drain all prior Worker
+   versions and in-flight imports using verified platform controls. A request
+   already running on old code does not observe the new flag or generation
+   guard and can still write after deletion. If absence of old writers cannot
+   be established, leave the PR unmerged and the rollout blocked; do not infer
+   safety from a local test, elapsed delay or a successful build.
+3. After the drain, separately authorize applying the reviewed additive
+   `0011_private_record_generations.sql` migration. Verify schema metadata,
+   including its deletion trigger, before the merge-triggered deployment.
+4. Only then merge/deploy the independently approved head with Google still
+   disabled. Verify the deployed version, schema and explicitly authorized
+   harmless synthetic cleanup behavior before separately authorizing Google
+   reactivation and the live acceptance checklist below.
+
+For rollback, disable new imports first and drain all in-flight import/deletion
+requests before switching versions. Retain the additive table/trigger and its
+counters; do not drop them as an incidental rollback. Do not mix a generation-
+aware deletion endpoint with old unfenced import writers. Re-enabling imports on
+any rollback target requires an explicit owner decision after version/drain
+verification. No live rollback, configuration or migration action is authorized
+here.
+
+Synthetic regressions cover generation ordering and atomic deletion, not control
+or drainage of an actual old Worker fleet. That operational ordering remains an
+owner-verified pre-merge gate rather than a simulated claim of live acceptance.
 
 ## Owner-run live acceptance checklist
 
