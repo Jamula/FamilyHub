@@ -72,7 +72,9 @@ export function createSimulationController({store,readSimulationSnapshot,simulat
    return {run:store.get(id)};
   },
   async reconcile(id){
-   let run=store.get(id);if(!run||!['uncertain','running','review','cancel_pending'].includes(run.state))return run;
+   // Legacy records need separately reviewed recovery, not normal inspection,
+   // cancellation or terminal transitions that could free their occupied slot.
+   let run=store.get(id);if(!run||run.repository!==factoryPolicy.repository||!['uncertain','running','review','cancel_pending'].includes(run.state))return run;
    if(!adapterReady()){store.requestCancel(id);return store.get(id);}
    // Learn and durably validate provider/PR identity before correlating external
    // work. This also recovers uncertain starts. Lookup failure never releases a lock.
@@ -100,7 +102,8 @@ export function createSimulationController({store,readSimulationSnapshot,simulat
    return store.get(id);
   },
   async cancel(id){
-   const run=store.requestCancel(id);if(!run||run.state!=='cancel_pending'||!adapterReady())return run;
+   let run=store.get(id);if(!run||run.repository!==factoryPolicy.repository)return run;
+   run=store.requestCancel(id);if(!run||run.state!=='cancel_pending'||!adapterReady())return run;
    // An unknown start must first be reconciled by operation ID. No blind retry
    // or repeated cancellation calls; caller may poll reconcile thereafter.
    if(!run.external_id||!store.claimCancellation(id))return run;
