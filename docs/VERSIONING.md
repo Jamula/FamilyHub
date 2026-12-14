@@ -12,7 +12,7 @@ This project adopts the FamilyTree-style pre-MVP Semantic Versioning convention.
 | `vMAJOR.MINOR.PATCH` tag | Approved immutable GitHub release, not automatic deployment |
 
 ## Pre-MVP freeze
-Hold all product metadata at **0.1.0 until the owner accepts the MVP and separately approves the version decision**. Do not bump after a normal PR, milestone completion, CI pass or Cloudflare deployment. The guard `scripts/check-version.mjs` intentionally rejects other versions until updated in a separately approved release PR. The live family and factory acceptance gates are in [#12](https://github.com/cyrusjamula/family-hub/issues/12).
+Hold all product metadata at **0.1.0 until the owner accepts the MVP and separately approves the version decision**. Do not bump after a normal PR, milestone completion, CI pass or Cloudflare deployment. The guard `scripts/check-version.mjs` intentionally rejects other versions until updated in a separately approved release PR. The live family and factory acceptance gates are in [#12](https://github.com/Jamula/FamilyHub/issues/12).
 
 ## Release process
 1. Reconcile accepted features, exceptions, data/privacy controls, current-head reviews and required checks; record exact tested SHA and user acceptance.
