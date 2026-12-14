@@ -27,7 +27,7 @@ async function client(person={name:'Owner',role:'owner',aiEnabled:true},initialI
  let intercept=null,currentPerson=person,messages={family:[{author:'Family',content:'Family current'}],parents:[{author:'Parent',content:'Parents current'}]},approvals={family:[],parents:[]};
  const response=value=>new Response(JSON.stringify(value),{headers:{'content-type':'application/json'}});
  const sandbox={document,window:{location:{reload(){}}},navigator:{},Intl,Date,URL,Option:class extends Element{constructor(text,value){super('option');this.textContent=text;this.value=value;}},setInterval:fn=>{intervals.push(fn);},fetch:async(url,options={})=>{
-  const u=new URL(url,'https://hub.test'),entry={path:u.pathname,room:u.searchParams.get('room'),body:options.body?JSON.parse(options.body):undefined,options};requests.push(entry);
+  const u=new URL(url,'https://hub.test'),entry={path:u.pathname,room:u.searchParams.get('room'),fileId:u.searchParams.get('fileId'),body:options.body?JSON.parse(options.body):undefined,options};requests.push(entry);
   const overridden=await intercept?.(entry)||await initialIntercept?.(entry);if(overridden)return overridden;
   const route=u.pathname.slice(5);return response(route==='me'?currentPerson:route==='google/status'?{configured:false,connected:false}:route==='messages'?messages[entry.room]:route==='approvals'?approvals[entry.room]:[]);
  }};
@@ -142,9 +142,10 @@ function descendants(element){return [element,...element.children.filter(x=>type
 function buttonNamed(c,label){const found=descendants(c.elements['record-results']).find(el=>el.tag==='button'&&(el.textContent===label||el.textContent.startsWith(label+' (source: ')));assert.ok(found,'Missing observable control: '+label);return found;}
 async function changeInput(c,id,value,event='input'){const el=c.elements[id];el.value=value;await (el.events[event]||el['on'+event])?.({target:el});}
 async function privateClient(connected=true){
- let rows=[{id:'record-blue',title:'Synthetic blue project',source_id:'synthetic-blue-source'},{id:'record-green',title:'Synthetic green project',source_id:'synthetic-green-source'}];
+ let rows=[{id:'record-blue',title:'Synthetic blue project',source_id:'synthetic-blue-source',source_modified:'version-1'},{id:'record-green',title:'Synthetic green project',source_id:'synthetic-green-source',source_modified:'green-version-1'}];
  const c=await client(undefined,r=>{
   if(r.path==='/api/google/status')return Response.json({configured:connected,connected});
+  if(r.path==='/api/google/import-generation')return Response.json({fileId:r.fileId,generation:0});
   if(r.path==='/api/google/records')return Response.json(rows);
   if(r.path==='/api/private-ai')return Response.json({answer:'Synthetic private answer',source:{title:'Synthetic blue project',id:'synthetic-source',modified:'version-1'},note:'Owner only'});
   if(r.path==='/api/google/record')return Response.json({content:'Synthetic private record text'});
@@ -155,6 +156,10 @@ async function privateClient(connected=true){
  return c;
 }
 async function prepareQuestion(c){await changeInput(c,'private-record','record-blue','change');await changeInput(c,'private-question','When is the blue project due?');c.elements['private-ai-consent'].checked=true;}
+async function prepareImportConfirmation(c,fileId='synthetic-blue-source'){
+ await changeInput(c,'drive-file',fileId);await changeInput(c,'drive-file',fileId,'change');
+ assert.equal(c.elements['import-consent'].disabled,false);c.elements['import-consent'].checked=true;
+}
 function deletionControls(c,title='Synthetic blue project'){
  const button=buttonNamed(c,'Delete Hub copy: '+title);
  const label=descendants(c.elements['record-results']).find(el=>el.tag==='label'&&el.textContent.includes(title)&&descendants(el).some(child=>child.tag==='input'&&child.type==='checkbox'));
@@ -175,7 +180,7 @@ test('private AI consumes consent on validation failure and requires a fresh che
  await c.elements['private-ask'].onclick();assert.equal(c.elements['private-ai-consent'].checked,false);assert.equal(c.requests.filter(r=>r.path==='/api/private-ai').length,0);
  await changeInput(c,'private-question','When is the blue project due?');await c.elements['private-ask'].onclick();assert.equal(c.requests.filter(r=>r.path==='/api/private-ai').length,0);
  c.elements['private-ai-consent'].checked=true;await c.elements['private-ask'].onclick();
- const requests=c.requests.filter(r=>r.path==='/api/private-ai');assert.equal(requests.length,1);assert.deepEqual(requests[0].body,{recordId:'record-blue',question:'When is the blue project due?',confirmPrivateAI:true});
+ const requests=c.requests.filter(r=>r.path==='/api/private-ai');assert.equal(requests.length,1);assert.deepEqual(requests[0].body,{recordId:'record-blue',sourceModified:'version-1',question:'When is the blue project due?',confirmPrivateAI:true});
  assert.equal(c.elements['private-ai-consent'].checked,false);assert.match(c.elements['private-answer'].textContent,/Synthetic private answer/);
  await c.elements['private-ask'].onclick();assert.equal(c.requests.filter(r=>r.path==='/api/private-ai').length,1);
 });
@@ -185,10 +190,16 @@ test('private AI snapshots the confirmed pair and consumes consent before awaiti
  const pending=c.elements['private-ask'].onclick();await tick();
  assert.equal(c.elements['private-ai-consent'].checked,false);
  const sent=c.requests.filter(r=>r.path==='/api/private-ai');assert.equal(sent.length,1);
- assert.deepEqual(sent[0].body,{recordId:'record-blue',question:'When is the blue project due?',confirmPrivateAI:true});
+ assert.deepEqual(sent[0].body,{recordId:'record-blue',sourceModified:'version-1',question:'When is the blue project due?',confirmPrivateAI:true});
  await changeInput(c,'private-record','record-green','change');await changeInput(c,'private-question','Replacement question?');
  gate.resolve(c.response({answer:'Obsolete answer',source:{title:'Synthetic',id:'synthetic-source',modified:'v1'},note:'Owner only'}));await pending;
  assert.equal(c.elements['private-answer'].textContent,'');assert.equal(c.requests.filter(r=>r.path==='/api/private-ai').length,1);
+});
+test('private AI refuses a record whose listed source version is missing',async()=>{
+ const c=await privateClient();
+ c.setIntercept(r=>r.path==='/api/google/records'?c.response([{id:'record-blue',title:'Synthetic blue project',source_id:'synthetic-blue-source'}]):null);
+ await c.hooks.listRecords();await prepareQuestion(c);await c.elements['private-ask'].onclick();
+ assert.equal(c.requests.some(r=>r.path==='/api/private-ai'),false);assert.equal(c.elements['private-ai-consent'].checked,false);assert.match(c.elements.error.textContent,/Refresh or reimport/);
 });
 for(const [caseId,status] of [['provider-unavailable',503],['quota-exhausted',429]]){
  test('private AI failures consume consent without automatic retry: '+caseId,async()=>{
@@ -244,6 +255,187 @@ test('failed disconnect restores owner cleanup without restoring private output'
  assert.match(c.elements.error.textContent,/Synthetic disconnect failure/);deletionControls(c);
  assert.doesNotMatch(c.document.body.textContent,/Synthetic private record text/);assert.equal(c.elements['private-ai-consent'].checked,false);
 });
+for(const statusFails of [false,true])test('uncertain disconnect refreshes metadata and connection status without retry: '+(statusFails?'status-unavailable':'committed'),async()=>{
+ const c=await privateClient();
+ c.setIntercept(r=>{
+  if(r.path==='/api/google/disconnect')throw Error('Synthetic lost disconnect response');
+  if(r.path==='/api/google/status'){if(statusFails)throw Error('Synthetic status unavailable');return Response.json({configured:true,connected:false});}
+ });
+ await c.elements['google-disconnect'].onclick();
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/disconnect').length,1);
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/status').length,2);
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/records').length,2);
+ assert.match(c.elements.error.textContent,/Synthetic lost disconnect response/);deletionControls(c);
+ assert.doesNotMatch(c.elements['google-state'].textContent,/Google connected/);
+ assert.match(c.elements['google-state'].textContent,statusFails?/unverified/i:/ready to authorize/);
+ if(statusFails)assert.match(c.elements.error.textContent,/Synthetic status unavailable/);
+});
+test('import preflight waits for a finished file edit and deduplicates change and blur',async()=>{
+ const c=await privateClient(),gate=deferred();
+ assert.equal(c.elements['import-consent'].disabled,true);
+ c.setIntercept(r=>r.path==='/api/google/import-generation'?gate.promise:null);
+ await changeInput(c,'drive-file','synthetic-b');await changeInput(c,'drive-file','synthetic-blue-source');
+ assert.equal(c.requests.some(r=>r.path==='/api/google/import-generation'),false);
+ const pending=changeInput(c,'drive-file','synthetic-blue-source','change');await tick();
+ const blur=changeInput(c,'drive-file','synthetic-blue-source','blur');await tick();
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/import-generation').length,1);
+ assert.equal(c.elements['import-consent'].disabled,true);assert.match(c.elements['drive-status'].textContent,/Checking/);
+ gate.resolve(c.response({fileId:'synthetic-blue-source',generation:7}));await Promise.all([pending,blur]);
+ assert.equal(c.elements['import-consent'].disabled,false);assert.equal(c.elements['import-consent'].checked,false);assert.match(c.elements['drive-status'].textContent,/fresh confirmation/);
+ c.elements['import-consent'].checked=true;await changeInput(c,'drive-file','synthetic-blue-source','blur');
+ assert.equal(c.elements['import-consent'].checked,true);assert.equal(c.requests.filter(r=>r.path==='/api/google/import-generation').length,1);
+ c.setIntercept(null);await changeInput(c,'drive-file','synthetic-blue-source','change');
+ assert.equal(c.elements['import-consent'].checked,false);assert.equal(c.requests.filter(r=>r.path==='/api/google/import-generation').length,2);
+ await changeInput(c,'drive-file','synthetic-green-source');
+ assert.equal(c.elements['import-consent'].checked,false);assert.equal(c.elements['import-consent'].disabled,true);
+ await changeInput(c,'drive-file','','change');assert.match(c.elements['drive-status'].textContent,/Enter a Drive file ID/);
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/import-generation').length,2);
+});
+for(const stage of ['not-prepared','pending','changed-without-event'])test('import refuses consent without a matching ready preflight: '+stage,async()=>{
+ const c=await privateClient(),gate=deferred();let preparation;
+ if(stage==='changed-without-event'){
+  await prepareImportConfirmation(c);c.elements['drive-file'].value='synthetic-green-source';
+ }else{
+  await changeInput(c,'drive-file','synthetic-blue-source');
+  if(stage==='pending'){c.setIntercept(r=>r.path==='/api/google/import-generation'?gate.promise:null);preparation=changeInput(c,'drive-file','synthetic-blue-source','change');await tick();}
+ }
+ c.elements['import-consent'].checked=true;
+ const attempt=c.elements['google-import'].onclick();await tick();
+ assert.equal(c.requests.some(r=>r.path==='/api/google/import'),false);assert.equal(c.elements['import-consent'].checked,false);
+ gate.resolve(c.response({fileId:'synthetic-blue-source',generation:0}));await preparation;await attempt;
+ assert.match(c.elements.error.textContent,/Confirm|current import snapshot/);
+});
+for(const [kind,snapshot] of [['missing',{}],['mismatched',{fileId:'synthetic-green-source',generation:0}],['negative',{fileId:'synthetic-blue-source',generation:-1}],['non-integer',{fileId:'synthetic-blue-source',generation:0.5}],['string',{fileId:'synthetic-blue-source',generation:'0'}]]){
+ test('import preflight rejects invalid generation snapshots: '+kind,async()=>{
+  const c=await privateClient();c.setIntercept(r=>r.path==='/api/google/import-generation'?c.response(snapshot):null);
+  await changeInput(c,'drive-file','synthetic-blue-source','change');
+  assert.equal(c.elements['import-consent'].disabled,true);assert.match(c.elements['drive-status'].textContent,/No matching current import snapshot/);
+  c.elements['import-consent'].checked=true;await c.elements['google-import'].onclick();
+  assert.equal(c.requests.some(r=>r.path==='/api/google/import'),false);assert.equal(c.elements['import-consent'].checked,false);
+  c.setIntercept(null);await changeInput(c,'drive-file','synthetic-blue-source','blur');assert.equal(c.elements['import-consent'].disabled,false);assert.equal(c.elements['import-consent'].checked,false);
+ });
+}
+for(const outcome of ['success','failure'])test('stale import preflight cannot replace a newer snapshot: '+outcome,async()=>{
+ const c=await privateClient(),gate=deferred();
+ c.setIntercept(async r=>{if(r.path==='/api/google/import-generation'&&r.fileId==='synthetic-blue-source'){await gate.promise;if(outcome==='failure')throw Error('Synthetic stale preflight failure');return c.response({fileId:r.fileId,generation:3});}});
+ const pending=changeInput(c,'drive-file','synthetic-blue-source','change');await tick();
+ await prepareImportConfirmation(c,'synthetic-green-source');const status=c.elements['drive-status'].textContent;
+ gate.resolve();await pending;
+ assert.equal(c.elements['import-consent'].checked,true);assert.equal(c.elements['import-consent'].disabled,false);assert.equal(c.elements['drive-status'].textContent,status);
+ await c.elements['google-import'].onclick();
+ assert.deepEqual(c.requests.find(r=>r.path==='/api/google/import').body,{fileId:'synthetic-green-source',expectedGeneration:0,confirmPrivateImport:true});
+});
+for(const outcome of ['success','failure'])test('late import preflight cannot unlock confirmation after a session lock: '+outcome,async()=>{
+ const c=await privateClient(),gate=deferred();
+ c.setIntercept(async r=>{if(r.path==='/api/google/import-generation'){await gate.promise;if(outcome==='failure')throw Error('Synthetic late preflight failure');return c.response({fileId:r.fileId,generation:0});}});
+ const pending=changeInput(c,'drive-file','synthetic-blue-source','change');await tick();
+ c.listeners['hub-session-locked']();gate.resolve();await pending;
+ assert.equal(c.elements['import-consent'].disabled,true);assert.equal(c.elements['import-consent'].checked,false);assert.match(c.elements.error.textContent,/sign-in changed or expired/);
+ const before=c.requests.length;await c.elements['google-import'].onclick();assert.equal(c.requests.length,before);
+});
+test('generation conflict retains the pre-confirmation generation and requires a newly checked confirmation',async()=>{
+ const c=await privateClient();await prepareImportConfirmation(c);let generation=9;
+ c.setIntercept(r=>{
+  if(r.path==='/api/google/import-generation')return c.response({fileId:r.fileId,generation});
+  if(r.path==='/api/google/import')return r.body.expectedGeneration!==generation?Response.json({error:'Synthetic generation changed; confirm a new import.'},{status:409}):c.response({imported:true});
+ });
+ await c.elements['google-import'].onclick();
+ assert.equal(c.requests.find(r=>r.path==='/api/google/import').body.expectedGeneration,0);assert.match(c.elements.error.textContent,/generation changed/);
+ assert.equal(c.elements['import-consent'].checked,false);assert.equal(c.elements['import-consent'].disabled,false);
+ await c.elements['google-import'].onclick();assert.equal(c.requests.filter(r=>r.path==='/api/google/import').length,1);
+ c.elements['import-consent'].checked=true;await c.elements['google-import'].onclick();
+ assert.deepEqual(c.requests.filter(r=>r.path==='/api/google/import').map(r=>r.body.expectedGeneration),[0,9]);
+});
+test('failed post-import preflight keeps confirmation unavailable without retrying the import',async()=>{
+ const c=await privateClient();await prepareImportConfirmation(c);
+ c.setIntercept(r=>{if(r.path==='/api/google/import')throw Error('Synthetic uncertain import');if(r.path==='/api/google/import-generation')throw Error('Synthetic preflight unavailable');});
+ await c.elements['google-import'].onclick();
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/import').length,1);assert.equal(c.elements['import-consent'].disabled,true);assert.equal(c.elements['import-consent'].checked,false);
+ assert.match(c.elements.error.textContent,/uncertain import/);assert.match(c.elements['drive-status'].textContent,/preflight unavailable/);
+ c.setIntercept(null);await changeInput(c,'drive-file','synthetic-blue-source','blur');
+ assert.equal(c.elements['import-consent'].disabled,false);assert.equal(c.elements['import-consent'].checked,false);assert.equal(c.requests.filter(r=>r.path==='/api/google/import').length,1);
+});
+test('editing the file during an import cannot prepare consent until that mutation settles',async()=>{
+ const c=await privateClient(),gate=deferred();await prepareImportConfirmation(c);
+ c.setIntercept(r=>r.path==='/api/google/import'?gate.promise:null);
+ const pending=c.elements['google-import'].onclick();await tick();
+ await changeInput(c,'drive-file','synthetic-green-source');await changeInput(c,'drive-file','synthetic-green-source','change');
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/import-generation').length,1);assert.equal(c.elements['import-consent'].disabled,true);
+ gate.resolve(c.response({imported:true}));await pending;
+ assert.equal(c.requests.find(r=>r.path==='/api/google/import').body.fileId,'synthetic-blue-source');
+ assert.equal(c.requests.findLast(r=>r.path==='/api/google/import-generation').fileId,'synthetic-green-source');assert.equal(c.elements['import-consent'].disabled,false);assert.equal(c.elements['import-consent'].checked,false);
+});
+test('confirmed deletion invalidates an outstanding preflight before obtaining its replacement',async()=>{
+ const c=await privateClient(),controls=deletionControls(c),snapshot=deferred(),deletion=deferred();
+ c.setIntercept(r=>r.path==='/api/google/import-generation'?snapshot.promise:r.path==='/api/google/delete'?deletion.promise:null);
+ const preparation=changeInput(c,'drive-file','synthetic-blue-source','change');await tick();
+ controls.check.checked=true;const pending=controls.button.onclick();await tick();
+ snapshot.resolve(c.response({fileId:'synthetic-blue-source',generation:0}));await preparation;
+ assert.equal(c.elements['import-consent'].disabled,true);assert.equal(c.elements['import-consent'].checked,false);
+ c.setIntercept(r=>r.path==='/api/google/import-generation'?c.response({fileId:r.fileId,generation:1}):null);
+ deletion.resolve(c.response({deleted:true}));await pending;
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/import-generation').length,2);assert.equal(c.elements['import-consent'].disabled,false);assert.equal(c.elements['import-consent'].checked,false);
+ c.elements['import-consent'].checked=true;await c.elements['google-import'].onclick();
+ assert.equal(c.requests.find(r=>r.path==='/api/google/import').body.expectedGeneration,1);
+});
+for(const outcome of ['success','lost-response','conflict','refresh-failed'])test('import consumes confirmation and clears private state before dispatch: '+outcome,async()=>{
+ const c=await privateClient(),gate=deferred();await prepareQuestion(c);
+ await buttonNamed(c,'Read privately: Synthetic blue project').onclick();c.elements['private-answer'].textContent='Obsolete synthetic answer';
+ await prepareImportConfirmation(c);
+ c.setIntercept(async r=>{
+  if(r.path==='/api/google/import'){
+   await gate.promise;
+   if(['lost-response','refresh-failed'].includes(outcome))throw Error('Synthetic lost import response');
+   return outcome==='conflict'?Response.json({error:'Confirm a new import before retrying.'},{status:409}):Response.json({imported:true});
+  }
+  if(r.path==='/api/google/records'){
+   if(outcome==='refresh-failed')throw Error('Synthetic metadata unavailable');
+   return Response.json([{id:'record-blue',title:'Synthetic blue project',source_id:'synthetic-blue-source',source_modified:'version-2'}]);
+  }
+ });
+ const pending=c.elements['google-import'].onclick();await tick();
+ assert.equal(c.elements['import-consent'].checked,false);assert.equal(c.elements['import-consent'].disabled,true);assert.equal(c.elements['private-ai-consent'].checked,false);assert.equal(c.elements['private-record'].value,'');
+ assert.deepEqual(c.requests.find(r=>r.path==='/api/google/import').body,{fileId:'synthetic-blue-source',expectedGeneration:0,confirmPrivateImport:true});
+ assert.doesNotMatch(c.document.body.textContent,/Obsolete synthetic answer|Synthetic private record text/);
+ gate.resolve();await pending;
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/import-generation').length,2);
+ assert.equal(c.elements['import-consent'].disabled,false);assert.equal(c.elements['import-consent'].checked,false);
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/records').length,2);
+ if(outcome==='success')assert.equal(c.elements.error.textContent,'');
+ else assert.match(c.elements.error.textContent,outcome==='conflict'?/Confirm a new import/:/Synthetic lost import response/);
+ if(outcome==='refresh-failed')assert.match(c.elements.error.textContent,/metadata unavailable.*Reload/);
+ await c.elements['google-import'].onclick();assert.equal(c.requests.filter(r=>r.path==='/api/google/import').length,1);
+ if(outcome==='refresh-failed')assert.equal(c.elements['record-results'].textContent,'');
+ else{
+  await prepareQuestion(c);await c.elements['private-ask'].onclick();
+  assert.equal(c.requests.findLast(r=>r.path==='/api/private-ai').body.sourceModified,'version-2');
+ }
+});
+for(const uncertain of [false,true])test('confirmed deletion consumes any pending import confirmation: '+(uncertain?'uncertain':'success'),async()=>{
+ const c=await privateClient(),controls=deletionControls(c),gate=deferred();controls.check.checked=true;
+ await prepareImportConfirmation(c);
+ c.setIntercept(async r=>{if(r.path==='/api/google/delete'){await gate.promise;if(uncertain)throw Error('Synthetic uncertain deletion');return Response.json({deleted:true});}});
+ const pending=controls.button.onclick();await tick();assert.equal(c.elements['import-consent'].checked,false);assert.equal(c.elements['import-consent'].disabled,true);
+ await changeInput(c,'drive-file','synthetic-blue-source','blur');assert.equal(c.requests.filter(r=>r.path==='/api/google/import-generation').length,1);
+ gate.resolve();await pending;
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/import-generation').length,2);assert.equal(c.elements['import-consent'].disabled,false);assert.equal(c.elements['import-consent'].checked,false);
+ await c.elements['google-import'].onclick();
+ assert.equal(c.requests.filter(r=>r.path==='/api/google/import').length,0);
+});
+for(const locked of [false,true])test('owner initialization isolates cleanup-list failure: '+(locked?'session-locked':'service-failure'),async()=>{
+ const c=await client(undefined,r=>{
+  if(r.path==='/api/google/records')return Response.json({error:'Synthetic metadata list unavailable'},{status:locked?401:502});
+  if(r.path==='/api/actions')return Response.json([{kind:'calendar',state:'expired',expires:0,payload:'{}'}]);
+  if(r.path==='/api/reminders')return Response.json([{content:'Synthetic unrelated reminder',room:'family',due:'2026-01-01T00:00:00Z',state:'sent'}]);
+ });
+ if(locked){
+  assert.match(c.elements.error.textContent,/sign-in changed or expired/);
+  assert.equal(c.requests.some(r=>['/api/actions','/api/reminders'].includes(r.path)),false);
+ }else{
+  assert.match(c.elements.error.textContent,/Synthetic metadata list unavailable/);
+  assert.match(c.elements['action-list'].textContent,/calendar.*expired/);assert.match(c.elements['reminder-list'].textContent,/Synthetic unrelated reminder/);
+ }
+});
 for(const refreshFails of [false,true])test('uncertain deletion refreshes or removes stale controls: '+(refreshFails?'refresh-failed':'committed'),async()=>{
  const c=await privateClient(),controls=deletionControls(c);controls.check.checked=true;
  c.setIntercept(r=>{
@@ -279,6 +471,12 @@ test('session lock during deletion refresh preserves the sign-in notice',async()
  c.setIntercept(r=>r.path==='/api/google/records'?Response.json({error:'Synthetic expired sign-in'},{status:401}):null);
  await controls.button.onclick();assert.match(c.elements.error.textContent,/sign-in changed or expired/);
  assert.doesNotMatch(c.elements.error.textContent,/record list could not refresh/);
+});
+for(const stage of ['delete','metadata-refresh'])test('late network rejection cannot overwrite a locked session notice: '+stage,async()=>{
+ const c=await privateClient(),controls=deletionControls(c),gate=deferred();controls.check.checked=true;
+ c.setIntercept(async r=>{if(r.path===(stage==='delete'?'/api/google/delete':'/api/google/records')){await gate.promise;throw Error('Synthetic stale network failure');}});
+ const pending=controls.button.onclick();await tick();c.listeners['hub-session-locked']();gate.resolve();await pending;
+ assert.match(c.elements.error.textContent,/sign-in changed or expired/);assert.doesNotMatch(c.elements.error.textContent,/Synthetic stale network failure/);
 });
 
 for(const operation of ['read','ai'])for(const invalidation of ['question','selection','list','view','delete','disconnect','lock']){

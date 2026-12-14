@@ -1,13 +1,43 @@
 const $=id=>document.getElementById(id);let room='family',me,approxLocation=null,locationVersion=0,notificationRegistration='unknown',notificationEndpoint=null,notificationOperation=null,notificationVersion=0,notificationStatusVersion=0,drafts={family:'',parents:''},refreshVersion=0,switchingRoom=false,pendingActions=0,sessionLocked=false;
-let privateVersion=0,recordListVersion=0;const privateReadouts=[];
+let privateVersion=0,recordListVersion=0,importVersion=0,importSnapshot=null,importPreparation=null,importMutations=0;const privateReadouts=[],recordVersions=new Map();
 $('drive-status').setAttribute('role','status');
+function invalidateImport(){
+ ++importVersion;importSnapshot=null;importPreparation=null;$('import-consent').checked=false;$('import-consent').disabled=true;
+}
+invalidateImport();
+$('drive-file').addEventListener('input',()=>{invalidateImport();if(!sessionLocked)$('drive-status').textContent='Finish entering the Drive file ID before confirming its private import.';});
+$('drive-file').addEventListener('change',()=>{invalidateImport();return prepareImport();});
+$('drive-file').addEventListener('blur',()=>prepareImport());
+async function prepareImport(notice=''){
+ if(sessionLocked||me?.role!=='owner'||importMutations)return;
+ const fileId=$('drive-file').value.trim();
+ if(importSnapshot?.fileId===fileId)return;
+ if(importPreparation?.fileId===fileId)return importPreparation.promise;
+ invalidateImport();const version=importVersion;
+ const status=text=>{$('drive-status').textContent=(notice?notice+' ':'')+text;};
+ if(!fileId){status('Enter a Drive file ID before confirming its private import.');return;}
+ status('Checking this document before import confirmation...');
+ const promise=(async()=>{
+  try{
+   const snapshot=await call('google/import-generation&fileId='+encodeURIComponent(fileId));
+   if(sessionLocked||version!==importVersion||fileId!==$('drive-file').value.trim()||importMutations)return;
+   if(snapshot?.fileId!==fileId||!Number.isSafeInteger(snapshot.generation)||snapshot.generation<0)throw Error('No matching current import snapshot was returned.');
+   importSnapshot={fileId,generation:snapshot.generation};$('import-consent').checked=false;$('import-consent').disabled=false;
+   status('Ready for a fresh confirmation to import this document privately.');
+  }catch(error){
+   if(sessionLocked||version!==importVersion||fileId!==$('drive-file').value.trim())return;
+   status('Import confirmation unavailable: '+error.message+' Leave the file field to check again.');
+  }finally{if(version===importVersion)importPreparation=null;}
+ })();
+ importPreparation={fileId,promise};return promise;
+}
 function clearPrivate({selection=false,question=false}={}){
  ++privateVersion;$('private-ai-consent').checked=false;$('private-answer').replaceChildren();
  for(const readout of privateReadouts)readout.textContent='';privateReadouts.length=0;
  if(selection)$('private-record').value='';if(question)$('private-question').value='';
 }
 function clearRecordList(){
- ++recordListVersion;clearPrivate({selection:true});$('record-results').replaceChildren();$('private-record').replaceChildren(new Option('Choose an imported record',''));$('private-record').value='';
+ ++recordListVersion;recordVersions.clear();clearPrivate({selection:true});$('record-results').replaceChildren();$('private-record').replaceChildren(new Option('Choose an imported record',''));$('private-record').value='';
 }
 $('private-record').addEventListener('change',()=>clearPrivate());
 $('private-question').addEventListener('input',()=>clearPrivate());
@@ -19,7 +49,7 @@ const calendarZone=new Intl.DateTimeFormat('en-US',{timeZone:'America/Los_Angele
 function calendarBoundary(value){if(!/^\d{4}-\d{2}-\d{2}$/.test(value))throw Error('Choose valid start and end dates.');const [year,month,day]=value.split('-').map(Number),target=Date.UTC(year,month-1,day),date=new Date(target);if(date.getUTCFullYear()!==year||date.getUTCMonth()!==month-1||date.getUTCDate()!==day)throw Error('Choose valid start and end dates.');let instant=target;for(let i=0;i<3;i++){const parts=Object.fromEntries(calendarZone.formatToParts(new Date(instant)).filter(p=>p.type!=='literal').map(p=>[p.type,Number(p.value)])),local=Date.UTC(parts.year,parts.month-1,parts.day,parts.hour,parts.minute,parts.second),adjustment=target-local;instant+=adjustment;if(!adjustment)break;}return new Date(instant).toISOString();}
 const sessionNotice='Your sign-in changed or expired. Reload this page to verify your account. If you submitted an external action, check its result before retrying.';
 function lockSession(){
- if(sessionLocked)return;sessionLocked=true;++refreshVersion;++locationVersion;invalidateNotification();clearRecordList();clearPrivate({question:true});me=undefined;room='family';drafts={family:'',parents:''};approxLocation=null;
+ if(sessionLocked)return;sessionLocked=true;++refreshVersion;++locationVersion;invalidateNotification();invalidateImport();clearRecordList();clearPrivate({question:true});me=undefined;room='family';drafts={family:'',parents:''};approxLocation=null;
  const panel=document.createElement('main');panel.className='app-shell';const heading=document.createElement('h1');heading.textContent='Verify your sign-in';
  const notice=document.createElement('p');notice.id='error';notice.textContent=sessionNotice;
  const reload=document.createElement('button');reload.type='button';reload.textContent='Reload and verify account';reload.onclick=()=>window.location.reload();
@@ -68,18 +98,27 @@ async function switchRoom(nextRoom){
 }
 const notificationButtonIds=['enable-notifications','disable-notifications','test-notifications'];
 function actionButtons(buttons=document.querySelectorAll('button')){buttons.forEach(b=>b.disabled=pendingActions>0||!!notificationOperation&&notificationButtonIds.includes(b.id));}
-async function act(fn){pendingActions++;$('error').textContent='';document.querySelectorAll('button').forEach(b=>b.disabled=true);try{await fn();}catch(e){$('error').textContent=e.message;}finally{pendingActions--;actionButtons();}}
+async function act(fn){if(sessionLocked)return;pendingActions++;$('error').textContent='';document.querySelectorAll('button').forEach(b=>b.disabled=true);try{await fn();}catch(e){$('error').textContent=sessionLocked?sessionNotice:e.message;}finally{pendingActions--;actionButtons();}}
 for(const r of ['family','parents'])$(r).onclick=()=>act(()=>switchRoom(r));
 $('content').addEventListener('input',()=>{drafts[room]=$('content').value;});
 $('compose').onsubmit=e=>{e.preventDefault();act(async()=>{try{const content=$('content').value+($('attach-location').checked&&approxLocation?'\nApproximate current location (shared explicitly for this request): '+approxLocation:'');await call('chat',{content});$('attach-location').checked=false;$('content').value='';drafts[room]='';}finally{await refresh();}});};
 $('propose').onclick=()=>act(async()=>{const content=$('content').value.trim();if(!content)throw Error('Describe the exact proposed action.');await call('propose',{content});$('content').value='';drafts[room]='';await refresh();});
-act(async()=>{me=await call('me');$('identity').textContent='Welcome, '+me.name+' · '+me.role;$('parents').hidden=me.role==='child';$('status').textContent=me.aiEnabled?'Your coordinator is ready.':'Coordinator activation pending.';await refresh();if(me.role==='owner'){$('google').hidden=false;$('actions').hidden=false;$('reminders').hidden=false;$('advanced-tab').hidden=false;document.querySelectorAll('[data-owner]').forEach(e=>e.hidden=false);await googleStatus();await listActions();await listReminders();}});
+act(async()=>{me=await call('me');$('identity').textContent='Welcome, '+me.name+' · '+me.role;$('parents').hidden=me.role==='child';$('status').textContent=me.aiEnabled?'Your coordinator is ready.':'Coordinator activation pending.';await refresh();if(me.role==='owner'){$('google').hidden=false;$('actions').hidden=false;$('reminders').hidden=false;$('advanced-tab').hidden=false;document.querySelectorAll('[data-owner]').forEach(e=>e.hidden=false);try{await googleStatus();}catch(error){if(sessionLocked)throw error;$('error').textContent=error.message;}await listActions();await listReminders();}});
 
-async function googleStatus(){const state=await call('google/status');$('google-state').textContent=state.connected?('Google connected · '+((state.scopes||'').includes('gmail.send')?'calendar/email permissions granted':'read only')):'Google '+(state.configured?'ready to authorize':'setup pending');$('google-connect').disabled=!state.configured;$('google-disconnect').disabled=!state.connected;await listRecords();}
+async function googleConnectionStatus(){const state=await call('google/status');$('google-state').textContent=state.connected?('Google connected · '+((state.scopes||'').includes('gmail.send')?'calendar/email permissions granted':'read only')):'Google '+(state.configured?'ready to authorize':'setup pending');$('google-connect').disabled=!state.configured;$('google-disconnect').disabled=!state.connected;}
+async function googleStatus(){await googleConnectionStatus();await listRecords();}
 $('google-connect').onclick=()=>act(async()=>{const r=await call('google/connect',{});window.location.assign(r.authorizationUrl);});
-$('google-disconnect').onclick=()=>act(async()=>{clearRecordList();try{await call('google/disconnect',{});}catch(error){await recoverRecordList(error);}await googleStatus();});
+$('google-disconnect').onclick=()=>act(async()=>{clearRecordList();try{await call('google/disconnect',{});}catch(error){if(sessionLocked)throw error;try{await googleConnectionStatus();}catch(statusError){if(sessionLocked)throw statusError;$('google-state').textContent='Google connection status unverified. Reload to check.';error=Error(error.message+' Connection status refresh failed: '+statusError.message+'.');}await recoverRecordList(error);}await googleStatus();});
 $('google-calendar').onclick=()=>act(async()=>{const start=$('calendar-start').value,end=$('calendar-end').value;if(!start||!end)throw Error('Choose start and end dates.');const r=await call('google/calendar&start='+encodeURIComponent(calendarBoundary(start))+'&end='+encodeURIComponent(calendarBoundary(end)));$('calendar-results').replaceChildren();for(const e of r.events)$('calendar-results').append(p((e.start.dateTime||e.start.date)+' · '+e.summary));if(!r.events.length)$('calendar-results').append(p('No events in this window.'));if(r.moreAvailable)$('calendar-results').append(p('More events exist; shorten the date window.'));});
-$('google-import').onclick=()=>act(async()=>{if(!$('import-consent').checked)throw Error('Confirm this document’s private import first.');const r=await call('google/import',{fileId:$('drive-file').value.trim(),confirmPrivateImport:true});await listRecords();$('import-consent').checked=false;});
+$('google-import').onclick=()=>act(async()=>{
+ const confirmed=$('import-consent').checked&&!$('import-consent').disabled,fileId=$('drive-file').value.trim(),snapshot=importSnapshot;
+ invalidateImport();++importMutations;
+ try{
+  if(!confirmed)throw Error('Confirm this document’s private import first.');
+  if(!snapshot||snapshot.fileId!==fileId)throw Error('Wait for this document’s current import snapshot, then confirm again.');
+  clearRecordList();try{await call('google/import',{fileId,expectedGeneration:snapshot.generation,confirmPrivateImport:true});}catch(error){await recoverRecordList(error);}await listRecords();
+ }finally{--importMutations;await prepareImport();}
+});
 
 async function recoverRecordList(error){
  if(sessionLocked)throw error;
@@ -90,6 +129,7 @@ async function listRecords(){
  clearRecordList();const version=recordListVersion,rows=await call('google/records');if(sessionLocked||version!==recordListVersion)return;
  $('record-results').append(p('Hub copies remain after disconnect. You can delete them here even when Google is disabled; the Google source stays unchanged.'));
  for(const row of rows){
+  recordVersions.set(row.id,row.source_modified);
   const title=row.title+' (source: '+row.source_id+')';
   $('private-record').append(new Option(title,row.id));
   const button=document.createElement('button');button.type='button';button.textContent='Read privately: '+title;
@@ -100,10 +140,12 @@ async function listRecords(){
   remove.onclick=()=>act(async()=>{
    $('drive-status').textContent='';
    const confirmed=check.checked;check.checked=false;if(!confirmed)throw Error('Confirm deleting this record’s Hub copy first.');
-   clearPrivate({selection:true});
-   try{await call('google/delete',{recordId:row.id,confirmPrivateDelete:true});}catch(error){await recoverRecordList(Error(error.message+' Deletion was not confirmed.'));}
-   clearRecordList();$('drive-status').textContent='Hub copy deleted. The Google source is unchanged.';
-   try{await listRecords();}catch(error){if(sessionLocked)throw error;throw Error('Hub copy deleted, but the record list could not refresh. Reload before another action.');}
+   invalidateImport();++importMutations;clearPrivate({selection:true});let notice='';
+   try{
+    try{await call('google/delete',{recordId:row.id,confirmPrivateDelete:true});}catch(error){await recoverRecordList(Error(error.message+' Deletion was not confirmed.'));}
+    clearRecordList();notice='Hub copy deleted. The Google source is unchanged.';$('drive-status').textContent=notice;
+    try{await listRecords();}catch(error){if(sessionLocked)throw error;throw Error('Hub copy deleted, but the record list could not refresh. Reload before another action.');}
+   }finally{--importMutations;await prepareImport(notice);}
   });
   $('record-results').append(button,label,remove);
  }
@@ -116,11 +158,12 @@ $('action-propose').onclick=()=>act(async()=>{const kind=$('action-kind').value;
 async function listActions(){const rows=await call('actions');$('action-list').replaceChildren();for(const a of rows){const box=document.createElement('article');box.append(p(a.kind+' · '+a.state+' · expires '+new Date(a.expires).toLocaleString()));const content=document.createElement('pre');content.style.whiteSpace='pre-wrap';content.textContent=JSON.stringify(JSON.parse(a.payload),null,2);box.append(content);if(a.state==='pending'){const label=document.createElement('label');const check=document.createElement('input');check.type='checkbox';label.append(check,document.createTextNode(' I approve this exact action and its recipients/visibility.'));const b=document.createElement('button');b.type='button';b.textContent='Approve and execute exact action';b.onclick=()=>act(async()=>{if(!check.checked)throw Error('Review and confirm this exact action first.');try{await call('actions/execute',{id:a.id,digest:a.digest,confirmExactAction:true});}finally{await listActions();}});box.append(label,b);}$('action-list').append(box);}}
 
 $('private-ask').onclick=()=>act(async()=>{
- const confirmed=$('private-ai-consent').checked,recordId=$('private-record').value,question=$('private-question').value.trim();
+ const confirmed=$('private-ai-consent').checked,recordId=$('private-record').value,sourceModified=recordVersions.get(recordId),question=$('private-question').value.trim();
  $('private-ai-consent').checked=false;$('private-answer').replaceChildren();const generation=++privateVersion;
  if(!confirmed)throw Error('Confirm sending this selected document and question to Cloudflare AI.');
  if(!recordId||!question)throw Error('Choose a record and enter a question.');
- const r=await call('private-ai',{recordId,question,confirmPrivateAI:true});if(generation!==privateVersion||sessionLocked)return;
+ if(typeof sourceModified!=='string'||!sourceModified)throw Error('Refresh or reimport the selected record before confirming a question.');
+ const r=await call('private-ai',{recordId,sourceModified,question,confirmPrivateAI:true});if(generation!==privateVersion||sessionLocked)return;
  $('private-answer').append(p(r.answer),p('Source: '+r.source.title+' · modified '+r.source.modified+' · https://drive.google.com/file/d/'+r.source.id+'/view'),p(r.note));
 });
 $('reminder-create').onclick=()=>act(async()=>{await call('reminders',{room:$('reminder-room').value,content:$('reminder-content').value,due:$('reminder-due').value,confirmRoomVisibility:$('reminder-consent').checked});$('reminder-content').value='';$('reminder-consent').checked=false;await listReminders();});

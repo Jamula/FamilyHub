@@ -8,7 +8,7 @@ import {instrumentRequest} from '../src/telemetry.js';
 const owner={email:'cjamula@gmail.com',role:'owner'};
 test('Google connection is Cyrus only; parents do not inherit owner credentials',()=>{assert.equal(googleRoleAllowed(owner),true);for(const u of [{email:'anhaita.jamula@gmail.com',role:'parent'},{email:'iyanah.j11@gmail.com',role:'child'},{email:'other@gmail.com',role:'owner'}])assert.equal(googleRoleAllowed(u),false);});
 test('tokens encrypted and bound to owner; tampering rejected',async()=>{const env={GOOGLE_VAULT_KEY:btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))};const sealed=await seal(env,{refresh_token:'synthetic-secret'},'google:owner');assert.ok(!sealed.includes('synthetic-secret'));assert.deepEqual(await open(env,sealed,'google:owner'),{refresh_token:'synthetic-secret'});await assert.rejects(open(env,sealed,'google:child'));const corrupt=JSON.parse(sealed);corrupt.data=btoa('tampered');await assert.rejects(open(env,JSON.stringify(corrupt),'google:owner'));});
-test('child routes fail before any database or network access',async()=>{for(const path of ['status','calendar','records','record','connect','callback','import','disconnect']){const r=await googleAPI(new Request('https://hub.test/api/google/'+path),{}, {email:'iyanah.j11@gmail.com',role:'child'});assert.equal(r.status,403);}});
+test('child routes fail before any database or network access',async()=>{for(const path of ['status','calendar','records','record','connect','callback','import','import-generation','disconnect']){const r=await googleAPI(new Request('https://hub.test/api/google/'+path),{}, {email:'iyanah.j11@gmail.com',role:'child'});assert.equal(r.status,403);}});
 test('missing secrets fail closed without accessing Google',async()=>{const r=await googleAPI(new Request('https://hub.test/api/google/connect',{method:'POST'}),{},owner);assert.equal(r.status,503);});
 test('approved ancestry, unrelated and cyclic ancestry',async()=>{assert.equal(await insideRoots('',{parents:['1kMxJUnAfzL1ezaVJLHjUxjDwE1i3B9Dp']}),true);assert.equal(await insideRoots('',{parents:['loop']},async()=>({parents:['loop']})),false);assert.equal(await insideRoots('',{parents:['other']},async()=>({parents:[]})),false);});
 test('no email or mutation scopes',()=>{assert.ok(SCOPES.every(s=>!s.includes('gmail')));assert.ok(SCOPES.filter(s=>s.startsWith('https:')).every(s=>s.endsWith('readonly')));});
@@ -51,7 +51,7 @@ test('revoked authorization gives owner reconnect guidance without credentials o
 test('private AI retains safe reconnect guidance when selected-record access cannot renew Google',async t=>{
  const f=await credentials(t,0);Object.assign(f.env,{AI_ENABLED:'true',AI:{run(){assert.fail('no model call after revoked authorization');}}});
  t.mock.method(globalThis,'fetch',async()=>Response.json({error:'invalid_grant',error_description:'synthetic-refresh-secret'},{status:400}));
- const request=new Request('https://hub.test/api/private-ai',{method:'POST',headers:{origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify({recordId:'synthetic-record',question:'When?',confirmPrivateAI:true})});
+ const request=new Request('https://hub.test/api/private-ai',{method:'POST',headers:{origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify({recordId:'synthetic-record',sourceModified:'synthetic-version-1',question:'When?',confirmPrivateAI:true})});
  const response=await privateAI(request.clone(),f.env,owner,async(env,user)=>{await accessToken(env,user);assert.fail('no record read after failed renewal');});
  assert.equal(response.status,409);const body=await response.text();assert.match(body,/Reconnect Google/);assert.equal(body.includes('synthetic-refresh-secret'),false);assert.equal(f.writes,0);
  for(const failure of [null,Error('synthetic private record detail'),Object.assign(Error('synthetic private record detail'),{safeGoogle:true})]){
@@ -122,8 +122,71 @@ async function recordFixture(t){
   const ciphertext=await seal(env,{content:recordText},'record:'+email+':'+source);
   sql.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content,source_modified) VALUES(?,?,?,?,?,?)').run(id,email,source,'Synthetic blue project',ciphertext,file.modifiedTime);return ciphertext;
  };
- return {sql,env,statements,network,aiCalls,file,state,seed,import:()=>googleAPI(privatePost('google/import',{fileId:sourceId,confirmPrivateImport:true}),env,recordOwner),read:id=>googleAPI(new Request('https://hub.test/api/google/record?id='+id),env,recordOwner),ask:id=>privateAI(privatePost('private-ai',{recordId:id,question:'When is the blue project due?',confirmPrivateAI:true}),env,recordOwner),delete:(id,environment=env)=>googleAPI(privatePost('google/delete',{recordId:id,confirmPrivateDelete:true}),environment,recordOwner)};
+ const preflight=()=>googleAPI(new Request('https://hub.test/api/google/import-generation?fileId='+sourceId),env,recordOwner);
+ return {sql,env,statements,network,aiCalls,file,state,seed,preflight,import:async()=>{const snapshot=await preflight();assert.equal(snapshot.status,200);const {generation:expectedGeneration}=await snapshot.json();return googleAPI(privatePost('google/import',{fileId:sourceId,expectedGeneration,confirmPrivateImport:true}),env,recordOwner);},read:id=>googleAPI(new Request('https://hub.test/api/google/record?id='+id),env,recordOwner),ask:(id,sourceModified='synthetic-version-1')=>privateAI(privatePost('private-ai',{recordId:id,sourceModified,question:'When is the blue project due?',confirmPrivateAI:true}),env,recordOwner),delete:(id,environment=env)=>googleAPI(privatePost('google/delete',{recordId:id,confirmPrivateDelete:true}),environment,recordOwner)};
 }
+
+test('import generation preflight is owner-scoped and retains no new identifiers or provider activity',async t=>{
+ const f=await recordFixture(t);
+ f.sql.prepare('INSERT INTO private_record_generations(owner,source_id,generation) VALUES(?,?,?)').run('synthetic-other-owner',sourceId,9);
+ const before=f.sql.prepare('SELECT * FROM private_record_generations').all();
+ for(const environment of [f.env,{DB:f.env.DB,GOOGLE_ENABLED:'false'}]){
+  for(const id of [sourceId,'x'.repeat(10),'x'.repeat(150)]){
+   const response=await googleAPI(new Request('https://hub.test/api/google/import-generation?fileId='+id),environment,recordOwner);
+   assert.equal(response.status,200);assert.deepEqual(await response.json(),{fileId:id,generation:0});assert.equal(response.headers.get('cache-control'),'no-store');
+  }
+ }
+ assert.deepEqual(f.sql.prepare('SELECT * FROM private_record_generations').all(),before);
+ assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,0);
+ assert.ok(f.statements.every(query=>query.startsWith('SELECT ')));assert.equal(f.network.length,0);
+ for(const user of [{...recordOwner,role:'parent'},{...recordOwner,email:'synthetic-other-owner'}]){
+  const before=f.statements.length;
+  assert.equal((await googleAPI(new Request('https://hub.test/api/google/import-generation?fileId='+sourceId),f.env,user)).status,403);
+  assert.equal(f.statements.length,before);
+ }
+});
+test('import and generation preflight reject invalid source IDs before storage or providers',async t=>{
+ const f=await recordFixture(t),before=f.statements.length;
+ for(const id of [undefined,'','x'.repeat(9),'x'.repeat(151),'invalid/source',{},42]){
+  const query=id===undefined?'':'?fileId='+encodeURIComponent(id);
+  assert.equal((await googleAPI(new Request('https://hub.test/api/google/import-generation'+query),f.env,recordOwner)).status,400);
+  assert.equal((await googleAPI(privatePost('google/import',{fileId:id,expectedGeneration:0,confirmPrivateImport:true}),f.env,recordOwner)).status,400);
+ }
+ assert.equal(f.statements.length,before);assert.equal(f.network.length,0);
+});
+test('import requires a safe nonnegative pre-confirmation generation before storage or providers',async t=>{
+ const f=await recordFixture(t),before=f.statements.length;
+ for(const expectedGeneration of [undefined,null,false,true,'0',-1,0.5,Number.MAX_SAFE_INTEGER+1,{},[]]){
+  const response=await googleAPI(privatePost('google/import',{fileId:sourceId,expectedGeneration,confirmPrivateImport:true}),f.env,recordOwner);
+  assert.equal(response.status,400);
+ }
+ assert.equal(f.statements.length,before);assert.equal(f.network.length,0);
+});
+test('stale confirmation is rejected before providers and a new preflight permits import after deletion',async t=>{
+ const f=await recordFixture(t);await f.seed();
+ const snapshot=await f.preflight();assert.deepEqual(await snapshot.json(),{fileId:sourceId,generation:0});
+ assert.equal((await f.delete('selected-record')).status,200);
+ for(const expectedGeneration of [0,2,Number.MAX_SAFE_INTEGER]){
+  const stale=await googleAPI(privatePost('google/import',{fileId:sourceId,expectedGeneration,confirmPrivateImport:true}),f.env,recordOwner);
+  assert.equal(stale.status,409);
+ }
+ assert.equal(f.network.length,0);assert.equal(f.state.downloaded,false);
+ assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,0);
+ const fresh=await f.preflight();assert.deepEqual(await fresh.json(),{fileId:sourceId,generation:1});
+ assert.equal((await f.import()).status,200);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,1);
+ assert.equal(f.sql.prepare('SELECT generation FROM private_record_generations').get().generation,1);
+});
+test('generation lookup failure rejects preflight and confirmed import before providers or writes',async t=>{
+ const f=await recordFixture(t);await f.seed();const before=f.sql.prepare('SELECT * FROM private_records').all();
+ f.env.DB.prepare=()=>{throw Error('synthetic generation lookup failure');};
+ const preflight=await f.preflight();
+ const imported=await googleAPI(privatePost('google/import',{fileId:sourceId,expectedGeneration:0,confirmPrivateImport:true}),f.env,recordOwner);
+ for(const response of [preflight,imported]){
+  assert.equal(response.status,502);assert.equal((await response.text()).includes('synthetic generation lookup failure'),false);
+ }
+ assert.deepEqual(f.sql.prepare('SELECT * FROM private_records').all(),before);
+ assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_record_generations').get().n,0);assert.equal(f.network.length,0);
+});
 
 for(const [caseId,mime,endpoint] of [['plain-text','text/plain','media'],['google-doc','application/vnd.google-apps.document','export']]){
  test('private lifecycle encrypts imports and sends only the selected source: '+caseId,async t=>{
@@ -150,6 +213,9 @@ const sourceDenials=[
  {id:'missing-version',patch:{modifiedTime:undefined}},
  {id:'empty-version',patch:{modifiedTime:''}},
  {id:'download-denied',patch:{capabilities:{canDownload:false}}},
+ {id:'missing-capabilities',patch:{capabilities:undefined}},
+ {id:'missing-download-permission',patch:{capabilities:{}}},
+ {id:'nonboolean-download-permission',patch:{capabilities:{canDownload:'true'}}},
  {id:'shortcut',patch:{mimeType:'application/vnd.google-apps.shortcut',shortcutDetails:{targetId:'synthetic-target'}}},
  {id:'unsupported-mime',patch:{mimeType:'application/pdf'}},
  {id:'missing-mime',patch:{mimeType:undefined}},
@@ -185,6 +251,21 @@ test('failed reimport preserves the previously encrypted Hub copy',async t=>{
  f.state.content='Synthetic replacement must not be stored';f.state.metadata=()=>({...f.file,modifiedTime:f.state.downloaded?'synthetic-version-3':'synthetic-version-2'});
  assert.notEqual((await f.import()).status,200);
  const rows=f.sql.prepare('SELECT * FROM private_records').all();assert.equal(rows.length,1);assert.equal(rows[0].encrypted_content,ciphertext);assert.equal(rows[0].source_modified,'synthetic-version-1');
+});
+test('private AI rejects a reimported revision until consent includes the newly listed version',async t=>{
+ const f=await recordFixture(t);await f.seed();
+ const listed=await googleAPI(new Request('https://hub.test/api/google/records'),f.env,recordOwner),[selected]=await listed.json();
+ f.file.modifiedTime='synthetic-version-2';f.state.content='Synthetic replacement: the project is due on Friday.';
+ assert.equal((await f.import()).status,200);
+ assert.equal(f.sql.prepare('SELECT id FROM private_records').get().id,selected.id);
+ const stale=await f.ask(selected.id,selected.source_modified);
+ assert.equal(stale.status,409);assert.match((await stale.json()).error,/changed.*confirm/i);
+ assert.equal(f.aiCalls.length,0);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM usage').get().n,0);
+ const refreshed=await googleAPI(new Request('https://hub.test/api/google/records'),f.env,recordOwner),[current]=await refreshed.json();
+ assert.equal((await f.ask(current.id,current.source_modified)).status,200);
+ assert.equal(f.aiCalls.length,1);
+ const sent=JSON.parse(f.aiCalls[0].messages[1].content);
+ assert.equal(sent.document.modified,'synthetic-version-2');assert.equal(sent.document.content,f.state.content);
 });
 test('import accepts the exact byte limit and rejects the next byte',async t=>{
  const f=await recordFixture(t);f.state.content='x'.repeat(64000);assert.equal((await f.import()).status,200);
@@ -264,6 +345,20 @@ test('deletion fences imports waiting on initial source metadata',{timeout:10000
  const pending=f.import();await started;assert.equal((await f.delete('selected-record')).status,200);
  release();assert.equal((await pending).status,409);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,0);
 });
+test('repeated deletion increments generation and fences an import from the previous generation',{timeout:10000},async t=>{
+ const f=await recordFixture(t);await f.seed();
+ assert.equal((await f.delete('selected-record')).status,200);
+ assert.equal(f.sql.prepare('SELECT generation FROM private_record_generations').get().generation,1);
+ assert.equal((await f.import()).status,200);
+ const {id}=f.sql.prepare('SELECT id FROM private_records').get();let signal,release;
+ const started=new Promise(resolve=>{signal=resolve;}),gate=new Promise(resolve=>{release=resolve;});t.after(()=>release());
+ f.state.metadata=async()=>{signal();await gate;return {...f.file};};
+ const pending=f.import();await started;
+ assert.equal((await f.delete(id)).status,200);
+ assert.equal(f.sql.prepare('SELECT generation FROM private_record_generations').get().generation,2);
+ release();assert.equal((await pending).status,409);
+ assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,0);assert.equal(f.aiCalls.length,0);
+});
 test('failed reimport preserves legacy ciphertext with no source version',async t=>{
  const f=await recordFixture(t),ciphertext=await f.seed();f.sql.exec('UPDATE private_records SET source_modified=NULL');
  f.state.download=()=>{throw Error('synthetic download failure');};
@@ -334,7 +429,7 @@ for(const existing of [false,true])test('failed import write preserves retained 
 test('source rejection persists only safe diagnostics and never shared private content',async t=>{
  const f=await recordFixture(t);await f.seed();f.env.TELEMETRY_ENABLED='true';f.file.trashed=true;
  const question='Synthetic private question marker',pending=[];
- const request=privatePost('private-ai',{recordId:'selected-record',question,confirmPrivateAI:true});
+ const request=privatePost('private-ai',{recordId:'selected-record',sourceModified:'synthetic-version-1',question,confirmPrivateAI:true});
  const response=await instrumentRequest(request,f.env,{waitUntil:promise=>pending.push(promise)},()=>privateAI(request,f.env,recordOwner));
  assert.equal(response.status,409);await Promise.all(pending);assert.equal(f.aiCalls.length,0);
  const diagnostics=f.sql.prepare('SELECT * FROM diagnostics').all();assert.equal(diagnostics.length,1);assert.equal(diagnostics[0].route,'/api/private-ai');

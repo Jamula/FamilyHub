@@ -8,17 +8,25 @@ delete or ask about them. Another adult does not inherit this access.
 
 - Import accepts an explicitly selected Google Doc or plain-text file under an
   existing approved Drive root, with confirmation for that import. Downloads are
-  limited to 64,000 bytes. It checks access, ancestry, supported type and explicit
-  download restrictions before downloading, then rechecks access, ancestry,
-  type and source modification time before storing document content.
+  limited to 64,000 bytes. It requires explicit `canDownload: true` permission
+  and checks access, ancestry and supported type before downloading, then
+  rechecks access, ancestry, type and source modification time before storing
+  document content.
 - Document content is encrypted with AES-GCM associated data bound to its
   canonical owner and source ID. Record titles, source IDs and timestamps are
   metadata, not encrypted content. Listing exposes metadata only to the owner,
   retaining the existing newest-30-record limit; this PR does not add pagination.
-  Import captures an owner/source deletion generation before token or metadata
-  requests. The final content upsert requires that generation still to match.
+  Before enabling the existing import confirmation, the browser obtains the
+  selected file's owner/source deletion generation through the owner-only,
+  read-only `GET /api/google/import-generation?fileId=...` endpoint, which returns
+  `{fileId, generation}`. An absent counter means generation zero; this lookup
+  retains no new owner/source identifiers and makes no Google request.
+  The confirmed `POST /api/google/import` includes `expectedGeneration`.
+  The server rejects a stale generation before provider requests, and the final
+  conditional content upsert requires that same generation still to match.
   Deleting the Hub copy atomically advances its generation through a database
-  trigger, invalidating older imports, including simultaneous first imports.
+  trigger, invalidating imports confirmed against an older generation, including
+  simultaneous first imports.
   Failed imports create no temporary record and cannot remove legacy copies or
   another import's work. A newly confirmed import after deletion is allowed.
   Minimal owner/source generation counters remain after deletion, without
@@ -34,6 +42,13 @@ delete or ask about them. Another adult does not inherit this access.
   either input, refreshing the record list or leaving Advanced clears consent
   and obsolete private output. Submission consumes consent before validation or
   network access, including on failure; retries require fresh confirmation.
+  The request includes the selected row's listed `sourceModified` version;
+  the server rejects a replacement revision before reserving quota or sending
+  content to AI. A reimport in another tab cannot reuse consent for the old
+  version. The owner must refresh, review and confirm the question again.
+  Starting an import clears private output and consumes import confirmation
+  before dispatch. Success and uncertain outcomes refresh metadata without
+  retrying the import; failed refreshes leave stale controls cleared.
 - Questions are limited to 1,500 characters and selected content to 20,000
   characters for AI. Only the selected document and question are sent. There
   are no action tools, other-record retrieval or paid provider fallback.
@@ -61,14 +76,19 @@ an absent or differently owned record returns 404 without disclosing ownership.
 Concurrent attempts yield one successful deletion and an unavailable result for
 the other. Storage failure is an error, not deletion success.
 
-The browser clears cached content, answer, selection and consent, then refreshes
-the list. If refresh fails after deletion, it reports deletion success separately
-and requires reloading rather than offering stale read/delete controls.
+The browser clears cached content, answer, selection and both import/AI consent,
+then refreshes the list. If refresh fails after deletion, it reports deletion
+success separately and requires reloading rather than offering stale read/delete
+controls.
 If deletion fails or its response is lost, the browser checks metadata without
 retrying deletion. If that check fails, stale controls stay cleared and the owner
 must reload. Disconnect clears displayed private data but retains Hub copies
 until explicitly deleted. A failed disconnect restores metadata cleanup controls
 when the metadata check succeeds, without restoring private output or consent.
+An uncertain disconnect also refreshes connection status without repeating the
+mutation; if that status is unavailable, the page marks it unverified.
+Cleanup-list failures are reported without preventing unrelated Actions and
+Reminders from loading. Authentication failures still lock the whole session.
 It does not erase the Google source.
 If sign-in expires while refreshing after deletion, the sign-in lock notice is
 preserved. Deletion storage errors request a list refresh rather than suggesting
@@ -81,6 +101,14 @@ already sent to the AI provider. An uncertain/lost response is not proof of
 deletion; refresh the list before deciding whether another action is needed.
 This operation is application-row removal, not a claim about backup retention or
 provider retention.
+
+Binding confirmation to the previously obtained generation also rejects an
+import paused during identity auditing if deletion advances that generation.
+Deletion after the initial server check is fenced by the final conditional
+write. A later import requires a fresh generation lookup and confirmation;
+this is not a permanent ban on reimporting a deleted copy. These guards apply
+only to generation-aware writers, not old running Workers. The separate
+owner-approved old-Worker drain remains an unresolved pre-merge rollout gate.
 
 ## Automated and live evidence are different
 
@@ -120,8 +148,13 @@ Preserve the existing manual review and deployment validation gates.
    be established, leave the PR unmerged and the rollout blocked; do not infer
    safety from a local test, elapsed delay or a successful build.
 3. After the drain, separately authorize applying the reviewed additive
-   `0011_private_record_generations.sql` migration. Verify schema metadata,
+   `0012_private_record_generations.sql` migration. Verify schema metadata,
    including its deletion trigger, before the merge-triggered deployment.
+   List every pending production migration before using
+   `npm run migrate:production`: that command applies all pending files, not
+   only this migration. Stop unless every pending file has its own completed
+   review and explicit owner authorization; this rollout does not authorize
+   applying `0011_benefits.sql` or any other unrelated pending migration.
 4. Only then merge/deploy the independently approved head with Google still
    disabled. Verify the deployed version, schema and explicitly authorized
    harmless synthetic cleanup behavior before separately authorizing Google
@@ -146,9 +179,15 @@ approval of the document, operations and intended deployment first. Do not read
 production secrets, unrelated family records, private conversations or account
 exports to perform a coding task.
 
-1. Before deployment, separately review and authorize applying the additive
-   `0011_private_record_generations.sql` migration, verifying schema metadata
-   first. No remote migration is authorized by this checklist. Verify the
+1. Complete the pre-merge quiesce/drain gates above before a deployment-triggering
+   merge. Before deployment, separately review and authorize applying the additive
+   `0012_private_record_generations.sql` migration, verifying schema metadata
+   first. List all pending migrations and stop unless each file the production
+   `npm run migrate:production` command would apply is independently reviewed
+   and explicitly authorized; it applies all pending files, not only this
+   migration. This checklist does not authorize `0011_benefits.sql` or any other
+   unrelated pending migration.
+   No remote migration is authorized by this checklist. Verify the
    deployed source/version includes the reviewed changes. Preserve
    Cloudflare Access, member restrictions, existing credentials and approved
    roots. Confirm the provider entitlement, usage controls and $0 additional

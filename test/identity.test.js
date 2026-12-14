@@ -77,7 +77,7 @@ test('existing encrypted credentials and private records work through an alias w
  assert.equal(await accessToken(env,owner),'synthetic-token');
  const original=globalThis.fetch;
  try{
-  globalThis.fetch=async url=>{assert.match(url,/\/drive\/v3\/files\/source-test\?/);return Response.json({parents:['1uRQtQdhwHUIdCZVneu1mlPIn0zb8KHIw'],mimeType:'text/plain',modifiedTime:'version-1'});};
+  globalThis.fetch=async url=>{assert.match(url,/\/drive\/v3\/files\/source-test\?/);return Response.json({parents:['1uRQtQdhwHUIdCZVneu1mlPIn0zb8KHIw'],mimeType:'text/plain',modifiedTime:'version-1',capabilities:{canDownload:true}});};
   assert.equal((await readPrivateRecord(env,owner,'record-test')).content,'Synthetic harmless record');
   await assert.rejects(readPrivateRecord(env,resolve('child.alias@example.test'),'record-test'),/Owner required/);
  }finally{globalThis.fetch=original;}

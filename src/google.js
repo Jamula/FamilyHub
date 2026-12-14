@@ -23,7 +23,9 @@ export async function accessToken(env,user){if(!googleEnabled(env))throw Error('
 async function googleFetch(token,url){return fetch(url,{headers:{authorization:'Bearer '+token},redirect:'manual'});}
 async function metadata(token,id){return responseJSON(await googleFetch(token,'https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(id)+'?fields=id,name,mimeType,parents,trashed,modifiedTime,capabilities(canDownload),shortcutDetails'));}
 export async function insideRoots(token,file,lookup=metadata){let nodes=file.parents||[],seen=new Set();for(let depth=0;depth<15&&nodes.length;depth++){const next=[];for(const id of nodes){if(ROOTS.includes(id))return true;if(seen.has(id))continue;seen.add(id);const parent=await lookup(token,id);if(parent.trashed)continue;next.push(...(parent.parents||[]));}nodes=next;}return false;}
-async function sourceAllowed(token,file){return !file.trashed&&file.capabilities?.canDownload!==false&&file.mimeType!=='application/vnd.google-apps.shortcut'&&await insideRoots(token,file);}
+async function sourceAllowed(token,file){return !file.trashed&&file.capabilities?.canDownload===true&&file.mimeType!=='application/vnd.google-apps.shortcut'&&await insideRoots(token,file);}
+const validFileId=id=>typeof id==='string'&&/^[-\w]{10,150}$/.test(id);
+async function importGeneration(env,user,id){return (await env.DB.prepare('SELECT COALESCE((SELECT generation FROM private_record_generations WHERE owner=? AND source_id=?),0) AS generation').bind(user.email,id).first()).generation;}
 async function googleHandler(request,env,user){
  const url=new URL(request.url),path=url.pathname;
  // Every route is owner-only, including metadata and status. No child/parent credential sharing.
@@ -34,6 +36,10 @@ async function googleHandler(request,env,user){
  }
  if(request.method==='GET'&&path==='/api/google/records'){
   const r=await env.DB.prepare('SELECT id,title,source_id,source_modified,imported FROM private_records WHERE owner=? ORDER BY imported DESC LIMIT 30').bind(user.email).all();return json(r.results);
+ }
+ if(request.method==='GET'&&path==='/api/google/import-generation'){
+  const id=url.searchParams.get('fileId');if(!validFileId(id))return json({error:'Invalid Drive file ID'},400);
+  return json({fileId:id,generation:await importGeneration(env,user,id)});
  }
  if(!configured(env)&&!(request.method==='POST'&&path==='/api/google/delete'))return json({error:'Google authorization is not configured. No records have been accessed.'},503);
  const redirectUri=url.origin+'/api/google/callback';
@@ -83,8 +89,9 @@ async function googleHandler(request,env,user){
  }
  if(path==='/api/google/import'){
   if(body.confirmPrivateImport!==true)return json({error:'Explicit private import confirmation required'},400);
-  const id=body.fileId;if(typeof id!=='string'||!/^[-\w]{10,150}$/.test(id))return json({error:'Invalid Drive file ID'},400);
-  const fence=await env.DB.prepare('SELECT COALESCE((SELECT generation FROM private_record_generations WHERE owner=? AND source_id=?),0) AS generation').bind(user.email,id).first();
+  const id=body.fileId;if(!validFileId(id))return json({error:'Invalid Drive file ID'},400);
+  const expectedGeneration=body.expectedGeneration;if(!Number.isSafeInteger(expectedGeneration)||expectedGeneration<0)return json({error:'Valid pre-confirmation import generation required'},400);
+  if(await importGeneration(env,user,id)!==expectedGeneration)return json({error:'Hub copy changed before import; no record imported. Confirm a new import before retrying.'},409);
   const token=await accessToken(env,user),file=await metadata(token,id);
   if(!await sourceAllowed(token,file))return json({error:'Choose a downloadable direct file inside Family Hub or Parents Private'},403);
   // Reject unsupported/binary identity records rather than automatically ingesting them.
@@ -94,7 +101,7 @@ async function googleHandler(request,env,user){
   const r=await googleFetch(token,endpoint);if(!r.ok)throw Error('Document read failed');const reader=r.body.getReader();let size=0,chunks=[];for(;;){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>64000){await reader.cancel();return json({error:'Choose a document smaller than 64 KB'},413);}chunks.push(value);}let content='';const decoder=new TextDecoder();for(const chunk of chunks)content+=decoder.decode(chunk,{stream:true});content+=decoder.decode();
   const current=await metadata(token,id);
   if(!await sourceAllowed(token,current)||current.modifiedTime!==file.modifiedTime||current.mimeType!==file.mimeType)return json({error:'Source access or version changed during import; no record imported. Recheck before retrying.'},409);
-  const saved=await env.DB.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content,source_modified) SELECT ?,?,?,?,?,? WHERE COALESCE((SELECT generation FROM private_record_generations WHERE owner=? AND source_id=?),0)=? ON CONFLICT(owner,source_id) DO UPDATE SET title=excluded.title,encrypted_content=excluded.encrypted_content,source_modified=excluded.source_modified,imported=CURRENT_TIMESTAMP RETURNING id').bind(crypto.randomUUID(),user.email,id,current.name,await seal(env,{content},'record:'+user.email+':'+id),file.modifiedTime,user.email,id,fence.generation).first();
+  const saved=await env.DB.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content,source_modified) SELECT ?,?,?,?,?,? WHERE COALESCE((SELECT generation FROM private_record_generations WHERE owner=? AND source_id=?),0)=? ON CONFLICT(owner,source_id) DO UPDATE SET title=excluded.title,encrypted_content=excluded.encrypted_content,source_modified=excluded.source_modified,imported=CURRENT_TIMESTAMP RETURNING id').bind(crypto.randomUUID(),user.email,id,current.name,await seal(env,{content},'record:'+user.email+':'+id),file.modifiedTime,user.email,id,expectedGeneration).first();
   if(!saved)return json({error:'Hub copy unavailable during import; no record imported. Confirm a new import before retrying.'},409);
   return json({imported:true,title:current.name,note:'Encrypted owner-only record. Not sent to AI or published to any chat.'});
  }
