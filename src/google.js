@@ -26,7 +26,7 @@ export async function insideRoots(token,file,lookup=metadata){let nodes=file.par
 async function sourceAllowed(token,file){return !file.trashed&&file.capabilities?.canDownload===true&&file.mimeType!=='application/vnd.google-apps.shortcut'&&await insideRoots(token,file);}
 const validFileId=id=>typeof id==='string'&&/^[-\w]{10,150}$/.test(id);
 const validDriveVersion=version=>typeof version==='string'&&/^\d+$/.test(version);
-async function importGeneration(env,user,id){return (await env.DB.prepare('SELECT COALESCE((SELECT generation FROM private_record_generations WHERE owner=? AND source_id=?),0) AS generation').bind(user.email,id).first()).generation;}
+async function importGeneration(env,user,id){try{return (await env.DB.prepare('SELECT COALESCE((SELECT generation FROM private_record_generations WHERE owner=? AND source_id=?),0) AS generation').bind(user.email,id).first()).generation;}catch{throw Object.assign(Error('Hub import snapshot could not be loaded. Reload the page before confirming another import.'),{safeGoogle:true});}}
 async function googleHandler(request,env,user){
  const url=new URL(request.url),path=url.pathname;
  // Every route is owner-only, including metadata and status. No child/parent credential sharing.

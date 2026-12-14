@@ -176,13 +176,15 @@ test('stale confirmation is rejected before providers and a new preflight permit
  assert.equal((await f.import()).status,200);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,1);
  assert.equal(f.sql.prepare('SELECT generation FROM private_record_generations').get().generation,1);
 });
-test('generation lookup failure rejects preflight and confirmed import before providers or writes',async t=>{
+for(const state of ['connected','disabled'])test('generation lookup failure reports a safe Hub snapshot error before providers or writes: '+state,async t=>{
  const f=await recordFixture(t);await f.seed();const before=f.sql.prepare('SELECT * FROM private_records').all();
  f.env.DB.prepare=()=>{throw Error('synthetic generation lookup failure');};
- const preflight=await f.preflight();
- const imported=await googleAPI(privatePost('google/import',{fileId:sourceId,expectedGeneration:0,confirmPrivateImport:true}),f.env,recordOwner);
- for(const response of [preflight,imported]){
-  assert.equal(response.status,502);assert.equal((await response.text()).includes('synthetic generation lookup failure'),false);
+ const env=state==='disabled'?{DB:f.env.DB,GOOGLE_ENABLED:'false'}:f.env;
+ const responses=[await googleAPI(new Request('https://hub.test/api/google/import-generation?fileId='+sourceId),env,recordOwner)];
+ if(state==='connected')responses.push(await googleAPI(privatePost('google/import',{fileId:sourceId,expectedGeneration:0,confirmPrivateImport:true}),env,recordOwner));
+ for(const response of responses){
+  assert.equal(response.status,502);
+  assert.deepEqual(await response.json(),{error:'Hub import snapshot could not be loaded. Reload the page before confirming another import.'});
  }
  assert.deepEqual(f.sql.prepare('SELECT * FROM private_records').all(),before);
  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_record_generations').get().n,0);assert.equal(f.network.length,0);

@@ -23,6 +23,8 @@ delete or ask about them. Another adult does not inherit this access.
   read-only `GET /api/google/import-generation?fileId=...` endpoint, which returns
   `{fileId, generation}`. An absent counter means generation zero; this lookup
   retains no new owner/source identifiers and makes no Google request.
+  Lookup storage failures identify an unavailable Hub import snapshot and require
+  reloading before fresh confirmation, without exposing storage exception details.
   The confirmed `POST /api/google/import` includes `expectedGeneration`.
   The server rejects a stale generation before provider requests, and the final
   conditional content upsert requires that same generation still to match.
