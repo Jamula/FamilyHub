@@ -25,11 +25,22 @@ function startFamilyTasks(){
  let me,room='family',version=0,busy=false,locked=false,options,currentCursor=null,nextCursor=null,pageHistory=[],currentFilter='active',parentsChoiceAdded=false,resultDrafts={family:{},parents:{}},pendingCreates={family:null,parents:null},drafts={family:{id:crypto.randomUUID()},parents:{id:crypto.randomUUID()}};
  const alive=()=>!locked&&panel.isConnected;
  function lock(){locked=true;drafts={};pendingCreates={};resultDrafts={};panel.replaceChildren(el('p','Your sign-in changed. Reload the Hub to verify your account.'));document.dispatchEvent(new Event('hub-session-locked'));}
+ async function sameVerifiedIdentity(expected){
+  if(!expected?.id||!expected?.role)return false;
+  try{
+   const r=await fetch('/api/me',{method:'GET',credentials:'same-origin',cache:'no-store',redirect:'manual'});
+   if(!alive()||r.type==='opaqueredirect'||r.status!==200||r.redirected||!r.headers.get('content-type')?.includes('application/json')){await r.body?.cancel().catch(()=>{});return false;}
+   const current=await r.json();
+   return alive()&&current?.id===expected.id&&current?.role===expected.role;
+  }catch{return false;}
+ }
  async function request(path,body){
   if(!alive())throw Error('Reload the Hub to verify your sign-in.');
-  const r=await fetch('/api/'+path,{method:body?'POST':'GET',credentials:'same-origin',cache:'no-store',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
+  const expected=me?{id:me.id,role:me.role}:null;
+  const r=await fetch('/api/'+path,{method:body?'POST':'GET',credentials:'same-origin',cache:'no-store',redirect:'manual',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
   if(!alive())throw Error('Reload the Hub to verify your sign-in.');
-  if(r.status===401||r.status===403||r.redirected||r.headers.get('content-type')?.includes('text/html')){lock();throw Error('Reload the Hub to verify your sign-in.');}
+  if(r.type==='opaqueredirect'||r.status===401||r.status>=300&&r.status<400||r.redirected||r.headers.get('content-type')?.includes('text/html')){await r.body?.cancel().catch(()=>{});lock();throw Error('Reload the Hub to verify your sign-in.');}
+  if(r.status===403&&(path==='me'||!await sameVerifiedIdentity(expected))){await r.body?.cancel().catch(()=>{});lock();throw Error('Your sign-in changed or could not be verified. Reload the Hub before continuing.');}
   const data=await r.json();if(!alive())throw Error('Reload the Hub to verify your sign-in.');if(!r.ok){const error=Error(data.error||'Task request failed. Your draft remains here.');error.status=r.status;throw error;}return data;
  }
  async function run(fn){if(busy||!alive())return;busy=true;status.textContent='';panel.querySelectorAll('button, input, textarea, select').forEach(e=>e.disabled=true);try{await fn();}catch(e){if(alive())status.textContent=e.message;}finally{busy=false;if(alive())panel.querySelectorAll('button, input, textarea, select').forEach(e=>e.disabled=false);}}

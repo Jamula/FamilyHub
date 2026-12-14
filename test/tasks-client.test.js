@@ -8,7 +8,7 @@ async function client(role='owner',{initialFailure=false}={}){
  const options={members:[{id:owner.id,name:'Synthetic member'}],assistants:[{id:'human',name:'Human only'}]};
  const task={id:crypto.randomUUID(),title:'Synthetic task',details:'Fixture only',room:'family',assignee:'Synthetic member',assignee_id:owner.id,creator:'Synthetic member',creator_id:owner.id,assistantName:'Human only',approval:'not_required',status:'todo',version:revision,canUpdate:true,canApprove:false};
  const sandbox={document:{getElementById:id=>elements[id],createElement:tag=>new E(tag),addEventListener(){},dispatchEvent(event){events.push(event);}},crypto,CustomEvent,navigator:{clipboard:{async writeText(){}}},Event,fetch:async(path,opt={})=>{
-  const req={path,body:opt.body?JSON.parse(opt.body):undefined};requests.push(req);const custom=await intercept?.(req);if(custom)return custom;
+  const req={path,body:opt.body?JSON.parse(opt.body):undefined,options:opt};requests.push(req);const custom=await intercept?.(req);if(custom)return custom;
   if(path==='/api/me'){if(initialFailure){initialFailure=false;return Response.json({error:'temporarily unavailable'},{status:503});}return Response.json(owner);}if(path.startsWith('/api/tasks/options'))return Response.json(options);if(path.startsWith('/api/tasks/create'))return Response.json({...task,id:req.body.id}, {status:201});if(path.startsWith('/api/tasks/update')){revision++;return Response.json({...task,version:revision});}return Response.json({tasks:[],more:false});
  }};vm.runInNewContext(source+'\n;globalThis.hooks=familyTaskUI;',sandbox);const settle=async()=>{for(let i=0;i<10;i++)await tick();};await settle();return {elements,all,requests,events,task,hooks:sandbox.hooks,intercept:fn=>{intercept=fn;},settle,async submit(){await elements['task-form'].onsubmit({preventDefault(){}});}};
 }
@@ -30,6 +30,44 @@ test('manual handoff does not invoke any external assistant or provider',async()
 });
 test('authentication denial removes task data and prevents further requests',async()=>{
  const c=await client();c.elements['task-title'].value='PRIVATE_DRAFT';c.intercept(()=>Response.json({error:'expired'},{status:401}));await assert.rejects(c.hooks.load());const count=c.requests.length;await assert.rejects(c.hooks.load());assert.equal(c.requests.length,count);assert.match(c.elements['family-tasks'].textContent,/Reload/);assert.doesNotMatch(c.elements['family-tasks'].textContent,/PRIVATE_DRAFT/);assert.deepEqual(Object.keys(c.hooks.getDrafts()),[]);
+});
+
+test('a same-account 403 preserves the active task draft and does not lock the session',async()=>{
+ const c=await client();c.elements['task-title'].value='KEEP_PRIVATE_DRAFT';
+ c.intercept(({path})=>path.startsWith('/api/tasks?room=parents')?Response.json({error:'Task access denied'},{status:403}):undefined);
+ await assert.rejects(c.hooks.load('parents'),/Task access denied/);
+ assert.equal(c.hooks.getRoom(),'family');assert.equal(c.elements['task-title'].value,'KEEP_PRIVATE_DRAFT');
+ assert.equal(c.events.some(event=>event.type==='hub-session-locked'),false);
+ assert.equal(c.requests.filter(r=>r.path==='/api/me').length,2);
+ assert.ok(c.requests.every(r=>r.options.redirect==='manual'));
+});
+
+test('a 403 with a changed or unverifiable identity clears task data and locks the session',async()=>{
+ for(const reply of [
+  ()=>Response.json({id:'iyanah',name:'Iyanah',role:'child'}),
+  ()=>Response.json({error:'Sign-in unavailable'},{status:503}),
+ ]){
+  const c=await client();c.elements['task-title'].value='PRIVATE_TASK_DRAFT';let cancelled=false;
+  c.intercept(({path})=>{
+   if(path==='/api/me')return reply();
+   if(path.startsWith('/api/tasks?room=parents'))return {type:'basic',status:403,redirected:false,headers:new Headers({'content-type':'application/json'}),body:{cancel:async()=>{cancelled=true;}},json:async()=>({error:'Task access denied'})};
+  });
+  await assert.rejects(c.hooks.load('parents'),/sign-in|Reload/i);
+  assert.equal(cancelled,true);assert.equal(c.hooks.getRoom(),'family');assert.deepEqual(Object.keys(c.hooks.getDrafts()),[]);
+  assert.equal(c.events.filter(event=>event.type==='hub-session-locked').length,1);assert.doesNotMatch(c.elements['family-tasks'].textContent,/PRIVATE_TASK_DRAFT/);
+ }
+});
+
+test('opaque, redirected and HTML task responses lock without following or displaying the response',async()=>{
+ for(const reply of [
+  {type:'opaqueredirect',status:0,redirected:false,headers:new Headers(),body:{cancel:async()=>{}},json(){throw Error('opaque body must not be read');}},
+  new Response(null,{status:302,headers:{location:'https://login.example.test'}}),
+  new Response('<html>private login</html>',{headers:{'content-type':'text/html'}}),
+ ]){
+  const c=await client();c.elements['task-title'].value='PRIVATE_TASK_DRAFT';c.intercept(({path})=>path.startsWith('/api/tasks?room=parents')?reply:undefined);
+  await assert.rejects(c.hooks.load('parents'),/Reload/);
+  assert.deepEqual(Object.keys(c.hooks.getDrafts()),[]);assert.ok(c.requests.every(r=>r.options.redirect==='manual'));assert.doesNotMatch(c.elements['family-tasks'].textContent,/private login|PRIVATE_TASK_DRAFT/);
+ }
 });
 
 test('an edited draft after a lost create response can recover the original before assigning a new ID',async()=>{
