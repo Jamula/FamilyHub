@@ -587,6 +587,19 @@ test('relevance filtering prioritizes subscriptions and normal habits while excl
  assert.equal(res.summary.excludedIrrelevantValueCents, 8500);
 });
 
+test('month-end reminders include the exclusive next-month boundary with and without timezone configuration', async () => {
+ const {dashboard, setNow} = makeDashboard();
+ setNow('2026-03-27T12:00:00Z');
+ for (const timeZone of [undefined, 'UTC']) {
+  const result = await dashboard.planExpiryReminders('session-owner', {
+   benefits: [makeBenefit({cycleEnd: '2026-04-01T00:00:00Z', expiresAt: '2026-04-01T00:00:00Z'})],
+   sources: [makeFreshSource('cardpointers')], profile: {habitMerchants: ['uber']},
+   reminderConfig: {daysBeforeExpiry: 1, monthEndLeadDays: 5, ...(timeZone ? {timeZone} : {})}
+  });
+  assert.equal(result.reminders.length, 1, timeZone ?? 'UTC fallback');
+  assert.equal(result.reminders[0].trigger, 'month_end');
+ }
+});
 test('month-end and expiry reminders enforce configuration, deduplication, concurrency and retry after sink failure', async () => {
  let sinkAttempts = 0;
  let failFirst = true;

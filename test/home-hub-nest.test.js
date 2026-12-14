@@ -358,6 +358,168 @@ test('normalizeNestDevice strips secrets, stream URLs, tokens, and unknown trait
   assert.throws(() => normalizeNestDevice({ id: 'ok-1', room: 'family', provider: '' }), /Invalid device record/);
 });
 
+test('only explicit, non-contradictory online evidence permits controls and media', async () => {
+  const cases = [
+    { online: undefined, connectivity: undefined, allowed: false },
+    { online: undefined, connectivity: 'UNKNOWN', allowed: false },
+    { online: 'true', connectivity: undefined, allowed: false },
+    { online: 'true', connectivity: 'ONLINE', allowed: false },
+    { online: true, connectivity: 'UNKNOWN', allowed: false },
+    { online: true, connectivity: 'OFFLINE', allowed: false },
+    { online: false, connectivity: 'ONLINE', allowed: false },
+    { online: true, connectivity: undefined, allowed: true },
+    { online: undefined, connectivity: 'ONLINE', allowed: true }
+  ];
+  for (const { online, connectivity, allowed } of cases) {
+    const h = createHarness();
+    for (const fixture of [thermostatFixture(), cameraFixture()]) {
+      fixture.online = online;
+      delete fixture.traits['sdm.devices.traits.Connectivity'];
+      if (connectivity !== undefined) fixture.traits.connectivity = { status: connectivity };
+      h.devices.set(fixture.id, fixture);
+      assert.equal(normalizeNestDevice(fixture).online, allowed);
+    }
+    const status = await h.adapter.getDeviceStatus('sess-owner', { deviceId: 'nest-thermostat-living' });
+    assert.equal(status.ok, true);
+    assert.equal(status.online, allowed);
+    assert.equal(status.stale, !allowed);
+    const control = await h.adapter.executeControl('sess-owner', {
+      deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', params: { mode: 'COOL' },
+      requestId: 'connectivity-control',
+      approval: { approved: true, deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', requestId: 'connectivity-control' }
+    });
+    const media = await h.adapter.requestCameraMedia('sess-owner', {
+      deviceId: 'nest-cam-porch', mediaKind: 'snapshot', requestId: 'connectivity-media'
+    });
+    assert.equal(control.ok, allowed);
+    assert.equal(media.ok, allowed);
+    if (!allowed) {
+      assert.equal(control.code, 'device_offline');
+      assert.equal(media.code, 'device_offline');
+    }
+    assert.equal(h.calls.execute, Number(allowed));
+    assert.equal(h.calls.media, Number(allowed));
+  }
+});
+
+test('control revalidates identity, device policy and approval after waits and retry backoff', async () => {
+  for (const stage of ['approval', 'claim', 'backoff']) {
+    for (const failure of ['membership', 'identity', 'role', 'ai', 'policy', 'approval', 'auth_error', 'policy_error', 'approval_error']) {
+      let revoked = false;
+      let attempts = 0;
+      let released = 0;
+      const request = {
+        deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', params: { mode: 'COOL' },
+        requestId: `revoke-${stage}-${failure}`, approval: { approved: true }
+      };
+      const h = createHarness({
+        provider: {
+          async executeCommand() {
+            attempts++;
+            if (stage === 'backoff' && attempts === 1) {
+              throw Object.assign(Error('Not dispatched'), { executed: false, status: 503 });
+            }
+            return {};
+          }
+        },
+        options: {
+          authenticate: async () => {
+            if (revoked && failure === 'auth_error') throw Error('private auth failure');
+            if (revoked && failure === 'membership') return null;
+            return {
+              id: revoked && failure === 'identity' ? 'different-owner' : 'owner-1',
+              role: revoked && failure === 'role' ? 'parent' : 'owner',
+              isAi: revoked && failure === 'ai'
+            };
+          },
+          authorizeDevice: async () => {
+            if (revoked && failure === 'policy_error') throw Error('private policy failure');
+            return !(revoked && failure === 'policy');
+          },
+          verifyApproval: async () => {
+            if (revoked && failure === 'approval_error') throw Error('private approval failure');
+            const approved = !(revoked && failure === 'approval');
+            if (stage === 'approval') revoked = true;
+            return approved;
+          },
+          store: {
+            claimControl: async () => {
+              if (stage === 'claim') revoked = true;
+              return { status: 'claimed' };
+            },
+            setControl: async () => {},
+            releaseControl: async () => { released++; },
+            consumeConsent: async () => true,
+            acceptEvent: async () => ({ status: 'accepted' })
+          },
+          sleep: async () => { revoked = true; }
+        }
+      });
+      const result = await h.adapter.executeControl('sess-owner', request);
+      const code = ['membership', 'identity', 'role', 'ai', 'auth_error'].includes(failure)
+        ? 'unauthenticated'
+        : failure.startsWith('policy') ? 'forbidden' : 'approval_required';
+      assert.equal(result.code, code, `${stage}/${failure}`);
+      assert.equal(attempts, stage === 'backoff' ? 1 : 0, `${stage}/${failure} dispatch`);
+      assert.equal(released, 1, `${stage}/${failure} claim released`);
+      assert.equal(h.auditLogs.at(-1).code, code);
+      assert.doesNotMatch(JSON.stringify(result) + JSON.stringify(h.auditLogs), /private .* failure/);
+    }
+  }
+});
+
+test('revocation during the final approval check denies dispatch and released claims can recover', async () => {
+  for (const boundary of ['membership', 'policy', 'release_failure']) {
+    let revoked = false;
+    let approvalChecks = 0;
+    let claimed = false;
+    const failRelease = boundary === 'release_failure';
+    const h = createHarness({
+      options: {
+        authenticate: async () => revoked && boundary !== 'policy' ? null : { id: 'owner-1', role: 'owner' },
+        authorizeDevice: async () => !(revoked && boundary === 'policy'),
+        verifyApproval: async () => {
+          if (++approvalChecks === 2) revoked = true;
+          return true;
+        },
+        ...(failRelease ? {
+          store: {
+            claimControl: async () => {
+              if (claimed) return { status: 'in_progress' };
+              claimed = true;
+              return { status: 'claimed' };
+            },
+            releaseControl: async () => { throw Error('private storage failure'); },
+            setControl: async () => {},
+            consumeConsent: async () => true,
+            acceptEvent: async () => ({ status: 'accepted' })
+          }
+        } : {})
+      }
+    });
+    const request = {
+      deviceId: 'nest-thermostat-living', command: 'thermostat.set_mode', params: { mode: 'COOL' },
+      requestId: `final-approval-${boundary}`, approval: { approved: true }
+    };
+    const denied = await h.adapter.executeControl('sess-owner', request);
+    assert.equal(denied.code, boundary === 'policy' ? 'forbidden' : 'unauthenticated');
+    assert.equal(h.calls.execute, 0);
+    assert.equal(h.auditLogs.at(-1).code, denied.code);
+    assert.doesNotMatch(JSON.stringify(denied), /private storage/);
+    revoked = false;
+    if (failRelease) {
+      const blocked = await h.adapter.executeControl('sess-owner', request);
+      assert.equal(blocked.code, 'in_progress');
+      assert.equal(h.calls.execute, 0);
+    } else {
+      const recovered = await h.adapter.executeControl('sess-owner', request);
+      assert.equal(recovered.ok, true);
+      assert.equal(recovered.replayed, false);
+      assert.equal(h.calls.execute, 1);
+    }
+  }
+});
+
 test('authentication, room isolation, and default-deny authorization protect reads and controls', async () => {
   const h = createHarness();
   assert.equal(h.adapter.isEnabled(), true);

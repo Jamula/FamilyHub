@@ -2,12 +2,16 @@ import test from 'node:test';import assert from 'node:assert/strict';
 import {privateAI} from '../src/private-ai.js';
 import {validateReminder,reminderAPI,deliverDue} from '../src/reminders.js';
 import {accessToken,seal,open,googleAPI} from '../src/google.js';
-const owner={email:'cjamula@gmail.com',role:'owner'},child={email:'iyanah.j11@gmail.com',role:'child'};
+import {people} from '../src/policy.js';
+import {DatabaseSync} from 'node:sqlite';
+import {readFileSync,readdirSync} from 'node:fs';
+import {api} from '../src/worker.js';
+const owner={email:people.cyrus.email,role:'owner'},child={email:people.iyanah.email,role:'child'};
 const googleConfig={GOOGLE_ENABLED:'true',GOOGLE_CLIENT_ID:'test-client',GOOGLE_CLIENT_SECRET:'test-secret',GOOGLE_VAULT_KEY:'test-key'};
 const req=(path,body)=>new Request('https://hub.test/api/'+path,{method:'POST',headers:{origin:'https://hub.test','content-type':'application/json'},body:JSON.stringify(body)});
 test('private AI rejects family roles and missing consent before record access',async()=>{
  let reads=0;const read=async()=>{reads++;};
- for(const u of [child,{email:'anhaita.jamula@gmail.com',role:'parent'}])assert.equal((await privateAI(req('private-ai',{}),{},u,read)).status,403);
+ for(const u of [child,{email:people.anhaita.email,role:'parent'}])assert.equal((await privateAI(req('private-ai',{}),{},u,read)).status,403);
  assert.equal((await privateAI(req('private-ai',{question:'hello',recordId:'one'}),{},owner,read)).status,400);assert.equal(reads,0);
 });
 test('private AI rejects disabled Google before accessing a private record or AI',async()=>{
@@ -34,7 +38,8 @@ test('reminders require owner, explicit room visibility, future offset and bound
  assert.equal((await reminderAPI(req('reminders',{}),{},child)).status,403);
  const now=Date.now(),p={room:'parents',content:'Synthetic reminder',due:new Date(now+60000).toISOString(),confirmRoomVisibility:true};assert.equal(validateReminder(p,now).room,'parents');
  for(const patch of [{room:'other'},{confirmRoomVisibility:false},{due:'2026-11-01T10:00:00'},{due:new Date(now-1).toISOString()},{content:'x'.repeat(501)}])assert.throws(()=>validateReminder({...p,...patch},now));
- let statements=[];await deliverDue({DB:{prepare(s){statements.push(s);return {bind(){return {};}}},async batch(s){assert.equal(s.length,2);}}});assert.match(statements[0],/INSERT OR IGNORE/);assert.match(statements[1],/EXISTS/);
+ let statements=[];await deliverDue({DB:{prepare(s){statements.push(s);return {bind(){return {};}}},async batch(s){assert.equal(s.length,4);}}});assert.match(statements[0],/INSERT OR IGNORE/);assert.match(statements[1],/EXISTS/);
+ assert.match(statements[2],/^DELETE FROM push_deliveries WHERE notice LIKE 'reminder:parking:%' AND/);assert.match(statements[3],/^DELETE FROM notifications WHERE id LIKE 'reminder:parking:%' AND/);
 });
 test('expired access token refreshes encrypted credentials without widening scopes',async()=>{
  const originalFetch=globalThis.fetch;const env={GOOGLE_ENABLED:'true',GOOGLE_VAULT_KEY:btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))),GOOGLE_CLIENT_ID:'synthetic-client',GOOGLE_CLIENT_SECRET:'synthetic-secret'};
@@ -43,4 +48,56 @@ test('expired access token refreshes encrypted credentials without widening scop
  try{globalThis.fetch=async(url,init)=>{assert.equal(url,'https://oauth2.googleapis.com/token');assert.equal(init.redirect,'manual');assert.equal(init.body.get('grant_type'),'refresh_token');assert.equal(init.body.has('scope'),false);return new Response(JSON.stringify({access_token:'new',expires_in:3600}));};assert.equal(await accessToken(env,owner),'new');const t=await open(env,saved,'google:'+owner.email);assert.equal(t.refresh_token,'synthetic-refresh');assert.equal(t.access_token,'new');assert.ok(t.expires>Date.now());
  saved=undefined;globalThis.fetch=async()=>new Response(JSON.stringify({error:'invalid_grant'}),{status:400});await assert.rejects(accessToken(env,owner),/Reconnect Google/);assert.equal(saved,undefined);
  }finally{globalThis.fetch=originalFetch;}
+});
+function quotaFixture(t){
+ const sql=new DatabaseSync(':memory:');t.after(()=>sql.close());
+ for(const name of readdirSync(new URL('../migrations/',import.meta.url)).sort())sql.exec(readFileSync(new URL('../migrations/'+name,import.meta.url),'utf8'));
+ const DB={prepare(query){
+  const bound=(args=[])=>({
+   async first(){await new Promise(resolve=>setImmediate(resolve));return sql.prepare(query).get(...args)??null;},
+   all:async()=>({results:sql.prepare(query).all(...args)}),run:async()=>sql.prepare(query).run(...args)
+  });
+  return {...bound(),bind:(...args)=>bound(args)};
+ }};
+ return {sql,env:{...googleConfig,AI_ENABLED:'true',DB}};
+}
+const privateQuestion={recordId:'selected',question:'When?',confirmPrivateAI:true};
+const quotaOwner={...owner,name:'Synthetic owner'};
+const syntheticRecord=async()=>({title:'Synthetic',sourceId:'synthetic-source',modified:'synthetic-version',content:'Synthetic evidence'});
+test('shared chat and private AI callers compete for the final reservation and recover on UTC rollover',async t=>{
+ const now=Date.UTC(2026,0,1,23,59,59);t.mock.timers.enable({apis:['Date'],now});
+ const f=quotaFixture(t);f.sql.prepare('INSERT INTO usage(day,calls) VALUES(?,?)').run('2026-01-01',79);
+ let calls=0;f.env.AI={async run(){calls++;return {response:'Synthetic response'};}};
+ const responses=await Promise.all([api(req('chat',{content:'Synthetic question'}),f.env,quotaOwner),privateAI(req('private-ai',privateQuestion),f.env,owner,syntheticRecord)]);
+ assert.deepEqual(responses.map(r=>r.status).sort(),[200,429]);assert.equal(calls,1);
+ for(const response of [await api(req('chat',{content:'Denied question'}),f.env,quotaOwner),await privateAI(req('private-ai',privateQuestion),f.env,owner,syntheticRecord)])assert.equal(response.status,429);
+ assert.equal(calls,1);assert.equal(f.sql.prepare("SELECT count(*) AS n FROM messages WHERE content='Denied question'").get().n,0);
+ assert.equal(f.sql.prepare("SELECT calls FROM usage WHERE day='2026-01-01'").get().calls,80);
+ t.mock.timers.tick(1000);
+ assert.equal((await privateAI(req('private-ai',privateQuestion),f.env,owner,syntheticRecord)).status,200);
+ assert.equal(calls,2);assert.equal(f.sql.prepare("SELECT calls FROM usage WHERE day='2026-01-02'").get().calls,1);
+});
+test('caller provider failures consume bounded reservations without fallback, tools or duplicate external actions',async t=>{
+ const f=quotaFixture(t);let calls=0;
+ for(const invalid of [false,true]){
+  f.env.AI={async run(_model,prompt){calls++;assert.equal(prompt.max_tokens,700);assert.equal(prompt.tools,undefined);if(!invalid)throw Error('synthetic provider unavailable');return {response:null};}};
+  const chat=await api(req('chat',{content:'Synthetic question'}),f.env,quotaOwner);
+  const privateResponse=await privateAI(req('private-ai',privateQuestion),f.env,owner,syntheticRecord);
+  for(const response of [chat,privateResponse]){assert.equal(response.status,503);assert.match((await response.json()).error,/no paid fallback/i);}
+ }
+ assert.equal(calls,4);assert.equal(f.sql.prepare('SELECT calls FROM usage').get().calls,4);
+ assert.equal(f.sql.prepare("SELECT count(*) AS n FROM messages WHERE author='Coordinator'").get().n,0);
+ assert.equal(f.sql.prepare('SELECT count(*) AS n FROM messages').get().n,2,'only the two submitted shared messages are retained');
+});
+test('disabled AI and quota storage failure never invoke a provider through either caller',async t=>{
+ const f=quotaFixture(t);let calls=0;f.env.AI={run(){calls++;assert.fail('no model request');}};
+ f.env.AI_ENABLED='false';
+ assert.equal((await api(req('chat',{content:'Synthetic'}),f.env,quotaOwner)).status,503);
+ assert.equal((await privateAI(req('private-ai',privateQuestion),f.env,owner,syntheticRecord)).status,503);
+ assert.equal(f.sql.prepare('SELECT count(*) AS n FROM usage').get().n,0);
+ f.env.AI_ENABLED='true';const prepare=f.env.DB.prepare;
+ f.env.DB.prepare=query=>{if(query.startsWith('INSERT INTO usage'))throw Error('synthetic quota unavailable');return prepare(query);};
+ await assert.rejects(api(req('chat',{content:'Synthetic'}),f.env,quotaOwner),/synthetic quota unavailable/);
+ await assert.rejects(privateAI(req('private-ai',privateQuestion),f.env,owner,syntheticRecord),/synthetic quota unavailable/);
+ assert.equal(calls,0);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM messages').get().n,0);
 });

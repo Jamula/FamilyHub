@@ -29,7 +29,7 @@ fixtures, merged building blocks, PR automation or a successful build for either
 
 ## Current functionality
 
-This capability snapshot reflects checks made **2026-10-27**. The issue backlog was reconciled **2026-11-23**, but prior production observations were not all repeated. Runtime settings confirmed
+This capability snapshot reflects checks made **2026-10-27**. The roadmap inventory was refreshed **2026-12-12**, without repeating those production observations. Runtime settings confirmed
 `AI_ENABLED`, `FEEDBACK_ENABLED` and `TELEMETRY_ENABLED` as true, with database,
 Workers AI and asset bindings present. A flag or binding establishes configuration,
 not successful delivery or end-to-end acceptance. Check the linked issues and
@@ -40,7 +40,7 @@ documents describe their implementation-time state.
 | --- | --- | --- |
 | Restricted web app and role/room checks | Available behind Cloudflare Access; signed identity verified server-side | Owner checks passed; actual other-member sign-in/role checks remain [#5](https://github.com/cyrusjamula/family-hub/issues/5) |
 | Family/Parents chat and coordinator AI | Web path available; bounded Workers AI calls and persisted room history | This is the Hub's coordinator, not calls into members' ChatGPT/Copilot chats; no paid fallback |
-| Tasks, provenance, versions, owner decisions and results | Implemented web workflow; assistant selection prepares a manual handoff | AI-native task read/write and actual family adoption remain [#34](https://github.com/cyrusjamula/family-hub/issues/34), [#36](https://github.com/cyrusjamula/family-hub/issues/36), [#37](https://github.com/cyrusjamula/family-hub/issues/37) |
+| Tasks, provenance, versions, owner decisions and results | Implemented web workflow; assistant selection prepares a manual handoff | AI-native task read/write proof remains under [#36](https://github.com/Jamula/FamilyHub/issues/36); actual family adoption remains under [#37](https://github.com/Jamula/FamilyHub/issues/37) |
 | Google connection | Owner-only connection; approved-root metadata and existing Family calendar reads previously verified | No general inbox reading, Drive editing or sharing administration; calendar permission cleanup and long-term renewal remain [#10](https://github.com/cyrusjamula/family-hub/issues/10), [#9](https://github.com/cyrusjamula/family-hub/issues/9) |
 | Calendar/email actions | Owner-only exact-payload approval and one-shot execution controls | Preparing or approving a task sends nothing; each external action needs its own approval; no booking/purchase endpoint |
 | Private records | Encrypted owner-only import and per-question AI consent implemented | Harmless-document live acceptance remains [#8](https://github.com/cyrusjamula/family-hub/issues/8); do not use sensitive records as test data |
@@ -52,6 +52,12 @@ documents describe their implementation-time state.
 | PR maintenance and delivery | GitHub validation/review automation and native Cloudflare build pipeline exist | Preserve the owner's auto-merge policy and required checks; PR automation is not live factory acceptance |
 
 ## How to use the available Hub
+
+**Unactivated candidate:** the [private card-benefits dashboard](docs/BENEFITS.md)
+adds owner-only manual entry/import, encrypted persistence, exact-review
+confirmations and opt-in private in-app reminders behind default-off
+`BENEFITS_ENABLED`. No live provider account, remote migration or deployment is
+included; this is not part of the production capability snapshot above.
 
 Sign in with your own approved account. Family content is visible to current family
 members; Parents content is limited to the adults. Owner-only Google credentials,
@@ -105,6 +111,10 @@ The factory's future provider adapter must not receive production data or creden
 
 ## Repository map
 
+For scheduled reminders, shared AI quotas and Google reconnect recovery, see
+[background reliability and acceptance](docs/BACKGROUND-RELIABILITY.md). Synthetic
+tests do not establish unattended production delivery or long-term OAuth renewal.
+
 | Path | Responsibility |
 | --- | --- |
 | `AGENTS.md` | Authorization, privacy, testing and operational rules for agents |
@@ -112,6 +122,7 @@ The factory's future provider adapter must not receive production data or creden
 | `src/tasks.js`, `src/actions.js`, `src/feedback.js` | Tasks/decisions, exact external actions and private/public feedback boundary |
 | `src/google.js`, `src/private-ai.js`, `src/vault.js` | Owner Google access, per-question private AI and sensitive-field encryption |
 | `src/reminders.js`, `src/push.js`, `src/telemetry.js` | Background notices, opt-in push and restricted diagnostics |
+| `src/benefits/`, `public/benefits.*` | Default-off owner-private manual benefits integration; [contract and rollout limits](docs/BENEFITS.md) |
 | `src/integrations/` | Unmounted AI-native authorization/gateway building blocks |
 | `src/factory-d1-*.js`, `scripts/factory-*.mjs` | Disabled/unbound durable factory components, planning and provider-read tooling |
 | `public/` | Browser UI and service worker; validated builds regenerate embedded assets |
@@ -120,38 +131,60 @@ The factory's future provider adapter must not receive production data or creden
 | `scripts/`, `.github/workflows/` | Runtime validation, asset/build/deploy commands and repository automation |
 | `docs/` | Detailed contracts, runbooks, capability evidence and limitations |
 
-## Approved M0–M4 MVP roadmap (November 23, 2026)
+## M0–M4 roadmap and evidence baseline (December 12, 2026)
 
-The [approved plan](https://github.com/cyrusjamula/family-hub/issues/12) runs
-M0 stability/version/docs; M1 an actual authenticated ChatGPT round trip;
-M2 a verified family coordination pilot; M3 one accepted feedback-to-fix cycle;
-M4 two safe parallel agent tasks. Muse feasibility runs in parallel and does not
-block M1; smart-home adapters are post-MVP work.
+The [current roadmap](https://github.com/Jamula/FamilyHub/issues/12) retains
+M0 stability/review/version hygiene; M1 an actual authenticated AI-client round
+trip, with ChatGPT the first candidate; M2 a verified family coordination pilot;
+M3 one accepted feedback-to-fix cycle; M4 two safe parallel agent tasks.
+These are delivery stages, not replacements for the four GitHub milestones.
 
-Open [PR #90](https://github.com/cyrusjamula/family-hub/pull/90) and
-[PR #91](https://github.com/cyrusjamula/family-hub/pull/91) still require exact-head
-review and merge validation. Review gate enforcement remains under [#81](https://github.com/cyrusjamula/family-hub/issues/81).
-This plan does not authorize paid usage, secrets, deployment or a release tag.
+The dated GitHub inventory is **29 open issues and no open PRs**; it is not an
+automatically synchronized counter or proof of product acceptance. Versioning
+[#93](https://github.com/Jamula/FamilyHub/issues/93) is closed. Capability spike
+[#34](https://github.com/Jamula/FamilyHub/issues/34) is also closed, but its latest
+returned comments establish synthetic tests, not an actual Family Hub client
+read/write trial. Preserve that missing evidence before accepting M1 or #36.
+
+Review enforcement [#81](https://github.com/Jamula/FamilyHub/issues/81) remains
+open. The current native ruleset requires one approval, last-push approval,
+stale-approval dismissal, resolved conversations and strict `validate`, with no
+bypass actors. Do not restore the retired `copilot-review` status or legacy merge
+workflow. Merged [PR #125](https://github.com/Jamula/FamilyHub/pull/125) has only
+COMMENTED reviews in the returned review record; a qualifying exact-head approval
+and complete positive-probe evidence are not established by this refresh.
+This is an evidence gap, not a conclusion that protection was bypassed.
+
+Muse, smart-home, benefits and parking discovery are separate candidate lanes,
+not new MVP blockers unless explicitly selected. This documentation authorizes
+no child implementation, live agent, paid usage, credential/access change,
+merge, deployment, migration or release.
 
 ## Roadmap and dependency order
 
-GitHub issues are the live plan. [#12](https://github.com/cyrusjamula/family-hub/issues/12)
-orders both goals; [#11](https://github.com/cyrusjamula/family-hub/issues/11) and
-[#16](https://github.com/cyrusjamula/family-hub/issues/16) track outcomes rather than
-individual implementation scopes. Closed contract/input-audit issues [#35](https://github.com/cyrusjamula/family-hub/issues/35)
-and [#39](https://github.com/cyrusjamula/family-hub/issues/39) do not authorize execution.
-Provider-readiness [#38](https://github.com/cyrusjamula/family-hub/issues/38) was reopened
-on 2026-11-23 for unresolved provider, cost and cancellation acceptance.
+GitHub issues are the live plan. [#12](https://github.com/Jamula/FamilyHub/issues/12)
+orders both goals; [#11](https://github.com/Jamula/FamilyHub/issues/11) and
+[#16](https://github.com/Jamula/FamilyHub/issues/16) track outcomes rather than
+individual implementation scopes. Closed contract/input-audit issues
+[#35](https://github.com/Jamula/FamilyHub/issues/35) and
+[#39](https://github.com/Jamula/FamilyHub/issues/39) do not authorize execution.
+Provider-readiness [#38](https://github.com/Jamula/FamilyHub/issues/38) remains
+open for entitlement, hard no-overage and cancellation proof.
 
 | Track | Next sequence and release gate |
 | --- | --- |
-| AI-native family coordination | [#34](https://github.com/cyrusjamula/family-hub/issues/34) actual client capability → [#36](https://github.com/cyrusjamula/family-hub/issues/36) smallest verified integration → [#37](https://github.com/cyrusjamula/family-hub/issues/37) useful family pilot and repeat use |
-| Software factory | [#40](https://github.com/cyrusjamula/family-hub/issues/40) safe single-agent runtime → [#42](https://github.com/cyrusjamula/family-hub/issues/42) one deployed, user-accepted fix → [#43](https://github.com/cyrusjamula/family-hub/issues/43) two independent accepted tasks |
-| Feedback input | [#31](https://github.com/cyrusjamula/family-hub/issues/31) verified publication/recovery + [#41](https://github.com/cyrusjamula/family-hub/issues/41) consented AI-origin feedback feed the full #42 cycle. A core factory trial may first use an existing sanitized issue. |
-| Supporting live checks | [#5](https://github.com/cyrusjamula/family-hub/issues/5) member access and [#10](https://github.com/cyrusjamula/family-hub/issues/10) Google permissions support the pilot; [#7](https://github.com/cyrusjamula/family-hub/issues/7)/[#9](https://github.com/cyrusjamula/family-hub/issues/9) cover devices/background delivery. [#8](https://github.com/cyrusjamula/family-hub/issues/8) private records and [#51](https://github.com/cyrusjamula/family-hub/issues/51) smart home follow when needed. |
+| AI-native family coordination | Reconcile closed [#34](https://github.com/Jamula/FamilyHub/issues/34)'s missing real-client proof → [#36](https://github.com/Jamula/FamilyHub/issues/36) smallest verified integration → [#37](https://github.com/Jamula/FamilyHub/issues/37) useful family pilot and repeat use → #11 outcome acceptance. |
+| Software factory | [#38](https://github.com/Jamula/FamilyHub/issues/38) provider/cost/stop readiness + [#40](https://github.com/Jamula/FamilyHub/issues/40) safe single-agent runtime → [#42](https://github.com/Jamula/FamilyHub/issues/42) full deployed, user-accepted cycle → [#43](https://github.com/Jamula/FamilyHub/issues/43) two independent accepted tasks → #16 outcome acceptance. |
+| Feedback input | [#31](https://github.com/Jamula/FamilyHub/issues/31) verified publication/recovery + [#41](https://github.com/Jamula/FamilyHub/issues/41) consented AI-origin feedback feed full #42 acceptance. Its separately approved core checkpoint may first use an existing sanitized issue; that checkpoint alone does not close #42 or unlock #43. |
+| Supporting live checks | [#5](https://github.com/Jamula/FamilyHub/issues/5) member access and [#10](https://github.com/Jamula/FamilyHub/issues/10) source permissions support the selected pilot; [#7](https://github.com/Jamula/FamilyHub/issues/7)/[#9](https://github.com/Jamula/FamilyHub/issues/9) cover devices/background delivery. [#8](https://github.com/Jamula/FamilyHub/issues/8) private records are not a default pilot dependency. |
+| Optional clients/devices | [#92](https://github.com/Jamula/FamilyHub/issues/92) Muse, [#51](https://github.com/Jamula/FamilyHub/issues/51) Nest/Alexa, [#88](https://github.com/Jamula/FamilyHub/issues/88) Amcrest and [#89](https://github.com/Jamula/FamilyHub/issues/89) Blink/Ring require supported capabilities and explicit activation decisions. |
+| Benefits discovery candidate | [#106](https://github.com/Jamula/FamilyHub/issues/106) groups provider discovery #107–#110, reconciliation [#111](https://github.com/Jamula/FamilyHub/issues/111) and dashboard [#112](https://github.com/Jamula/FamilyHub/issues/112). Verify supported/manual paths before integration; no financial-data access or purchases are part of the roadmap refresh. |
+| Parking discovery candidate | [#113](https://github.com/Jamula/FamilyHub/issues/113) requires supported PayByPhone/app fallback, exact vehicle/zone/cost confirmation, duplicate-payment prevention and reminders; no real charge or location access is authorized. |
 
-Advance independent engineering in parallel. Do not raise live concurrency, close
-goal trackers, or claim adoption merely because code merged or CI passed.
+Advance only approved, non-overlapping engineering scopes within verified capacity.
+Live coding remains limited to one until the full #42 cycle is accepted; a
+separately approved #43 trial can then prove the two-task gate. Do not close goal
+trackers or claim adoption merely because code merged or CI passed.
 
 ## Install and validate locally
 

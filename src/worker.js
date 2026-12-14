@@ -1,4 +1,6 @@
 import {taskAPI} from './tasks.js';
+import {createBenefitsAPI} from './benefits/api.js';
+import {parkingAPI} from './integrations/parking-api.js';
 import {feedbackAPI} from './feedback.js';
 import {instrumentRequest,instrumentScheduled,diagnosticsAPI,browserDiagnosticsAPI} from './telemetry.js';
 import {pushAPI,publishNotices} from './push.js';
@@ -7,6 +9,8 @@ import {reserveAI} from './quota.js';
 import {reminderAPI,deliverDue} from './reminders.js';
 import {actionAPI} from './actions.js';
 import {googleAPI} from './google.js';
+import {benefitsAPI} from './benefits/private-api.js';
+import {deliverPrivateBenefitsReminders} from './benefits/reminders.js';
 import {asset} from './assets.js';
 import {createRemoteJWKSet,jwtVerify} from 'jose';
 import {directory,allowRoom,canApprove,model,systemPrompt} from './policy.js';
@@ -24,9 +28,10 @@ export async function authenticate(request,env){
  return user;
 }
 const auditedRoutes=new Set(['/api/tasks/create','/api/tasks/update','/api/feedback/submit','/api/feedback/preview','/api/feedback/publish','/api/feedback/reject','/api/feedback/reconcile','/api/chat','/api/propose','/api/approve','/api/actions/propose','/api/actions/execute','/api/reminders','/api/reminders/cancel','/api/push/subscribe','/api/push/disable','/api/push/test','/api/private-ai','/api/google/connect','/api/google/disconnect','/api/google/import','/api/google/callback']);
+for(const path of ['/api/benefits/private/preview','/api/benefits/private/commit','/api/benefits/private/notices/acknowledge'])auditedRoutes.add(path);
 export async function auditIdentity(request,env,user){
  const url=new URL(request.url);
- if(!auditedRoutes.has(url.pathname)||!(request.method==='POST'||url.pathname==='/api/google/callback'&&request.method==='GET'))return;
+ if((!auditedRoutes.has(url.pathname)&&!['/api/parking/prepare','/api/parking/record','/api/parking/extend','/api/parking/cancel'].includes(url.pathname))||!(request.method==='POST'||url.pathname==='/api/google/callback'&&request.method==='GET'))return;
  if(request.method==='POST'&&request.headers.get('origin')!==url.origin)return;
  // Record the authenticated attempt before side effects; this is not proof of success.
  // No payload, question, query string, OAuth code, token or private content is stored.
@@ -34,6 +39,9 @@ export async function auditIdentity(request,env,user){
 }
 export async function api(request,env,user,ctx,id){
  const url=new URL(request.url), path=url.pathname;
+ if(path==='/api/benefits/private'||path.startsWith('/api/benefits/private/'))return benefitsAPI(request,env,user);
+ if(path==='/api/benefits'||path.startsWith('/api/benefits/'))return createBenefitsAPI({enabled:env.BENEFITS_DASHBOARD_ENABLED==='true'})(request,user);
+ if(path==='/api/parking'||path.startsWith('/api/parking/'))return parkingAPI(request,env,user);
  if(path==='/api/tasks'||path.startsWith('/api/tasks/'))return taskAPI(request,env,user);
  if(path==='/api/feedback'||path.startsWith('/api/feedback/'))return feedbackAPI(request,env,user);
  if(path==='/api/diagnostics/browser')return browserDiagnosticsAPI(request,env,user,{id,ctx});
@@ -86,9 +94,26 @@ export async function api(request,env,user,ctx,id){
 export async function serveRequest(request,env,ctx,id){
  let user;try{user=await authenticate(request,env);}catch{return json({error:'Private app: verified family sign-in required.'},401);}
  try{
+ let pathname;
+ try{pathname=decodeURIComponent(new URL(request.url).pathname);}catch(error){if(error instanceof URIError)return json({error:'Invalid request path.',code:'invalid_path'},400);throw error;}
+ if(/^\/benefits(?:\.html)?\/?$/.test(pathname)){
+  if(user.role!=='owner')return json({error:'Owner access required'},403);
+  if(env.BENEFITS_ENABLED!=='true')return json({error:'Benefits are disabled'},503);
+ }
  await auditIdentity(request,env,user);
  const response=new URL(request.url).pathname.startsWith('/api/')?await api(request,env,user,ctx,id):(env.ASSETS?await env.ASSETS.fetch(request):asset(request));
  const secured=new Response(response.body,response);secured.headers.set('cache-control','no-store');secured.headers.set('x-content-type-options','nosniff');secured.headers.set('referrer-policy','no-referrer');secured.headers.set('content-security-policy',"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");return secured;
  }catch{return json({error:'Service unavailable. If you submitted an external action, its result may be uncertain; check Google before creating another action.'},503);}
 }
-export default {async scheduled(_event,env,ctx){ctx.waitUntil(instrumentScheduled(env,async()=>{await deliverDue(env);await publishNotices(env);}));},async fetch(request,env,ctx){return instrumentRequest(request,env,ctx,id=>serveRequest(request,env,ctx,id));}};
+export async function deliverScheduled(env,{now=()=>Date.now()}={}){
+ let sharedFailed=false;
+ try{await deliverDue(env);await publishNotices(env);}catch(error){sharedFailed=true;throw error;}finally{
+  if(env.BENEFITS_ENABLED==='true'){
+   try{await deliverPrivateBenefitsReminders(env,{now});}catch{
+    console.error(JSON.stringify({event:'benefits_reminder_failed'}));
+    if(!sharedFailed)throw Error('Benefits reminder scheduling failed');
+   }
+  }
+ }
+}
+export default {async scheduled(_event,env,ctx){ctx.waitUntil(instrumentScheduled(env,()=>deliverScheduled(env)));},async fetch(request,env,ctx){return instrumentRequest(request,env,ctx,id=>serveRequest(request,env,ctx,id));}};

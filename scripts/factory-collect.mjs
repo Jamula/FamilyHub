@@ -3,6 +3,8 @@ import {fileURLToPath} from 'node:url';
 import {factoryPolicy,planFactory,issueScopeDigest,issueWorkScope} from './factory-plan.mjs';
 
 const root='https://api.github.com/repos/'+factoryPolicy.repository;
+// Historical references can add conflict locks, never authorize snapshots or work.
+const conflictRepositories=new Set([factoryPolicy.repository.toLowerCase(),'cyrusjamula/family-hub']);
 const isNumber=n=>Number.isSafeInteger(n)&&n>0;
 const isReady=issue=>(issue.labels||[]).some(l=>(typeof l==='string'?l:l.name)==='agent-ready');
 export async function collectFactorySnapshot({token,send=fetch}={}){
@@ -47,7 +49,7 @@ export async function collectFactorySnapshot({token,send=fetch}={}){
   if(files.length!==detail.changed_files)throw Error('Truncated pull request file scope');
   const current=(await get('/pulls/'+pr.number)).data;if(current.head?.sha!==detail.head.sha||current.base?.sha!==detail.base?.sha||current.base?.ref!==detail.base?.ref||current.changed_files!==detail.changed_files||current.state!=='open')throw Error('Pull request changed while collecting');
   const closingReferences=(current.body||'').matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#([1-9]\d*)\b|https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/([1-9]\d*)\b)/gi);
-  const relatedIssues=[...closingReferences].filter(m=>!(m[1]||m[3])||(m[1]||m[3]).toLowerCase()===factoryPolicy.repository.toLowerCase()).map(m=>Number(m[2]||m[4]));
+  const relatedIssues=[...closingReferences].filter(m=>!(m[1]||m[3])||conflictRepositories.has((m[1]||m[3]).toLowerCase())).map(m=>Number(m[2]||m[4]));
   active.push({issue:pr.number,relatedIssues,files:[...new Set(files.flatMap(file=>[file.filename,...(file.previous_filename?[file.previous_filename]:[])]))],state:current.draft===true&&current.user?.type==='Bot'?'running':'review'});
  }
  return {repository:factoryPolicy.repository,issues:[...issues.values()],active};
