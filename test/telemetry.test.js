@@ -7,6 +7,8 @@ import {diagnosticMetadata,storeDiagnostic,instrumentRequest,instrumentScheduled
 import {member,people} from '../src/policy.js';
 import {generateKeyPair,exportJWK,SignJWT} from 'jose';
 import worker from '../src/worker.js';
+import {createBenefitsAPI} from '../src/benefits/api.js';
+import {OWNER as benefitsOwner} from './fixtures/benefits.mjs';
 const owner=member(people.cyrus.email),child=member(people.iyanah.email);
 function fixture(){
  const sql=new DatabaseSync(':memory:');sql.exec(readFileSync(new URL('../migrations/0008_diagnostics.sql',import.meta.url),'utf8'));
@@ -47,6 +49,63 @@ test('kill switch, successful requests, unauthenticated traffic and diagnostic l
   const response=await instrumentRequest(new Request('https://hub.test'+path),{...env,TELEMETRY_ENABLED:enabled},ctx,async()=>Response.json({error:'Safe'},{status}));assert.ok(response.headers.get('x-request-id'));
  }
  await drain();assert.equal(sql.prepare('SELECT count(*) AS n FROM diagnostics').get().n,0);sql.close();
+});
+test('opted-in benefits availability checks retain errors and references without writing diagnostics',async()=>{
+ const {sql,env,ctx,drain}=fixture();
+ try{
+  await Promise.all([false,true].flatMap(enabled=>['/api/benefits','/api/benefits/preview'].map(async path=>{
+   const req=new Request('https://hub.test'+path,path.endsWith('/preview')?{method:'POST',headers:{origin:'https://hub.test','content-type':'application/json'},body:'{}'}:{});
+   const response=await instrumentRequest(req,env,ctx,()=>createBenefitsAPI({enabled})(req,benefitsOwner));
+   assert.equal(response.status,503);assert.equal(response.headers.get('cache-control'),'no-store');assert.equal(response.headers.has('x-benefits-availability'),false);
+   const body=await response.json(),id=response.headers.get('x-request-id');
+   assert.equal(body.ok,false);assert.equal(body.requestId,id);assert.match(id,/^[a-f0-9-]{36}$/);
+   assert.equal(body.error,(enabled?'Benefit sources are not connected. Manual confirmation cannot yet be saved.':'Benefits dashboard is disabled. No sources were accessed.')+' [Reference: '+id+']');
+  })));
+  await drain();assert.equal(sql.prepare('SELECT count(*) AS n FROM diagnostics').get().n,0);
+ }finally{sql.close();}
+});
+test('benefits authorization and real loader failures remain observable despite client availability headers',async()=>{
+ const {sql,env,ctx,drain}=fixture();
+ try{
+  for(const path of ['/api/benefits','/api/benefits/preview'])for(const [user,loadSnapshot,status,category] of [
+   [{...benefitsOwner,role:'child'},undefined,403,'access_denied'],
+   [benefitsOwner,async()=>{throw Error('SYNTHETIC_PRIVATE_LOADER');},503,'service_error'],
+   [benefitsOwner,async()=>null,503,'service_error'],
+   [benefitsOwner,async()=>({benefits:[{}]}),503,'service_error']
+  ]){
+   const req=new Request('https://hub.test'+path,{method:path.endsWith('/preview')?'POST':'GET',headers:{origin:'https://hub.test','content-type':'application/json','x-benefits-availability':'disabled'},...(path.endsWith('/preview')?{body:'{}'}:{})});
+   const response=await instrumentRequest(req,env,ctx,()=>createBenefitsAPI({enabled:true,loadSnapshot})(req,user));
+   assert.equal(response.status,status);assert.equal((await response.text()).includes('SYNTHETIC_PRIVATE_LOADER'),false);
+   await drain();const row=sql.prepare('SELECT * FROM diagnostics WHERE id=?').get(response.headers.get('x-request-id'));
+   assert.equal(row.status,status);assert.equal(row.category,category);assert.equal(row.method,req.method);
+   assert.equal(JSON.stringify(row).includes('SYNTHETIC_PRIVATE_LOADER'),false);
+  }
+  const response=await instrumentRequest(new Request('https://hub.test/api/benefits',{headers:{'x-benefits-availability':'disabled'}}),env,ctx,async()=>{throw Error('SYNTHETIC_PRIVATE_SERVICE');});
+  assert.equal(response.status,503);assert.equal((await response.text()).includes('SYNTHETIC_PRIVATE_SERVICE'),false);
+  await drain();assert.equal(sql.prepare('SELECT category FROM diagnostics WHERE id=?').get(response.headers.get('x-request-id')).category,'unhandled');
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM diagnostics').get().n,9);
+ }finally{sql.close();}
+});
+test('availability markers cannot suppress unrelated routes, methods, statuses or unknown states',async()=>{
+ const {sql,env,ctx,drain}=fixture();
+ try{
+  for(const [path,method,status,availability] of [
+   ['/api/chat','GET',503,'disabled'],
+   ['/other','POST',503,'not-connected'],
+   ['/api/benefits/extra','GET',503,'disabled'],
+   ['/api/benefits','POST',503,'disabled'],
+   ['/api/benefits/preview','GET',503,'not-connected'],
+   ['/api/benefits','GET',403,'disabled'],
+   ['/api/benefits/preview','POST',502,'not-connected'],
+   ['/api/benefits','GET',503,'failed']
+  ]){
+   const response=await instrumentRequest(new Request('https://hub.test'+path,{method}),env,ctx,async()=>Response.json({error:'Safe failure'},{status,headers:{'x-benefits-availability':availability}}));
+   assert.equal(response.status,status);await drain();
+   const row=sql.prepare('SELECT status,method,category FROM diagnostics WHERE id=?').get(response.headers.get('x-request-id'));
+   assert.deepEqual({...row},{status,method,category:status===403?'access_denied':'service_error'});
+  }
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM diagnostics').get().n,8);
+ }finally{sql.close();}
 });
 test('unexpected exceptions expose only a safe reference and allowlisted category',async()=>{
  const {sql,env,ctx,drain}=fixture();const response=await instrumentRequest(new Request('https://hub.test/api/chat'),env,ctx,async()=>{throw Error('SYNTHETIC_PRIVATE_DOCUMENT');});await drain();

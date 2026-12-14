@@ -24,7 +24,7 @@ test('device subscription requires opt-in, encrypts endpoint, and cannot transfe
  const {sql,env}=await fixture();try{
   const owner=person('cyrus'),child=person('iyanah');assert.equal((await pushAPI(req('subscribe',{endpoint}),env,owner)).status,400);assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,0);
   assert.equal((await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,owner)).status,200);const row=sql.prepare('SELECT * FROM push_devices').get();assert.deepEqual(Object.keys(JSON.parse(row.endpoint)).sort(),['data','iv']);assert.notEqual(row.endpoint,JSON.stringify({endpoint}));assert.equal((await open(env,row.endpoint,'push:'+owner.email+':'+row.id)).endpoint,endpoint);
-  assert.equal((await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,child)).status,409);assert.equal((await pushAPI(req('disable',{endpoint}),env,child)).status,200);assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,1);
+  assert.equal((await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,child)).status,409);const wrongOwner=await pushAPI(req('disable',{endpoint}),env,child);assert.equal(wrongOwner.status,409);assert.deepEqual(await wrongOwner.json(),{error:'Disable notifications for the previous signed-in account first',disabled:false,ownershipConflict:true});assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,1);
   assert.equal((await pushAPI(req('test',{endpoint}),env,child)).status,429);assert.equal((await pushAPI(req('disable',{endpoint}),env,owner)).status,200);assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,0);
   assert.equal((await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,child)).status,200);assert.equal(sql.prepare('SELECT owner FROM push_devices').get().owner,child.email);
  }finally{sql.close();}
@@ -46,6 +46,68 @@ test('failed and retired push endpoints are not retried or exposed',async()=>{
   await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,person('cyrus'));sql.prepare('INSERT INTO notifications(id,room,content) VALUES(?,?,?)').run('notice','parents','Synthetic private');
   globalThis.fetch=async()=>{sends++;return new Response(null,{status});};await publishNotices(env);await publishNotices(env);assert.equal(sends,1);assert.equal(sql.prepare('SELECT state FROM push_deliveries').get().state,'failed');assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,status===404||status===410?0:1);
  }finally{globalThis.fetch=original;sql.close();}}
+});
+test('concurrent accounts cannot overwrite the winning endpoint encryption',async()=>{
+ const {sql,env}=await fixture();try{
+  const users=[person('cyrus'),person('iyanah')];
+  const responses=await Promise.all(users.map(user=>pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,user)));
+  assert.deepEqual(responses.map(r=>r.status).sort(),[200,409]);
+  const row=sql.prepare('SELECT * FROM push_devices').get();assert.equal(row.owner,users[responses.findIndex(r=>r.status===200)].email);
+  assert.equal((await open(env,row.endpoint,'push:'+row.owner+':'+row.id)).endpoint,endpoint);assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,1);
+ }finally{sql.close();}
+});
+test('concurrent device creation enforces five slots while permitting renewal at the cap',async()=>{
+ for(const initial of [0,4,5]){
+  const {sql,env}=await fixture();try{
+   const user=person('aarish');for(let i=0;i<initial;i++)await pushAPI(req('subscribe',{endpoint:endpoint+i,confirmNotifications:true}),env,user);
+   const attempts=Array.from({length:6},(_,i)=>({endpoint:endpoint+(initial+i)})),gate=Promise.withResolvers();
+   const pending=attempts.map((attempt,i)=>{
+    const request=req('subscribe',{endpoint:attempt.endpoint,confirmNotifications:true});
+    if(initial===0&&i===0){
+     const readBody=request.text.bind(request);request.text=async()=>{await gate.promise;return readBody();};
+    }
+    return pushAPI(request,env,user);
+   });
+   if(initial===0)await Promise.all(pending.slice(1)).finally(gate.resolve);
+   const responses=await Promise.all(pending);
+   assert.equal(responses.filter(r=>r.status===200).length,5-initial);assert.equal(responses.filter(r=>r.status===409).length,initial+1);assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,5);
+   if(initial===0)assert.equal(responses[0].status,409,'The first attempted endpoint loses admission');
+   const renewal=initial===5?endpoint+0:attempts[responses.findIndex(r=>r.status===200)].endpoint;
+   assert.equal((await pushAPI(req('subscribe',{endpoint:renewal,confirmNotifications:true}),env,user)).status,200);assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,5);
+  }finally{sql.close();}
+ }
+});
+test('disabled device cannot send a test or receive a later notice',async()=>{
+ const {sql,env}=await fixture(),original=globalThis.fetch;let sends=0;try{
+  const user=person('cyrus');await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,user);await pushAPI(req('disable',{endpoint}),env,user);
+  globalThis.fetch=async()=>{sends++;return new Response(null,{status:201});};
+  assert.equal((await pushAPI(req('test',{endpoint}),env,user)).status,429);sql.prepare('INSERT INTO notifications(id,room,content) VALUES(?,?,?)').run('after-disable','family','Synthetic notice');await publishNotices(env);assert.equal(sends,0);assert.equal(sql.prepare('SELECT count(*) AS n FROM push_devices').get().n,0);
+ }finally{globalThis.fetch=original;sql.close();}
+});
+test('push setup and malformed requests stop before database access',async()=>{
+ const user=person('iyanah'),env={PUSH_VAPID_JWK:'configured',get DB(){assert.fail('Rejected request must not access storage');}};
+ assert.equal((await pushAPI(new Request('https://hub.test/api/push/config'),{},user)).status,503);
+ const invalid=[
+  [new Request('https://hub.test/api/push/subscribe'),403],
+  [new Request('https://hub.test/api/push/subscribe',{method:'POST',headers:{origin:'https://hub.test'}}),415],
+  [new Request('https://hub.test/api/push/subscribe',{method:'POST',headers:{origin:'https://hub.test','content-type':'application/json'},body:'x'.repeat(3501)}),413],
+  [new Request('https://hub.test/api/push/subscribe',{method:'POST',headers:{origin:'https://hub.test','content-type':'application/json'},body:'{'}),400],
+  [req('subscribe',{endpoint:'https://untrusted.test/device',confirmNotifications:true}),400],
+  [req('unknown',{endpoint}),404]
+ ];
+ for(const [request,status] of invalid)assert.equal((await pushAPI(request,env,user)).status,status);
+});
+test('explicit push tests distinguish provider acceptance from failure and enforce cooldown',async()=>{
+ const {sql,env}=await fixture(),original=globalThis.fetch;try{
+  const user=person('iyanah'),config=await (await pushAPI(new Request('https://hub.test/api/push/config'),env,user)).json();assert.equal(config.configured,true);assert.match(config.publicKey,/^B[A-Za-z0-9_-]{86}$/);
+  await pushAPI(req('subscribe',{endpoint,confirmNotifications:true}),env,user);
+  for(const status of [201,503]){
+   sql.prepare('UPDATE push_devices SET last_test=0').run();let sends=0;
+   globalThis.fetch=async(url,init)=>{sends++;assert.equal(url,endpoint);assert.equal(init.body.byteLength,0);return new Response(null,{status});};
+   const response=await pushAPI(req('test',{endpoint}),env,user);assert.equal(response.status,status===201?200:502);assert.deepEqual(await response.json(),{accepted:status===201,status});
+   assert.equal((await pushAPI(req('test',{endpoint}),env,user)).status,429);assert.equal(sends,1);
+  }
+ }finally{globalThis.fetch=original;sql.close();}
 });
 
 async function parkingPushFixture(t,options){

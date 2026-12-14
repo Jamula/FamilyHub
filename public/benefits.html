@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>Private benefits - Family Hub</title>
+ <link rel="stylesheet" href="/benefits.css">
+</head>
+<body>
+ <main>
+  <a href="/">Back to Family Hub</a>
+  <h1>Private card benefits</h1>
+  <p>Owner-only. Manual evidence, no live account connections or external writes. Use only for existing plans; no purchase is necessary.</p>
+  <p id="identity" role="status">Verifying sign-in...</p>
+  <p id="error" role="alert"></p>
+  <section id="private-content" hidden>
+   <button id="refresh" type="button">Refresh</button>
+   <section aria-labelledby="totals-heading"><h2 id="totals-heading">Relevant balances by currency</h2><div id="totals"></div></section>
+   <section aria-labelledby="benefits-heading"><h2 id="benefits-heading">Benefits and evidence</h2><div id="benefits"></div></section>
+   <section aria-labelledby="notices-heading"><h2 id="notices-heading">Private reminders</h2><div id="notices"></div></section>
+   <details>
+    <summary>Add a manual benefit</summary>
+    <p>Amounts are integer cents. Statement/membership credits require exact UTC calendar monthly or annual windows. DoorDash promos require unit counts and per-order caps. Cash wallets are informational only.</p>
+    <form id="manual-form">
+     <label>Benefit ID <input id="benefit-id" required maxlength="80" pattern="[a-zA-Z][a-zA-Z0-9_-]*"></label>
+     <label>Opaque account ID (not card digits) <input id="account-id" required maxlength="80"></label>
+     <label>Card label <input id="card-label" required maxlength="160"></label>
+     <label>Title <input id="title" required maxlength="160"></label>
+     <label>Merchant <input id="merchant" required maxlength="80"></label>
+     <label>Category <input id="category" value="general" required maxlength="80"></label>
+     <label>Provider <select id="provider"><option>manual</option><option>cardpointers</option><option>uber</option><option>lyft</option><option>doordash</option></select></label>
+     <label>Promotion terms key <input id="terms-key" required maxlength="80"></label>
+     <label>Type <select id="type"><option value="statement_credit">Statement credit</option><option value="membership_credit">Membership credit</option><option value="wallet_credit">Wallet grant</option><option value="promo_credit">Promotion</option><option value="wallet_cash">Non-expiring wallet cash (informational)</option></select></label>
+     <label>Total cents <input id="total-cents" type="number" min="0" max="100000000" step="1" required></label>
+     <label>Currency <input id="currency" value="USD" required pattern="[A-Z]{3}" maxlength="3"></label>
+     <label>Cycle start (UTC ISO) <input id="cycle-start" required placeholder="2026-12-01T00:00:00Z"></label>
+     <label>Cycle end, exclusive (UTC ISO) <input id="cycle-end" required placeholder="2027-01-01T00:00:00Z"></label>
+     <label>Expiry (UTC ISO; blank uses cycle end, cash has no expiry) <input id="expiry"></label>
+     <label>Cadence <select id="cadence"><option>monthly</option><option>annual</option></select></label>
+     <label>Per-order cap cents (optional) <input id="per-order-cap" type="number" min="0" step="1"></label>
+     <label>Maximum redemption units <input id="max-redemptions" type="number" value="1" min="1" max="100" step="1" required></label>
+     <button type="submit">Review manual addition</button>
+    </form>
+   </details>
+   <details>
+    <summary>Review normalized JSON import</summary>
+    <p>Replaces the complete manual dataset and clears previous confirmations. At most 256 KiB and 500 combined records/aliases. Do not include raw statements, emails, card numbers, credentials, or personal identifiers.</p>
+    <label>Normalized JSON <textarea id="import-json" rows="10" spellcheck="false" autocomplete="off"></textarea></label>
+    <button id="preview-import" type="button">Review replacement</button>
+   </details>
+   <details>
+    <summary>Relevance and reminders</summary>
+    <form id="settings-form">
+     <label>Active subscriptions (comma-separated merchants) <input id="subscriptions"></label>
+     <label>Habit merchants (comma-separated) <input id="habit-merchants"></label>
+     <label>Habit categories (comma-separated) <input id="habit-categories"></label>
+     <label>Muted merchants (comma-separated) <input id="muted-merchants"></label>
+     <label>Muted categories (comma-separated) <input id="muted-categories"></label>
+     <label><input id="reminders-enabled" type="checkbox"> Enable generic owner-private in-app reminders. No email or push.</label>
+     <label>IANA timezone <input id="time-zone" value="UTC" required></label>
+     <label>Days before expiry <input id="expiry-days" type="number" value="5" min="1" max="31" required></label>
+     <label>Month-end lead days <input id="month-end-days" type="number" value="5" min="1" max="31" required></label>
+     <label>Minimum remaining cents <input id="minimum-cents" type="number" value="100" min="0" required></label>
+     <button type="submit">Review preferences</button>
+    </form>
+   </details>
+   <section id="review-panel" hidden aria-labelledby="review-heading">
+    <h2 id="review-heading">Review the exact change</h2>
+    <p id="review-warning"></p>
+    <pre id="review-content"></pre>
+    <label><input id="exact-consent" type="checkbox"> I approve this exact local record change. Imported evidence is my attestation, not provider-verified data.</label>
+    <button id="commit" type="button">Save reviewed change</button>
+    <button id="cancel-review" type="button">Discard review</button>
+   </section>
+  </section>
+ </main>
+ <script type="module" src="/private-benefits.js"></script>
+</body>
+</html>
