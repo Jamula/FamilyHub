@@ -43,7 +43,7 @@ The existing D1 binding, AI binding, runtime settings, protected workers.dev URL
 
 ## Change process
 
-Work on a branch and open a PR. Use the pinned Node runtime and run `npm run ci` before proposing a merge; restore dependencies when needed. The native production pipeline validates `main` again before deploying. PR-specific CI/status enforcement and branch rules must be verified separately; do not claim they exist from this document alone. The current repository ruleset requires independent approval, including approval of the most recent reviewable push by someone other than its pusher; do not assume owner status exempts a merge. Application approvals for sending emails/calendar events remain mandatory regardless of deployment automation.
+Work on a branch and open a PR. Use the pinned Node runtime, run `npm ci` to install locked dependencies, then run `npm run ci` before proposing a merge. The native production pipeline validates `main` again before deploying. PR-specific CI/status enforcement and branch rules must be verified separately; do not claim they exist from this document alone. The current repository ruleset requires independent approval, including approval of the most recent reviewable push by someone other than its pusher; do not assume owner status exempts a merge. Application approvals for sending emails/calendar events remain mandatory regardless of deployment automation.
 
 ### Native pull request review enforcement
 
