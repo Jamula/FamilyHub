@@ -94,6 +94,7 @@ export async function benefitsAPI(request, env, user, {now = () => Date.now(), s
    throw new BenefitsError('version_conflict', 409);
   }
   const proposed = nextState(state, review.action, body.payload, now());
+  await composeBenefits(proposed, user, now());
   if (review.expiresAt <= now()) throw new BenefitsError('review_expired', 403);
   const saved = await store.save(user.id, version, proposed, body.requestId, fingerprint);
   return json({ok: true, ...saved});

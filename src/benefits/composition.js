@@ -86,6 +86,7 @@ export function normalizeImport(raw, nowMs = Date.now()) {
   };
   if (!['manual', 'cardpointers', 'uber', 'lyft', 'doordash'].includes(result.provider) || !TYPES.includes(result.entitlementType) || !['monthly', 'annual'].includes(result.cadence) || typeof result.currency !== 'string' || !/^[A-Z]{3}$/.test(result.currency)) throw new BenefitsError('invalid_benefit');
   if (!Number.isInteger(result.maxRedemptions) || result.maxRedemptions < 1 || result.maxRedemptions > 100) throw new BenefitsError('invalid_redemption_count');
+  if (result.provider !== 'doordash' && result.entitlementType === 'promo_credit' && (result.maxRedemptions !== 1 || result.perOrderCapCents !== null)) throw new BenefitsError('unsupported_promo_units');
   if (result.cycleEnd <= result.cycleStart || (result.expiresAt !== null && (result.expiresAt <= result.cycleStart || result.expiresAt > result.cycleEnd))) throw new BenefitsError('invalid_cycle');
   if ((result.expiresAt === null) !== (result.entitlementType === 'wallet_cash')) throw new BenefitsError('invalid_expiry');
   if (['statement_credit', 'membership_credit'].includes(result.entitlementType)) {
@@ -244,7 +245,10 @@ export async function composeBenefits(state, actor, nowMs = Date.now()) {
    redemptionObservedAt = Date.parse(confirmation.observedAt);
    if (confirmation.remainingCents !== null) unutilizedValueCents = b.totalValueCents - redeemed - confirmation.remainingCents;
    else unutilizedValueCents = Math.max(unutilizedValueCents, confirmation.unutilizedValueCents ?? 0);
-   if (confirmation.status === 'verified_redeemed' || nowMs - Date.parse(confirmation.observedAt) <= DAY) {
+   if (redeemed + unutilizedValueCents > b.totalValueCents) throw new BenefitsError('conflicting_confirmation');
+   if (confirmation.status === 'verified_unused' && latestTracker?.kind === 'tracker_redeemed' && Date.parse(latestTracker.occurredAt) > Date.parse(confirmation.observedAt)) {
+    status = 'unverified'; remaining = null; reason = 'Newer redeemed tracker contradicts the unused confirmation';
+   } else if (confirmation.status === 'verified_redeemed' || nowMs - Date.parse(confirmation.observedAt) <= DAY) {
     status = confirmation.status;
     remaining = confirmation.remainingCents;
     reason = 'Owner manual confirmation';

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {benefitsAPI} from '../src/benefits/private-api.js';
 import {fixture, NOW, OWNER, benefit, evidence} from './benefits-fixtures.js';
+import {seal} from '../src/vault.js';
+import {digest} from '../src/benefits/storage.js';
 
 export function request(path = '', body, options = {}) {
  return new Request('https://hub.test/api/benefits/private' + path, {method: body === undefined ? 'GET' : 'POST', ...(body === undefined ? {} : {body: JSON.stringify(body)}), headers: {origin: 'https://hub.test', 'content-type': 'application/json', ...options.headers}, ...Object.fromEntries(Object.entries(options).filter(([key]) => key !== 'headers'))});
@@ -161,4 +163,25 @@ test('safe compact keys support the full import preview, commit and dashboard fl
  assert.equal(dashboard.items.length, 1);
  assert.equal(dashboard.items[0].merchant, 'shop-52');
  assert.equal(dashboard.items[0].currency, 'USD');
+});
+test('evidence-derived forfeiture rejects inconsistent previews and older review tokens before persistence', async t => {
+ const {env, db} = fixture(t);
+ const imported = {benefits: [benefit({provider: 'doordash', merchant: 'doordash', category: 'restaurant', entitlementType: 'promo_credit', totalValueCents: 2000, perOrderCapCents: 1000, maxRedemptions: 2})],
+  evidence: [evidence('promo_redemption', 650, {subtotalCents: 650, cardChargedCents: 0})]};
+ const reviewed = await preview(env, 'import', imported);
+ assert.equal((await commit(env, reviewed.data, imported)).status, 200);
+ const payload = {benefitId: 'ben-one', status: 'unverified', redeemedCents: 2000, observedAt: new Date(NOW).toISOString()};
+ const proposed = await benefitsAPI(request('/preview', {action: 'confirm', payload, expectedVersion: 1}), env, OWNER, {now: () => NOW});
+ assert.equal(proposed.status, 400); assert.equal((await proposed.json()).code, 'conflicting_confirmation');
+ const reviewToken = await seal(env, {actorId: OWNER.id, action: 'confirm', digest: await digest(payload), version: 1, expiresAt: NOW + 600000}, `benefits:review:${OWNER.id}`);
+ const older = await commit(env, {reviewToken}, payload);
+ assert.equal(older.status, 400); assert.equal((await older.json()).code, 'conflicting_confirmation');
+ assert.equal(db.prepare('SELECT version FROM benefits_state').get().version, 1);
+ const valid = {...payload, redeemedCents: 650};
+ const corrected = await preview(env, 'confirm', valid, 1);
+ assert.equal((await commit(env, corrected.data, valid)).status, 200);
+ const view = await (await benefitsAPI(request(), env, OWNER, {now: () => NOW})).json();
+ assert.equal(view.items[0].redeemedValueCents, 650); assert.equal(view.items[0].unutilizedValueCents, 350);
+ assert.equal(view.items[0].remainingValueCents, null);
+ assert.equal(db.prepare('SELECT count(*) AS n FROM benefits_requests').get().n, 2);
 });

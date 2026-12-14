@@ -54,7 +54,11 @@ while uncertain remaining balances become unknown.
 Manual promotion confirmations retain previously known forfeiture when the
 remaining balance becomes unknown. A later explicit correction can replace that
 amount; an uncertain observation cannot claim redeemed value that exceeds the
-grant after known forfeiture. Tracker drift uses the latest tracker observation,
+grant after known forfeiture, including forfeiture from imported evidence.
+Preview and commit both validate this budget before any state is saved.
+A newer redeemed tracker observation makes an older unused confirmation's
+remaining balance unknown, without erasing recorded redemption or forfeiture;
+the owner must reconfirm that balance. Tracker drift uses the latest tracker observation,
 and warns only when it still says unused at or after the redemption observation.
 For DoorDash, a smaller discounted order consumes
 one unit and forfeits its unused cap: a $6.50 redemption of a $10 unit records
@@ -104,6 +108,8 @@ runs; this does not relax validation of imported identifiers or raw card numbers
 Statement/membership windows currently require exact UTC calendar months/years.
 Other grants may use explicit windows. DoorDash promos require `restaurant` or
 `non_restaurant`, a positive cap, and total value equal to cap times unit count.
+Other providers' promotions support amount-only terms: unit counts other than
+one and per-order caps are rejected rather than inventing spendable remainders.
 Explicit expiry instants are authoritative, not inferred from a selected timezone.
 
 Evidence fields are `referenceId`, `benefitId`, `kind`, `amountCents` (default 0),
@@ -397,6 +403,14 @@ commits, including migration `0011` and bounded shared credit allocation.
 Integration with the newer read-only dashboard keeps its client, API and tests
 unchanged, while moving the manual client/API/tests into distinct private names.
 Earlier measurement tables refer to their original pre-isolation file names.
+
+The next four-comment snapshot reproduced three missing behaviors: unsupported
+non-DoorDash unit terms, manual redemption exceeding the evidence-adjusted budget,
+and a newer redeemed tracker leaving an older unused confirmation verified.
+Focused composition/private API verification passes **38 tests**, including
+older review-token rejection without persistence and fresh owner reconfirmation.
+The exact linked-overclaim displacement case already passed the bounded allocator;
+its regression covers both evidence input orders without another engine change.
 
 No live provider discovery, credentials, subscription, deployment, remote
 migration or additional spending is authorized by this implementation.

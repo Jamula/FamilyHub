@@ -339,3 +339,41 @@ test('a maximum-size early-expiry import rejects unsupported credits without rep
  assert.equal(item.redeemedValueCents, 0); assert.equal(item.pendingValueCents, 0); assert.equal(item.status, 'unverified');
  assert.ok(identityReads < 20, `reconciliation authorization must remain bounded; identity reads=${identityReads}`);
 });
+test('unsupported non-DoorDash promotion unit terms are rejected before manual accounting', () => {
+ for (const provider of ['manual', 'cardpointers', 'uber', 'lyft']) {
+  for (const terms of [{maxRedemptions: 2}, {perOrderCapCents: 1000}, {maxRedemptions: 2, perOrderCapCents: 1000}]) {
+   assert.throws(() => state([benefit({provider, entitlementType: 'promo_credit', totalValueCents: 2000, ...terms})]), /unsupported_promo_units/);
+  }
+ }
+});
+test('a rejected linked overclaim cannot displace an earlier valid unlinked reimbursement', async () => {
+ const b = benefit({totalValueCents: 1000, expiresAt: '2026-12-15T00:00:00Z'});
+ const entries = [
+  evidence('posted_charge', 500, {referenceId: 'first-charge', occurredAt: '2026-12-10T00:00:00Z'}),
+  evidence('posted_charge', 500, {referenceId: 'later-charge', occurredAt: '2026-12-12T00:00:00Z'}),
+  evidence('posted_credit', 500, {referenceId: 'valid-credit', occurredAt: '2026-12-11T00:00:00Z'}),
+  evidence('posted_credit', 1000, {referenceId: 'overclaim', occurredAt: '2026-12-13T00:00:00Z', linkedChargeId: 'first-charge'})
+ ];
+ for (const ordered of [entries, [...entries].reverse()]) {
+  const item = (await composeBenefits(state([b], ordered), OWNER, NOW)).items[0];
+  assert.equal(item.redeemedValueCents, 500); assert.equal(item.pendingValueCents, 500); assert.equal(item.status, 'unverified');
+ }
+});
+test('newer redeemed tracker observations invalidate unused confirmations without erasing historical amounts', async () => {
+ for (const [b, redeemedCents, remainingCents, forfeited] of [
+  [benefit(), 0, 1500, 0],
+  [benefit({provider: 'doordash', merchant: 'doordash', category: 'restaurant', entitlementType: 'promo_credit', totalValueCents: 2000, perOrderCapCents: 1000, maxRedemptions: 2}), 650, 1000, 350]
+ ]) {
+  const tracker = evidence('tracker_redeemed', 0, {occurredAt: new Date(NOW - 100).toISOString()});
+  const confirmation = {benefitId: b.id, status: 'verified_unused', redeemedCents, remainingCents, observedAt: new Date(NOW - 200).toISOString()};
+  let s = applyConfirmation(state([b], [tracker]), confirmation, NOW);
+  let view = await composeBenefits(s, OWNER, NOW);
+  assert.equal(view.items[0].status, 'unverified'); assert.equal(view.items[0].remainingValueCents, null);
+  assert.equal(view.items[0].redeemedValueCents, redeemedCents); assert.equal(view.items[0].unutilizedValueCents, forfeited);
+  assert.equal(view.totalsByCurrency.USD.verifiedRemainingCents, 0);
+  s = applyConfirmation(s, {...confirmation, observedAt: new Date(NOW).toISOString()}, NOW);
+  view = await composeBenefits(s, OWNER, NOW);
+  assert.equal(view.items[0].status, 'verified_unused'); assert.equal(view.items[0].remainingValueCents, remainingCents);
+  assert.equal(view.items[0].unutilizedValueCents, forfeited);
+ }
+});
