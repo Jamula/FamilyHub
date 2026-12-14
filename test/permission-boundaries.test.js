@@ -50,6 +50,8 @@ test('signed-request permission matrix for every family role',async t=>{
    for(const id of ['iyanah','aarish']){
     for(const route of ['messages','briefs','approvals','notifications']){const f=guarded();assert.equal((await worker.fetch(request('/api/'+route+'?room=parents',tokens[id]),f.env)).status,403);assert.deepEqual(f.unexpected,[]);}
     for(const route of ['chat','propose','approve']){const f=guarded();assert.equal((await worker.fetch(request('/api/'+route+'?room=parents',tokens[id],{content:'Synthetic',state:'approved'}),f.env)).status,403);assert.deepEqual(f.unexpected,[]);}
+    for(const route of ['','options']){const f=guarded();assert.equal((await worker.fetch(request('/api/tasks'+(route?'/'+route:'')+'?room=parents',tokens[id]),f.env)).status,403);assert.deepEqual(f.unexpected,[]);assert.deepEqual(f.audit,[]);}
+    for(const route of ['create','update']){const f=guarded();assert.equal((await worker.fetch(request('/api/tasks/'+route+'?room=parents',tokens[id],{id:crypto.randomUUID(),version:1,action:'approve'}),f.env)).status,403);assert.deepEqual(f.unexpected,[]);assert.equal(f.audit.length,1);assert.equal(f.audit[0][3],'/api/tasks/'+route);}
    }
   });
   await t.test('positive room reads prove Family and Parents fixtures stay separated',async()=>{

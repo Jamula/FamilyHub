@@ -1,16 +1,57 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {collectFactorySnapshot,summarizeFactory} from '../scripts/factory-collect.mjs';
 import {planFactory,issueScopeDigest} from '../scripts/factory-plan.mjs';
 const now=Date.parse('2026-10-24T05:00:00Z');
+test('manual proposal workflow is restricted to canonical main and read-only collection',()=>{
+ const workflow=readFileSync(new URL('../.github/workflows/factory-plan.yml',import.meta.url),'utf8');
+ assert.match(workflow,/if: github\.repository == 'Jamula\/FamilyHub' && github\.ref == 'refs\/heads\/main'/);
+ assert.match(workflow,/on:\r?\n  workflow_dispatch:\r?\npermissions:\r?\n  contents: read\r?\n  issues: read\r?\n  pull-requests: read\r?\nconcurrency:/);
+ assert.match(workflow,/persist-credentials: false/);
+ assert.match(workflow,/run: node scripts\/factory-collect\.mjs/);
+ assert.doesNotMatch(workflow,/factory-(?:start|dispatch)\.mjs|: write/);
+});
+test('collector CLI accepts canonical main and denies untrusted environments before provider reads',()=>{
+ const script=fileURLToPath(new URL('../scripts/factory-collect.mjs',import.meta.url));
+ const mock=`const calls=[];
+globalThis.fetch=async(url,options)=>{
+ const parsed=new URL(url);
+ if(parsed.origin!=='https://api.github.com'||options.method!=='GET'||options.redirect!=='manual'||options.headers.authorization!=='Bearer synthetic-token')throw Error('Unexpected provider request');
+ calls.push(parsed.pathname);return Response.json([]);
+};
+process.on('exit',()=>console.error('provider-reads:'+JSON.stringify(calls)));`;
+ for(const [repository,ref,token,accepted] of [
+  ['Jamula/FamilyHub','refs/heads/main','synthetic-token',true],
+  ['cyrusjamula/family-hub','refs/heads/main','synthetic-token',false],
+  ['Jamula/FamilyHub','refs/heads/feature','synthetic-token',false],
+  ['Jamula/FamilyHub','refs/heads/main','',false]
+ ]){
+  const result=spawnSync(process.execPath,['--import','data:text/javascript,'+encodeURIComponent(mock),script],{
+   env:{GITHUB_REPOSITORY:repository,GITHUB_REF:ref,GITHUB_TOKEN:token,
+    ...(process.env.NODE_V8_COVERAGE?{NODE_V8_COVERAGE:process.env.NODE_V8_COVERAGE}:{})},encoding:'utf8',timeout:10000
+  });
+  assert.ifError(result.error);assert.equal(result.status,accepted?0:1,result.stderr);
+  const reads=result.stderr.trim().split('\n').at(-1);
+  assert.equal(reads,'provider-reads:'+JSON.stringify(accepted?['/repos/Jamula/FamilyHub/issues','/repos/Jamula/FamilyHub/pulls']:[]));
+  if(accepted){
+   const summary=JSON.parse(result.stdout);assert.equal(summary.dispatchEnabled,false);
+   assert.deepEqual(summary.readyScopes,[]);assert.deepEqual(summary.selected,[]);assert.deepEqual(summary.blocked,[]);
+  }else{
+   assert.equal(result.stdout,'');assert.match(result.stderr,/Factory collection failed; no complete proposal was produced and no agent was started\./);
+  }
+ }
+});
 function issue(number,dependencies='None'){
  return {number,title:'Synthetic task',state:'open',labels:[{name:'agent-ready'}],body:'## Scope\nSynthetic change\n## Acceptance checks\nObservable result\n## Regression tests\nSynthetic failure case\n## Files\npublic/task-'+number+'.js\n## Depends on\n'+dependencies};
 }
 const approval=i=>({user:{login:'cyrusjamula'},body:'/factory approve '+issueScopeDigest(i),created_at:new Date(now-1000).toISOString()});
 function provider(routes){
  const calls=[];const send=async(url,init)=>{
-  const u=new URL(url);assert.equal(u.origin,'https://api.github.com');assert.ok(u.pathname.startsWith('/repos/cyrusjamula/family-hub/'));assert.equal(init.method,'GET');assert.equal(init.redirect,'manual');calls.push({path:u.pathname,query:u.search,init});
-  const path=u.pathname.replace('/repos/cyrusjamula/family-hub',''),handler=routes[path];if(!handler)throw Error('Unexpected API read');
+  const u=new URL(url);assert.equal(u.origin,'https://api.github.com');assert.ok(u.pathname.startsWith('/repos/Jamula/FamilyHub/'));assert.equal(init.method,'GET');assert.equal(init.redirect,'manual');calls.push({path:u.pathname,query:u.search,init});
+  const path=u.pathname.replace('/repos/Jamula/FamilyHub',''),handler=routes[path];if(!handler)throw Error('Unexpected API read');
   const result=typeof handler==='function'?handler(u,init):handler;
   return result instanceof Response?result:Response.json(result);
  };return {send,calls};
@@ -34,6 +75,25 @@ test('PR conflict collection includes renamed paths and review work without cons
  const i=issue(1),detail={number:9,state:'open',head:{sha:'a'.repeat(40)},changed_files:1,draft:false,user:{type:'User'},body:'Closes #1'},p=provider({'/issues':[i],'/issues/1/comments':[approval(i)],'/issues/1':i,'/pulls':[{number:9}],'/pulls/9':detail,'/pulls/9/files':[{filename:'public/new.js',previous_filename:'public/task-1.js'}]});
  const snapshot=await collectFactorySnapshot({send:p.send});assert.deepEqual(snapshot.active[0].files,['public/new.js','public/task-1.js']);assert.equal(snapshot.active[0].state,'review');assert.deepEqual(snapshot.active[0].relatedIssues,[1]);assert.equal(planFactory(snapshot,now).selected.length,0);
  const unrelated=issue(2);snapshot.issues.push({...unrelated,comments:[{author:{login:'cyrusjamula'},body:approval(unrelated).body,created_at:approval(unrelated).created_at}]});assert.deepEqual(planFactory(snapshot,now).selected.map(i=>i.issue),[2]);
+});
+test('former-slug closing references retain issue locks without authorizing the old repository',async()=>{
+ for(const [body,locked] of [
+  ['Fixes cyrusjamula/family-hub#1',true],
+  ['Closes https://github.com/cyrusjamula/family-hub/issues/1',true],
+  ['Resolves CYRUSJAMULA/FAMILY-HUB#1',true],
+  ['Fixes Jamula/FamilyHub#1',true],
+  ['Closes #1',true],
+  ['Fixes other/family-hub#1',false],
+  ['Closes https://github.com/cyrusjamula/other/issues/1',false]
+ ]){
+  const i=issue(1),detail={number:9,state:'open',head:{sha:'a'.repeat(40)},changed_files:1,draft:false,user:{type:'User'},body};
+  const p=provider({'/issues':[i],'/issues/1/comments':[approval(i)],'/issues/1':i,'/pulls':[{number:9}],'/pulls/9':detail,'/pulls/9/files':[{filename:'public/unrelated.js'}]});
+  const snapshot=await collectFactorySnapshot({send:p.send}),plan=planFactory(snapshot,now);
+  assert.equal(snapshot.repository,'Jamula/FamilyHub');
+  assert.deepEqual(snapshot.active[0].relatedIssues,locked?[1]:[],body);
+  assert.deepEqual(plan.selected.map(item=>item.issue),locked?[]:[1],body);
+  if(locked)assert.equal(plan.blocked[0].reason,'already active',body);
+ }
 });
 test('truncated or changing PR scopes and empty drafts stop the entire proposal',async()=>{
  for(const mode of ['truncated','changed','empty']){

@@ -1,6 +1,6 @@
 # Muse → Seven: supported connector feasibility and pilot gates
 
-**Issue:** [#92](https://github.com/cyrusjamula/family-hub/issues/92) · **Status:** documentation-only feasibility, **not** an installed, authorized or tested connector · **Reviewed:** 2026-11-23.
+**Issue:** [#92](https://github.com/Jamula/FamilyHub/issues/92) · **Status:** documentation-only feasibility, **not** an installed, authorized or tested connector · **Reviewed:** 2026-11-23.
 
 ## Outcome and scope
 
@@ -66,4 +66,4 @@ Capture only the support/unsupported response class and consent requirements in 
 - No new paid platform, domain, public deployment, build quota, API subscription, production binding or secret is authorized by this document.
 - Never claim "Seven is available in Muse" until the real device, user consent, readback and owner acceptance tests above pass.
 
-See also [AI-native participation](AI-PARTICIPATION.md), [coordination contract](COORDINATION-CONTRACT.md), [MCP gateway](MCP-TASK-GATEWAY.md), and [MVP roadmap](https://github.com/cyrusjamula/family-hub/issues/12).
+See also [AI-native participation](AI-PARTICIPATION.md), [coordination contract](COORDINATION-CONTRACT.md), [MCP gateway](MCP-TASK-GATEWAY.md), and [MVP roadmap](https://github.com/Jamula/FamilyHub/issues/12).

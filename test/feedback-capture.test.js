@@ -1,4 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';import {runInNewContext} from 'node:vm';
 import {captureFeedbackPage} from '../public/feedback-capture.js';
 const viewport={innerWidth:2400,innerHeight:1600,scrollX:5,scrollY:100};
 function fixture(size=100){const canvases=[];return {body:{},canvases,createElement(){const c={width:0,height:0,getContext:()=>({drawImage(){}}),toBlob(fn,type){fn(new Blob([new Uint8Array(size)],{type}));}};canvases.push(c);return c;}};}
@@ -14,4 +15,33 @@ test('oversized or failed rendering gracefully falls back to text/upload and rel
 });
 test('timed-out capture cannot return a late attachment and clears its eventual pixels',async()=>{
  let resolve;const pending=new Promise(r=>{resolve=r;}),original={width:100,height:100};const result=await captureFeedbackPage({document:fixture(),viewport,timeout:1,render:()=>pending});assert.equal(result,null);resolve(original);await new Promise(r=>setImmediate(r));assert.equal(original.width,0);assert.equal(original.height,0);
+});
+test('the bundled renderer excludes marked benefits before cloning, including captures completed after private content is cleared',async t=>{
+ // Expose the actual bundled cloner without needing a browser or replacing its exclusion logic.
+ const source=readFileSync(new URL('../node_modules/html2canvas/dist/html2canvas.esm.js',import.meta.url),'utf8');
+ const DocumentCloner=runInNewContext(source.replace('export default html2canvas;','DocumentCloner;'),{Node:{ELEMENT_NODE:1}});
+ for(const clearWhileRendering of [false,true])await t.test(clearWhileRendering?'in-flight capture':'visible benefits',async()=>{
+  let marked=true;
+  const benefits={nodeType:1,id:'benefits-panel',tagName:'SECTION',hidden:false,textContent:'Synthetic private balance: 123.45',hasAttribute:name=>marked&&name==='data-html2canvas-ignore'};
+  const publicContent={nodeType:1,id:'public-content',tagName:'P',textContent:'Synthetic public page content',hasAttribute:()=>false};
+  function clonePage(options){
+   const children=[],cloner={options,cloneNode:node=>({id:node.id,textContent:node.textContent})};
+   for(const node of [publicContent,benefits])DocumentCloner.prototype.appendChildNode.call(cloner,{appendChild:child=>children.push(child)},node,false);
+   return children;
+  }
+  marked=false;assert.equal(clonePage({}).some(node=>node.id==='benefits-panel'),true);marked=true;
+  let release,started;
+  const pending=new Promise(resolve=>{release=resolve;}),renderStarted=new Promise(resolve=>{started=resolve;});
+  let snapshot;
+  const capture=captureFeedbackPage({document:fixture(),viewport,render:async(_body,options)=>{
+   snapshot=clonePage(options);started();
+   if(clearWhileRendering)await pending;
+   return {width:100,height:100};
+  }});
+  await renderStarted;
+  assert.deepEqual(snapshot,[{id:'public-content',textContent:'Synthetic public page content'}]);
+  if(clearWhileRendering){benefits.textContent='';benefits.hidden=true;release();}
+  assert.equal((await capture).type,'image/jpeg');
+  assert.deepEqual(snapshot,[{id:'public-content',textContent:'Synthetic public page content'}]);
+ });
 });

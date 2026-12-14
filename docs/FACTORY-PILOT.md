@@ -25,9 +25,9 @@ At preparation, live readiness remains unverified: the
 are default-disabled, unmounted candidates requiring a trusted host. A synthetic
 test is not provider, production-storage or real-client evidence. Recheck current
 prerequisite evidence rather than relying on a closed issue label or historical
-comment. Source still contains the historical `cyrusjamula/family-hub` target;
-verify its authoritative identity and exact binding to `Jamula/FamilyHub` before
-any publication or task request. Do not follow redirects or silently rewrite
+comment. Source now targets `Jamula/FamilyHub`; independently verify the live
+repository's authoritative identity and numeric ID `1431589772` before any
+publication or task request. Do not follow redirects or silently rewrite
 endpoints to work around that gate.
 
 ## Pre-trial gate record

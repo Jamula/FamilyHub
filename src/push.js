@@ -25,12 +25,19 @@ export async function pushAPI(request,env,user){
  const raw=await request.text();if(raw.length>3500)return json({error:'Request too large'},413);let b;try{b=JSON.parse(raw);}catch{return json({error:'Invalid JSON'},400);}
  if(!validEndpoint(b.endpoint))return json({error:'This browser push service is not supported yet'},400);
  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(b.endpoint)),id=b64(new Uint8Array(bytes));
- if(url.pathname==='/api/push/disable'){await env.DB.prepare('DELETE FROM push_devices WHERE id=? AND owner=?').bind(id,user.email).run();return json({disabled:true});}
+ if(url.pathname==='/api/push/disable'){
+  await env.DB.prepare('DELETE FROM push_devices WHERE id=? AND owner=?').bind(id,user.email).run();
+  const remaining=await env.DB.prepare('SELECT owner FROM push_devices WHERE id=?').bind(id).first();
+  if(remaining)return json({error:remaining.owner!==user.email?'Disable notifications for the previous signed-in account first':'Device registration is still active; try disabling again',disabled:false,ownershipConflict:remaining.owner!==user.email},409);
+  return json({disabled:true});
+ }
  if(url.pathname==='/api/push/subscribe'){
   if(b.confirmNotifications!==true)return json({error:'Notification opt-in required'},400);
-  const existing=await env.DB.prepare('SELECT owner FROM push_devices WHERE id=?').bind(id).first();if(existing&&existing.owner!==user.email)return json({error:'Disable notifications for the previous signed-in account first'},409);
-  const count=await env.DB.prepare('SELECT count(*) AS n FROM push_devices WHERE owner=?').bind(user.email).first();if(!existing&&count.n>=5)return json({error:'Five device limit reached'},409);
-  await env.DB.prepare('INSERT INTO push_devices(id,owner,endpoint) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET endpoint=excluded.endpoint').bind(id,user.email,await seal(env,{endpoint:b.endpoint},'push:'+user.email+':'+id)).run();return json({enabled:true});
+  // Admission and conflict ownership are checked in the same SQLite write.
+  // A same-owner renewal needs no free slot; a different owner can never replace its ciphertext.
+  const saved=await env.DB.prepare('INSERT INTO push_devices(id,owner,endpoint) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM push_devices WHERE id=? AND owner=?) OR (SELECT count(*) FROM push_devices WHERE owner=?)<5 ON CONFLICT(id) DO UPDATE SET endpoint=excluded.endpoint WHERE push_devices.owner=excluded.owner RETURNING id').bind(id,user.email,await seal(env,{endpoint:b.endpoint},'push:'+user.email+':'+id),id,user.email,user.email).first();
+  if(!saved){const existing=await env.DB.prepare('SELECT owner FROM push_devices WHERE id=?').bind(id).first();return json({error:existing&&existing.owner!==user.email?'Disable notifications for the previous signed-in account first':'Five device limit reached'},409);}
+  return json({enabled:true});
  }
  if(url.pathname!=='/api/push/test')return json({error:'Not found'},404);
  const d=await env.DB.prepare('UPDATE push_devices SET last_test=? WHERE id=? AND owner=? AND last_test<? RETURNING endpoint').bind(Date.now(),id,user.email,Date.now()-60000).first();if(!d)return json({error:'Enable this device first; test at most once per minute'},429);

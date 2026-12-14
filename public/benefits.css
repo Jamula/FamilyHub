@@ -1,0 +1,12 @@
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+body { margin: 0; }
+main { max-width: 62rem; margin: auto; padding: 1.5rem; }
+section, details, article { margin-block: 1rem; padding: 1rem; border: 1px solid #888; border-radius: .5rem; }
+label { display: block; margin-block: .75rem; }
+input:not([type=checkbox]), select, textarea { display: block; box-sizing: border-box; width: 100%; max-width: 40rem; padding: .5rem; font: inherit; }
+button, summary { cursor: pointer; font: inherit; padding: .6rem; margin: .25rem; }
+button:disabled { cursor: wait; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 32rem; overflow: auto; }
+[hidden] { display: none !important; }
+#error { color: light-dark(#a51c1c, #ffaaaa); }
+:focus-visible { outline: 3px solid light-dark(#1548b0, #9fc2ff); outline-offset: 3px; }

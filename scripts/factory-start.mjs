@@ -1,8 +1,9 @@
 import {createGitHubTaskReader} from './factory-github-tasks.mjs';
+import {factoryPolicy} from './factory-plan.mjs';
 import {createD1FactoryClaims} from '../src/factory-d1-claims.js';
 import {observeD1FactoryClaim} from '../src/factory-d1-observe.js';
 
-const root='https://api.github.com/agents/repos/cyrusjamula/family-hub/tasks';
+const root=`https://api.github.com/agents/repos/${factoryPolicy.repository}/tasks`;
 const repositoryId=1431589772;
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const operation=/^[A-Za-z0-9_-]{1,128}$/;

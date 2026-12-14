@@ -1,6 +1,6 @@
 # Lyft Benefits: Credit Balances, Expiry, and Ride History
 
-Issue `#109` (Parent epic `#106`) · status: **default-off adapter implemented (`src/benefits/lyft.js`), unmounted from `src/worker.js`**.
+Issue `#109` (Parent epic `#106`) · status: **default-off adapter implemented (`src/benefits/lyft.js`); no live provider mounted**. The [manual-first benefits integration](BENEFITS.md) reuses the pure receipt reconciliation helper, with separate durable manual confirmations and stricter unknown-remainder semantics. A library partial `verified_redeemed` result does not mean the integrated entitlement is exhausted.
 
 ## Supported Authorization Investigation
 
@@ -75,9 +75,9 @@ An absent card charge **never** produces `verified_unused` or `likely_unused` fo
 
 ## Remaining Live & Manual Prerequisites
 
-Before mounting `src/benefits/lyft.js` in `src/worker.js` or wiring it into the `#106` dashboard:
+Before live activation (the manual-first route, encrypted persistence and local workerd/D1 tests are now implemented):
 
-- [ ] Owner approval for mounting benefit routes and D1 persistence migrations for entitlements, manual confirmations, and deduplicated receipt/issuer summaries.
+- [ ] Owner approval for the concrete rollout and reviewed additive D1 migration.
 - [ ] Integration with authorized read-only email receipt intake (if enabled under separate owner consent) using privacy-preserving local parsing.
 - [ ] Confirmation of whether any future official Lyft consumer read-only API becomes available at $0 additional cost; until then, keep direct provider access explicitly `unavailable` and rely on manual Payment/Rewards confirmation plus authorized receipts.
 - [ ] End-to-end verification in a synthetic local environment and reviewed PR checks before any deployment.

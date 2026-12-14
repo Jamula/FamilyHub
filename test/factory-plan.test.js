@@ -1,12 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {planFactory,issueScopeDigest} from '../scripts/factory-plan.mjs';
 const now=Date.parse('2026-10-24T04:00:00Z');
 function issue(number,file='public/component-'+number+'.js',dependencies='None'){
  const i={number,title:'Synthetic task '+number,state:'open',labels:['agent-ready'],body:'## Scope\nImplement synthetic task.\n## Acceptance checks\n- [ ] Observable behavior.\n## Regression tests\n- [ ] Reproduce failure.\n## Files\n'+file+'\n## Depends on\n'+dependencies,comments:[]};
  i.comments=[{author:{login:'cyrusjamula'},body:'/factory approve '+issueScopeDigest(i),created_at:new Date(now-1000).toISOString()}];return i;
 }
-const snapshot=(issues,active=[])=>({repository:'cyrusjamula/family-hub',issues,active});
+const snapshot=(issues,active=[])=>({repository:'Jamula/FamilyHub',issues,active});
+test('canonical repository requires renewed approval without changing the authorized owner',()=>{
+ const i=issue(1),canonical={repository:'Jamula/FamilyHub',issues:[i],active:[]};
+ const legacyDigest=createHash('sha256').update(JSON.stringify({repository:'cyrusjamula/family-hub',number:i.number,title:i.title,body:i.body})).digest('hex');
+ i.comments[0].body='/factory approve '+legacyDigest;
+ assert.equal(planFactory(canonical,now).selected.length,0);
+ i.comments[0].body='/factory approve '+issueScopeDigest(i);
+ assert.deepEqual(planFactory(canonical,now).selected.map(item=>item.issue),[1]);
+ assert.throws(()=>planFactory({...canonical,repository:'cyrusjamula/family-hub'},now),/trusted repository/);
+ i.comments[0].author.login='Jamula';
+ assert.equal(planFactory(canonical,now).selected.length,0);
+});
 test('factory plans at most two independent approved issues and never enables dispatch',()=>{
  const plan=planFactory(snapshot([issue(3),issue(1),issue(2)]),now);assert.deepEqual(plan.selected.map(i=>i.issue),[1,2]);assert.equal(plan.dispatchEnabled,false);assert.equal(plan.mode,'plan-only');assert.match(plan.blocked[0].reason,/cap/);
 });
