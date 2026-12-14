@@ -415,9 +415,9 @@ its regression covers both evidence input orders without another engine change.
 The final rebase onto the read-only dashboard and transaction-quarantine changes
 preserves their behavior and restores the private early-expiry capacity option
 without stopping credit-conflict inspection at the grant cap. The combined
-benefits/parking/reminder/telemetry/capture selection passes **414 tests**, with
+benefits/parking/reminder/telemetry/capture/device selection passes **449 tests**, with
 **zero failures, skips or cancellations**, including local workerd/D1 integration.
-Selected benefits source measures **99.02% lines, 94.31% branches and 97.76%
+Selected benefits source measures **99.02% lines, 94.42% branches and 97.76%
 functions**; both browser clients have 100% measured lines. CardPointers remains
 at **89.53% branches**, below its component target. These are selected-source
 measurements, not complete repository coverage. Node **26.12.1** and npm
