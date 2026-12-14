@@ -718,11 +718,11 @@ export function createUberBenefitsAdapter({
    if(!auth.ok){
     return Object.freeze({ok:false,code:'unauthorized',error:'Owner authorization required'});
    }
-   const hasSupportedDirectClient=!!(accountClient&&(typeof accountClient.getWalletSnapshot==='function'||typeof accountClient.getOrderHistory==='function'));
+   const hasDirectClient=!!(accountClient&&(typeof accountClient.getWalletSnapshot==='function'||typeof accountClient.getOrderHistory==='function'||typeof accountClient.getMembershipStatus==='function'));
    return deepFreeze({
     ok:true,
     capabilities:UBER_CAPABILITIES,
-    directApiConfigured:hasSupportedDirectClient,
+    directApiConfigured:hasDirectClient,
     fallbacksConfigured:{
      emailReceipts:!!receiptSource,
      statementSync:!!statementSource,

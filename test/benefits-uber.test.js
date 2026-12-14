@@ -107,6 +107,41 @@ test('authorization denials and throwing authorizers block all operations before
  assert.deepEqual(caps.prohibitedMethods, ['credential_scraping', 'session_cookie_replay', 'private_mobile_api']);
 });
 
+test('membership-only client is configured without implying support or bypassing authorization', async () => {
+ let providerCalls = 0;
+ const adapter = createUberBenefitsAdapter({
+  enabled: true,
+  authorize: allowOwner,
+  accountClient: {
+   async getMembershipStatus({ ownerId }) {
+    providerCalls++;
+    assert.equal(ownerId, OWNER.id);
+    return { supported: false, reason: 'consumer_membership_api_unavailable' };
+   }
+  },
+  now: () => NOW_MS
+ });
+
+ const caps = await adapter.inspectCapabilities(OWNER);
+ assert.equal(caps.ok, true);
+ assert.equal(caps.directApiConfigured, true);
+ assert.equal(caps.capabilities.directMembershipCredits, 'unsupported');
+ assert.equal(providerCalls, 0);
+
+ assert.equal((await adapter.inspectCapabilities(OTHER)).code, 'unauthorized');
+ assert.equal((await adapter.reconcile(OTHER)).code, 'unauthorized');
+ assert.equal(providerCalls, 0);
+
+ const result = await adapter.reconcile(OWNER, {
+  entitlements: [makeEntitlement({ kind: BENEFIT_KINDS.MEMBERSHIP_CREDIT })]
+ });
+ assert.equal(providerCalls, 1);
+ assert.equal(result.ok, true);
+ assert.equal(result.directApiStatus, 'unsupported');
+ assert.equal(result.sourceFreshness.directApi.capabilities.membership.state, 'unsupported');
+ assert.equal(result.entitlements[0].status, BENEFIT_STATUSES.UNVERIFIED);
+});
+
 test('classifyOrderFunding distinguishes fully wallet-funded, split, card-funded, promo and rejects malformed inputs', () => {
  const walletOnly = classifyOrderFunding({ type: 'eats_order', totalCents: 1450, uberCashCents: 1450, cardChargedCents: 0 });
  assert.equal(walletOnly.product, 'uber_eats');
