@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {collectFactorySnapshot,summarizeFactory} from '../scripts/factory-collect.mjs';
 import {planFactory,issueScopeDigest} from '../scripts/factory-plan.mjs';
 const now=Date.parse('2026-10-24T05:00:00Z');
@@ -11,6 +13,36 @@ test('manual proposal workflow is restricted to canonical main and read-only col
  assert.match(workflow,/persist-credentials: false/);
  assert.match(workflow,/run: node scripts\/factory-collect\.mjs/);
  assert.doesNotMatch(workflow,/factory-(?:start|dispatch)\.mjs|: write/);
+});
+test('collector CLI accepts canonical main and denies untrusted environments before provider reads',()=>{
+ const script=fileURLToPath(new URL('../scripts/factory-collect.mjs',import.meta.url));
+ const mock=`const calls=[];
+globalThis.fetch=async(url,options)=>{
+ const parsed=new URL(url);
+ if(parsed.origin!=='https://api.github.com'||options.method!=='GET'||options.redirect!=='manual'||options.headers.authorization!=='Bearer synthetic-token')throw Error('Unexpected provider request');
+ calls.push(parsed.pathname);return Response.json([]);
+};
+process.on('exit',()=>console.error('provider-reads:'+JSON.stringify(calls)));`;
+ for(const [repository,ref,token,accepted] of [
+  ['Jamula/FamilyHub','refs/heads/main','synthetic-token',true],
+  ['cyrusjamula/family-hub','refs/heads/main','synthetic-token',false],
+  ['Jamula/FamilyHub','refs/heads/feature','synthetic-token',false],
+  ['Jamula/FamilyHub','refs/heads/main','',false]
+ ]){
+  const result=spawnSync(process.execPath,['--import','data:text/javascript,'+encodeURIComponent(mock),script],{
+   env:{GITHUB_REPOSITORY:repository,GITHUB_REF:ref,GITHUB_TOKEN:token,
+    ...(process.env.NODE_V8_COVERAGE?{NODE_V8_COVERAGE:process.env.NODE_V8_COVERAGE}:{})},encoding:'utf8',timeout:10000
+  });
+  assert.ifError(result.error);assert.equal(result.status,accepted?0:1,result.stderr);
+  const reads=result.stderr.trim().split('\n').at(-1);
+  assert.equal(reads,'provider-reads:'+JSON.stringify(accepted?['/repos/Jamula/FamilyHub/issues','/repos/Jamula/FamilyHub/pulls']:[]));
+  if(accepted){
+   const summary=JSON.parse(result.stdout);assert.equal(summary.dispatchEnabled,false);
+   assert.deepEqual(summary.readyScopes,[]);assert.deepEqual(summary.selected,[]);assert.deepEqual(summary.blocked,[]);
+  }else{
+   assert.equal(result.stdout,'');assert.match(result.stderr,/Factory collection failed; no complete proposal was produced and no agent was started\./);
+  }
+ }
 });
 function issue(number,dependencies='None'){
  return {number,title:'Synthetic task',state:'open',labels:[{name:'agent-ready'}],body:'## Scope\nSynthetic change\n## Acceptance checks\nObservable result\n## Regression tests\nSynthetic failure case\n## Files\npublic/task-'+number+'.js\n## Depends on\n'+dependencies};

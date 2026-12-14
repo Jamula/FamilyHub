@@ -51,10 +51,14 @@ test('pagination cannot silently omit active work on a later page',async()=>{
 test('incomplete, changing, duplicate or unknown inventories fail closed',async()=>{
  for(const data of [{},{tasks:null},{tasks:{}},{tasks:[task(1,'future-state')]},{tasks:[task(1),task(1)]},
   {tasks:[{...task(1),repository:{id:42}}]},{tasks:[{...task(1),url:'https://example.test/task'}]},
-  {tasks:[{...task(1),url:'https://api.github.com/agents/repos/cyrusjamula/family-hub/tasks/'+id(1)}]},
   {tasks:Array.from({length:101},(_,n)=>task(n))}])await failed(setup(async()=>response(data)).inventory());
  await failed(setup(async()=>response({tasks:[task(1)]})).inventory()); // Duplicate across archive boundary.
  let calls=0;await failed(setup(async()=>{if(++calls===2)throw Error('private diagnostics');return response({tasks:[]});}).inventory());
+});
+
+test('former-slug task URLs are rejected without duplicate inventory entries',async()=>{
+ await failed(setup(async url=>response({tasks:new URL(url).searchParams.get('is_archived')==='true'?[]:
+  [{...task(1),url:'https://api.github.com/agents/repos/cyrusjamula/family-hub/tasks/'+id(1)}]})).inventory());
 });
 
 test('malformed, redirected and over-limit pagination is never reported complete',async()=>{
