@@ -6,8 +6,8 @@ import {fileURLToPath} from 'node:url';
 const app=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
 const html=await readFile(new URL('../public/index.html',import.meta.url),'utf8');
 const settle=async()=>{for(let i=0;i<10;i++)await new Promise(r=>setImmediate(r));};
-async function device({permission='default',supported=true,locationError,subscribeError=false,deferredLocation=false,missingLocation=false,failure,unsubscribeResult=true,deferredStages=[],ownershipConflict=false,channels}={}){
- const elements={},all=[],requests=[],geoCalls=[],registrations=[],events=[],positions=[],listeners={},hubEndpoints=channels?.hubEndpoints??new Set();let active=false;
+async function device({permission='default',supported=true,locationError,subscribeError=false,deferredLocation=false,missingLocation=false,failure,unsubscribeResult=true,deferredStages=[],ownershipConflict=false,channels,existingSubscription=false}={}){
+ const elements={},all=[],requests=[],geoCalls=[],registrations=[],events=[],positions=[],listeners={},hubEndpoints=channels?.hubEndpoints??new Set();let active=existingSubscription;
  class Element{
   constructor(tag='div'){this.tag=tag;this.children=[];this.dataset={};this.style={};this.value='';this.checked=false;this.hidden=false;this.disabled=false;this.events={};this._text='';all.push(this);}
   set id(id){this._id=id;elements[id]=this;}get id(){return this._id;}
@@ -221,4 +221,19 @@ test('test alerts cannot start during a lifecycle operation or overwrite a later
  }
  const d=await device({permission:'granted',deferredStages:['test']});await d.click('enable-notifications');const testing=d.click('test-notifications');await settle();
  await d.click('disable-notifications');d.release('test');await testing;assert.match(d.elements['notification-state'].textContent,/Notifications are off/);
+});
+test('a subscription found after reload requires explicit verification before a test alert',async()=>{
+ const d=await device({permission:'granted',existingSubscription:true});assert.match(d.elements['notification-state'].textContent,/verify registration/);
+ await d.click('test-notifications');assert.equal(d.requests.some(request=>request.path.includes('/push/test')),false);assert.match(d.elements.error.textContent,/Enable notifications/);
+ await d.click('enable-notifications');await d.click('test-notifications');assert.equal(d.requests.filter(request=>request.path.includes('/push/test')).length,1);assert.match(d.elements['notification-state'].textContent,/accepted/);
+});
+test('failed or invalidated verification and replacement endpoints cannot send a test alert',async()=>{
+ for(const scenario of ['subscribe','disable','disable-response','settings','replacement']){
+  const d=await device({permission:'granted',subscribeError:scenario==='subscribe',failure:scenario.startsWith('disable')?scenario:undefined});
+  await d.click('enable-notifications');
+  if(scenario.startsWith('disable'))await d.click('disable-notifications');
+  if(scenario==='settings')await d.settings();
+  if(scenario==='replacement')d.replaceSubscription();
+  await d.click('test-notifications');assert.equal(d.requests.some(request=>request.path.includes('/push/test')),false);assert.match(d.elements.error.textContent,/Enable notifications/);assert.doesNotMatch(d.elements['notification-state'].textContent,/Test alert accepted/);
+ }
 });
