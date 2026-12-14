@@ -84,24 +84,19 @@ async function googleHandler(request,env,user){
  if(path==='/api/google/import'){
   if(body.confirmPrivateImport!==true)return json({error:'Explicit private import confirmation required'},400);
   const id=body.fileId;if(typeof id!=='string'||!/^[-\w]{10,150}$/.test(id))return json({error:'Invalid Drive file ID'},400);
+  const fence=await env.DB.prepare('INSERT INTO private_record_generations(owner,source_id) VALUES(?,?) ON CONFLICT(owner,source_id) DO UPDATE SET generation=private_record_generations.generation RETURNING generation').bind(user.email,id).first();
   const token=await accessToken(env,user),file=await metadata(token,id);
   if(!await sourceAllowed(token,file))return json({error:'Choose a downloadable direct file inside Family Hub or Parents Private'},403);
   // Reject unsupported/binary identity records rather than automatically ingesting them.
   if(!textTypes.includes(file.mimeType))return json({error:'Pilot supports Google Docs and plain text only. Passport images, PDFs and financial files are not imported automatically.'},415);
   if(typeof file.modifiedTime!=='string'||!file.modifiedTime)return json({error:'Source version unavailable; no record imported'},409);
-  // Reserve the stable row before downloading so deletion also fences concurrent first imports.
-  const record=await env.DB.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content,source_modified) VALUES(?,?,?,?,?,NULL) ON CONFLICT(owner,source_id) DO UPDATE SET id=private_records.id RETURNING id').bind(crypto.randomUUID(),user.email,id,file.name,await seal(env,{content:''},'record:'+user.email+':'+id)).first();
-  try{
-   const endpoint=file.mimeType==='application/vnd.google-apps.document'?'https://www.googleapis.com/drive/v3/files/'+id+'/export?mimeType=text%2Fplain':'https://www.googleapis.com/drive/v3/files/'+id+'?alt=media';
-   const r=await googleFetch(token,endpoint);if(!r.ok)throw Error('Document read failed');const reader=r.body.getReader();let size=0,chunks=[];for(;;){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>64000){await reader.cancel();return json({error:'Choose a document smaller than 64 KB'},413);}chunks.push(value);}let content='';const decoder=new TextDecoder();for(const chunk of chunks)content+=decoder.decode(chunk,{stream:true});content+=decoder.decode();
-   const current=await metadata(token,id);
-   if(!await sourceAllowed(token,current)||current.modifiedTime!==file.modifiedTime||current.mimeType!==file.mimeType)return json({error:'Source access or version changed during import; no record imported. Recheck before retrying.'},409);
-   const saved=await env.DB.prepare('UPDATE private_records SET title=?,encrypted_content=?,source_modified=?,imported=CURRENT_TIMESTAMP WHERE id=? AND owner=? AND source_id=? RETURNING id').bind(current.name,await seal(env,{content},'record:'+user.email+':'+id),file.modifiedTime,record.id,user.email,id).first();
-   if(!saved)return json({error:'Hub copy unavailable during import; no record imported. Confirm a new import before retrying.'},409);
-   return json({imported:true,title:current.name,note:'Encrypted owner-only record. Not sent to AI or published to any chat.'});
-  }finally{
-   await env.DB.prepare('DELETE FROM private_records WHERE id=? AND owner=? AND source_id=? AND source_modified IS NULL').bind(record.id,user.email,id).run();
-  }
+  const endpoint=file.mimeType==='application/vnd.google-apps.document'?'https://www.googleapis.com/drive/v3/files/'+id+'/export?mimeType=text%2Fplain':'https://www.googleapis.com/drive/v3/files/'+id+'?alt=media';
+  const r=await googleFetch(token,endpoint);if(!r.ok)throw Error('Document read failed');const reader=r.body.getReader();let size=0,chunks=[];for(;;){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>64000){await reader.cancel();return json({error:'Choose a document smaller than 64 KB'},413);}chunks.push(value);}let content='';const decoder=new TextDecoder();for(const chunk of chunks)content+=decoder.decode(chunk,{stream:true});content+=decoder.decode();
+  const current=await metadata(token,id);
+  if(!await sourceAllowed(token,current)||current.modifiedTime!==file.modifiedTime||current.mimeType!==file.mimeType)return json({error:'Source access or version changed during import; no record imported. Recheck before retrying.'},409);
+  const saved=await env.DB.prepare('INSERT INTO private_records(id,owner,source_id,title,encrypted_content,source_modified) SELECT ?,?,?,?,?,? FROM private_record_generations WHERE owner=? AND source_id=? AND generation=? ON CONFLICT(owner,source_id) DO UPDATE SET title=excluded.title,encrypted_content=excluded.encrypted_content,source_modified=excluded.source_modified,imported=CURRENT_TIMESTAMP RETURNING id').bind(crypto.randomUUID(),user.email,id,current.name,await seal(env,{content},'record:'+user.email+':'+id),file.modifiedTime,user.email,id,fence.generation).first();
+  if(!saved)return json({error:'Hub copy unavailable during import; no record imported. Confirm a new import before retrying.'},409);
+  return json({imported:true,title:current.name,note:'Encrypted owner-only record. Not sent to AI or published to any chat.'});
  }
  return json({error:'Not found'},404);
 }

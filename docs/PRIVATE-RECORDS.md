@@ -15,13 +15,14 @@ delete or ask about them. Another adult does not inherit this access.
   canonical owner and source ID. Record titles, source IDs and timestamps are
   metadata, not encrypted content. Listing exposes metadata only to the owner,
   retaining the existing newest-30-record limit; this PR does not add pagination.
-  Import reserves an owner/source row with encrypted empty content before the
-  download and updates only that row. Deletion invalidates imports using that row,
-  including simultaneous first imports, rather than allowing them to recreate
-  the deleted copy. Failed initial imports remove their unfinished reservation.
-  An interrupted request can leave a metadata-only entry: reimport or delete
-  that entry explicitly. It cannot be read or sent to AI without a completed,
-  source-validated import.
+  Import captures an owner/source deletion generation before token or metadata
+  requests. The final content upsert requires that generation still to match.
+  Deleting the Hub copy atomically advances its generation through a database
+  trigger, invalidating older imports, including simultaneous first imports.
+  Failed imports create no temporary record and cannot remove legacy copies or
+  another import's work. A newly confirmed import after deletion is allowed.
+  Minimal owner/source generation counters remain after deletion, without
+  titles, document ciphertext, questions or answers, to prevent stale writes.
 - Reads and private AI questions recheck current Google access, ancestry,
   restrictions and source modification time before decrypting. Changed sources
   require a new confirmed import. Google being disabled or disconnected blocks
@@ -103,7 +104,10 @@ approval of the document, operations and intended deployment first. Do not read
 production secrets, unrelated family records, private conversations or account
 exports to perform a coding task.
 
-1. Verify the deployed source/version includes the reviewed changes. Preserve
+1. Before deployment, separately review and authorize applying the additive
+   `0011_private_record_generations.sql` migration, verifying schema metadata
+   first. No remote migration is authorized by this checklist. Verify the
+   deployed source/version includes the reviewed changes. Preserve
    Cloudflare Access, member restrictions, existing credentials and approved
    roots. Confirm the provider entitlement, usage controls and $0 additional
    spending. If free/included availability cannot be verified, do not send an

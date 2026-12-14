@@ -1,5 +1,6 @@
 const $=id=>document.getElementById(id);let room='family',me,approxLocation=null,drafts={family:'',parents:''},refreshVersion=0,switchingRoom=false,pendingActions=0,sessionLocked=false;
 let privateVersion=0,recordListVersion=0;const privateReadouts=[];
+$('drive-status').setAttribute('role','status');
 function clearPrivate({selection=false,question=false}={}){
  ++privateVersion;$('private-ai-consent').checked=false;$('private-answer').replaceChildren();
  for(const readout of privateReadouts)readout.textContent='';privateReadouts.length=0;

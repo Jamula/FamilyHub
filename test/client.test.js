@@ -227,6 +227,11 @@ test('successful deletion followed by list failure does not offer a duplicate de
  assert.match(c.document.body.textContent,/refresh|reload/i);
  assert.equal(descendants(c.elements['record-results']).some(el=>el.tag==='button'&&el.textContent==='Read privately: Synthetic blue project'),false);
 });
+test('deletion completion is announced through an initialized status role',async()=>{
+ const c=await privateClient(),controls=deletionControls(c);
+ assert.equal(c.elements['drive-status'].attributes.role,'status');
+ controls.check.checked=true;await controls.button.onclick();assert.match(c.elements['drive-status'].textContent,/Hub copy deleted/);
+});
 test('failed deletion preserves the record and reports failure instead of success',async()=>{
  const c=await privateClient(),controls=deletionControls(c);controls.check.checked=true;
  c.setIntercept(r=>r.path==='/api/google/delete'?Response.json({error:'Synthetic deletion failure'},{status:502}):null);

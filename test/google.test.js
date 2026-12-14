@@ -108,7 +108,7 @@ async function recordFixture(t){
  globalThis.fetch=async(url,options={})=>{
   const parsed=new URL(url);network.push({url:parsed,options});
   if(parsed.searchParams.get('alt')==='media'||parsed.pathname.endsWith('/export')){state.downloaded=true;await state.download?.();return new Response(state.content);}
-  const id=decodeURIComponent(parsed.pathname.split('/').at(-1)),value=id===sourceId?state.metadata():state.parent(id);
+  const id=decodeURIComponent(parsed.pathname.split('/').at(-1)),value=await (id===sourceId?state.metadata():state.parent(id));
   return value instanceof Response?value:Response.json(value);
  };
  t.after(()=>{
@@ -238,20 +238,42 @@ test('concurrent deletes report one success and prevent subsequent reads and AI'
  const results=await Promise.all([f.delete('selected-record'),f.delete('selected-record')]);assert.deepEqual(results.map(r=>r.status).sort(),[200,404]);
  assert.notEqual((await f.read('selected-record')).status,200);assert.equal((await f.ask('selected-record')).status,409);assert.equal(f.network.length,0);assert.equal(f.aiCalls.length,0);
 });
-for(const caseId of ['existing-copy','first-import','concurrent-first-imports'])test('deletion fences an in-flight import: '+caseId,async t=>{
+for(const caseId of ['existing-copy','concurrent-first-imports'])test('deletion fences an in-flight import: '+caseId,{timeout:10000},async t=>{
  const existing=caseId==='existing-copy',concurrent=caseId==='concurrent-first-imports';
  const f=await recordFixture(t);if(existing)await f.seed();
  let signal,release,downloads=0;const downloading=new Promise(resolve=>{signal=resolve;}),gate=new Promise(resolve=>{release=resolve;});
  t.after(()=>release());
  f.state.download=async()=>{if(++downloads===(concurrent?2:1)){signal();await gate;}};
- const first=f.import(),pending=concurrent?f.import():first;await downloading;
- if(concurrent)assert.equal((await first).status,200);
+ const attempts=concurrent?[f.import(),f.import()]:[f.import()];await downloading;
+ if(concurrent)assert.equal((await Promise.race(attempts)).status,200);
  const row=f.sql.prepare('SELECT id FROM private_records WHERE owner=? AND source_id=?').get(recordOwner.email,sourceId);
  assert.ok(row);
- if(caseId==='first-import'){assert.notEqual((await f.read(row.id)).status,200);assert.equal((await f.ask(row.id)).status,409);}
  assert.equal((await f.delete(row.id)).status,200);
- release();assert.equal((await pending).status,409);
+ release();assert.deepEqual((await Promise.all(attempts)).map(r=>r.status).sort(),concurrent?[200,409]:[409]);
  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,0);assert.equal(f.aiCalls.length,0);
+ assert.equal((await f.import()).status,200);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,1);
+});
+test('deletion fences imports waiting on initial source metadata',{timeout:10000},async t=>{
+ const f=await recordFixture(t);await f.seed();let signal,release;
+ const started=new Promise(resolve=>{signal=resolve;}),gate=new Promise(resolve=>{release=resolve;});t.after(()=>release());
+ f.state.metadata=async()=>{signal();await gate;return {...f.file};};
+ const pending=f.import();await started;assert.equal((await f.delete('selected-record')).status,200);
+ release();assert.equal((await pending).status,409);assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,0);
+});
+test('failed reimport preserves legacy ciphertext with no source version',async t=>{
+ const f=await recordFixture(t),ciphertext=await f.seed();f.sql.exec('UPDATE private_records SET source_modified=NULL');
+ f.state.download=()=>{throw Error('synthetic download failure');};
+ assert.equal((await f.import()).status,502);
+ assert.equal(f.sql.prepare('SELECT encrypted_content FROM private_records').get()?.encrypted_content,ciphertext);
+});
+test('a failed first import cannot cancel another active import',{timeout:10000},async t=>{
+ const f=await recordFixture(t);let downloads=0,signal,release,fail;
+ const started=new Promise(resolve=>{signal=resolve;}),gate=new Promise(resolve=>{release=resolve;}),failure=new Promise(resolve=>{fail=resolve;});t.after(()=>{fail();release();});
+ f.state.download=async()=>{if(++downloads===1){await failure;throw Error('synthetic download failure');}signal();await gate;};
+ const attempts=[f.import(),f.import()];await started;fail();assert.equal((await Promise.race(attempts)).status,502);
+ release();assert.deepEqual((await Promise.all(attempts)).map(r=>r.status).sort(),[200,502]);
+ const row=f.sql.prepare('SELECT encrypted_content FROM private_records').get();
+ assert.deepEqual(await open(f.env,row.encrypted_content,'record:'+recordOwner.email+':'+sourceId),{content:recordText});
 });
 const invalidDeletes=[
  {id:'cross-origin',body:{recordId:'selected-record',confirmPrivateDelete:true},headers:{origin:'https://other.test'},status:403},
@@ -289,9 +311,17 @@ test('storage failures never report import or deletion success',async t=>{
  assert.equal((await f.import()).status,502);assert.equal((await f.delete('selected-record')).status,502);
  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM private_records').get().n,1);
 });
-for(const existing of [false,true])test('failed import update cleans only unfinished content: '+(existing?'existing-copy':'first-import'),async t=>{
+test('generation storage failure rolls back deletion atomically',async t=>{
+ const f=await recordFixture(t),ciphertext=await f.seed();
+ f.sql.prepare('INSERT INTO private_record_generations(owner,source_id) VALUES(?,?)').run(recordOwner.email,sourceId);
+ f.sql.exec("CREATE TRIGGER synthetic_generation_failure BEFORE UPDATE ON private_record_generations BEGIN SELECT RAISE(ABORT,'synthetic generation failure'); END");
+ assert.equal((await f.delete('selected-record')).status,502);
+ assert.equal(f.sql.prepare('SELECT encrypted_content FROM private_records').get().encrypted_content,ciphertext);
+ assert.equal(f.sql.prepare('SELECT generation FROM private_record_generations').get().generation,0);assert.equal(f.network.length,0);
+});
+for(const existing of [false,true])test('failed import write preserves retained content: '+(existing?'existing-copy':'first-import'),async t=>{
  const f=await recordFixture(t),ciphertext=existing?await f.seed():null,prepare=f.env.DB.prepare;
- f.env.DB.prepare=query=>{if(query.startsWith('UPDATE private_records'))throw Error('synthetic update failure');return prepare(query);};
+ f.env.DB.prepare=query=>{if(query.startsWith('INSERT INTO private_records'))throw Error('synthetic write failure');return prepare(query);};
  assert.equal((await f.import()).status,502);
  const rows=f.sql.prepare('SELECT encrypted_content FROM private_records').all();
  assert.equal(rows.length,existing?1:0);if(existing)assert.equal(rows[0].encrypted_content,ciphertext);
