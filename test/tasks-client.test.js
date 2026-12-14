@@ -4,13 +4,14 @@ async function client(role='owner',{initialFailure=false}={}){
  const elements={},all=[],requests=[],events=[];let intercept,revision=1;
  class E{constructor(tag='div',text=''){this.tag=tag;this.children=[];this.value='';this._text=text;this.isConnected=true;this.disabled=false;this.checked=false;all.push(this);}set id(v){this._id=v;elements[v]=this;}get id(){return this._id;}set textContent(t){this._text=String(t);this.children=[];}get textContent(){return this._text+this.children.map(c=>c.textContent||'').join(' ');}append(...c){this.children.push(...c);}prepend(...c){this.children.unshift(...c);}replaceChildren(...c){this._text='';this.children=c;}setAttribute(k,v){this[k]=v;}querySelectorAll(){return all.filter(e=>['button','input','textarea','select'].includes(e.tag));}}
  const host=new E('section');host.id='view-planner';
+ const identity=new E('p','Signing in…');identity.id='identity';
  const owner={id:role==='owner'?'cyrus':'iyanah',role};
  const options={members:[{id:owner.id,name:'Synthetic member'}],assistants:[{id:'human',name:'Human only'}]};
  const task={id:crypto.randomUUID(),title:'Synthetic task',details:'Fixture only',room:'family',assignee:'Synthetic member',assignee_id:owner.id,creator:'Synthetic member',creator_id:owner.id,assistantName:'Human only',approval:'not_required',status:'todo',version:revision,canUpdate:true,canApprove:false};
  const sandbox={document:{getElementById:id=>elements[id],createElement:tag=>new E(tag),addEventListener(){},dispatchEvent(event){events.push(event);}},crypto,CustomEvent,navigator:{clipboard:{async writeText(){}}},Event,fetch:async(path,opt={})=>{
   const req={path,body:opt.body?JSON.parse(opt.body):undefined,options:opt};requests.push(req);const custom=await intercept?.(req);if(custom)return custom;
   if(path==='/api/me'){if(initialFailure){initialFailure=false;return Response.json({error:'temporarily unavailable'},{status:503});}return Response.json(owner);}if(path.startsWith('/api/tasks/options'))return Response.json(options);if(path.startsWith('/api/tasks/create'))return Response.json({...task,id:req.body.id}, {status:201});if(path.startsWith('/api/tasks/update')){revision++;return Response.json({...task,version:revision});}return Response.json({tasks:[],more:false});
- }};vm.runInNewContext(source+'\n;globalThis.hooks=familyTaskUI;',sandbox);const settle=async()=>{for(let i=0;i<10;i++)await tick();};await settle();return {elements,all,requests,events,task,hooks:sandbox.hooks,intercept:fn=>{intercept=fn;},settle,async submit(){await elements['task-form'].onsubmit({preventDefault(){}});}};
+ },AbortSignal:{timeout:()=>AbortSignal.timeout(10)}};vm.runInNewContext(source+'\n;globalThis.hooks=familyTaskUI;',sandbox);const settle=async()=>{for(let i=0;i<10;i++)await tick();};await settle();return {elements,all,requests,events,task,hooks:sandbox.hooks,intercept:fn=>{intercept=fn;},settle,async submit(){await elements['task-form'].onsubmit({preventDefault(){}});}};
 }
 test('task creation requires audience consent, preserves failed draft/id, and confirms a saved report despite refresh failure',async()=>{
  const c=await client();c.elements['task-title'].value='My synthetic task';await c.submit();assert.equal(c.requests.some(r=>r.body),false);assert.match(c.elements['task-status'].textContent,/audience/);
@@ -40,6 +41,29 @@ test('a same-account 403 preserves the active task draft and does not lock the s
  assert.equal(c.events.some(event=>event.type==='hub-session-locked'),false);
  assert.equal(c.requests.filter(r=>r.path==='/api/me').length,2);
  assert.ok(c.requests.every(r=>r.options.redirect==='manual'));
+});
+
+test('stalled identity rechecks time out and lock before stale task data remains usable',async()=>{
+ for(const stalled of ['fetch','json']){
+  const c=await client();c.elements['task-title'].value='PRIVATE_STALE_TASK';
+  c.intercept(({path,options})=>{
+   if(path==='/api/me')return stalled==='fetch'?new Promise((_resolve,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true})):
+    {type:'basic',status:200,redirected:false,headers:new Headers({'content-type':'application/json'}),body:{cancel:async()=>{}},json:()=>new Promise((_resolve,reject)=>options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true}))};
+   if(path.startsWith('/api/tasks?room=parents'))return Response.json({error:'Task access denied'},{status:403});
+  });
+  await assert.rejects(c.hooks.load('parents'),/could not be verified/i);
+  assert.equal(c.events.filter(event=>event.type==='hub-session-locked').length,1);
+  assert.deepEqual(Object.keys(c.hooks.getDrafts()),[]);assert.doesNotMatch(c.elements['family-tasks'].textContent,/PRIVATE_STALE_TASK/);
+ }
+});
+
+test('failed task initialization cannot adopt an identity that disagrees with the shell',async()=>{
+ const c=await client('owner',{initialFailure:true});
+ c.elements.identity.textContent='Welcome, Synthetic member · owner';
+ c.intercept(({path})=>path==='/api/me'?Response.json({id:'iyanah',name:'Iyanah',role:'child'}):undefined);
+ await assert.rejects(c.hooks.load(),/sign-in changed/i);
+ assert.equal(c.events.filter(event=>event.type==='hub-session-locked').length,1);
+ assert.deepEqual(Object.keys(c.hooks.getDrafts()),[]);
 });
 
 test('a 403 with a changed or unverifiable identity clears task data and locks the session',async()=>{
@@ -75,6 +99,19 @@ test('an edited draft after a lost create response can recover the original befo
  c.intercept(r=>{if(r.path.startsWith('/api/tasks/create')){original=r.body;throw Error('response lost after commit');}});await c.submit();assert.equal(c.elements['task-recovery'].hidden,false);
  c.elements['task-title'].value='Edited task';const before=c.requests.length;await c.submit();assert.equal(c.requests.length,before);assert.match(c.elements['task-status'].textContent,/recover/);
  c.intercept(r=>r.path.startsWith('/api/tasks/create')?Response.json({...c.task,id:original.id}):undefined);await c.elements['task-recover'].onclick();assert.equal(c.elements['task-title'].value,'Edited task');assert.equal(c.elements['task-consent'].checked,false);assert.notEqual(c.hooks.getDrafts().family.id,original.id);assert.match(c.elements['task-status'].textContent,/edits remain as a new draft/);assert.equal(c.requests.filter(r=>r.body).at(-1).body.title,'Original task');
+});
+
+test('first-attempt 403 releases the pending create while uncertain earlier saves remain recoverable',async()=>{
+ const denied=await client();denied.elements['task-title'].value='Denied task';denied.elements['task-consent'].checked=true;
+ denied.intercept(({path})=>path.startsWith('/api/tasks/create')?Response.json({error:'Task creation denied'},{status:403}):undefined);
+ await denied.submit();denied.elements['task-title'].value='Edited after denial';const before=denied.requests.filter(r=>r.body).length;await denied.submit();
+ assert.equal(denied.requests.filter(r=>r.body).length,before+1);assert.equal(denied.elements['task-recovery'].hidden,true);
+
+ const uncertain=await client();uncertain.elements['task-title'].value='Original uncertain task';uncertain.elements['task-consent'].checked=true;
+ uncertain.intercept(({path})=>{if(path.startsWith('/api/tasks/create'))throw Error('response lost after commit');});await uncertain.submit();
+ uncertain.intercept(({path})=>path.startsWith('/api/tasks/create')?Response.json({error:'Task creation denied on retry'},{status:403}):undefined);await uncertain.submit();
+ assert.equal(uncertain.elements['task-recovery'].hidden,false);uncertain.elements['task-title'].value='Edited uncertain task';const count=uncertain.requests.length;
+ await uncertain.submit();assert.equal(uncertain.requests.length,count);assert.match(uncertain.elements['task-status'].textContent,/recover/);
 });
 
 test('refresh recovers failed initial identity lookup and restores the adult audience option once',async()=>{
