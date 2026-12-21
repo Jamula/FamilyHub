@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import {mkdtemp, mkdir, writeFile, readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {readFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
 import {buildAssets} from '../scripts/build-assets.mjs';
 
-const committedAssets = readFileSync(new URL('../src/assets.js', import.meta.url), 'utf8');
+const checkoutAssetsUrl = new URL('../src/assets.js', import.meta.url);
 const publicFiles = ['benefits.js', 'tasks.js', 'guide.html', 'feedback-capture.js', 'access-check.html', 'access-check.js', 'index.html', 'app.js', 'feedback.js', 'browser-errors.js', 'style.css', 'sw.js', 'manifest.webmanifest', 'icon.svg', 'benefits.html', 'private-benefits.js', 'benefits.css', 'parking.html', 'parking.js'];
 
 function rootUrl(dir) {
@@ -26,13 +27,22 @@ async function fixture(marker) {
  return dir;
 }
 
-test('importing the asset builder does not replace the committed placeholder', () => {
- assert.equal(readFileSync(new URL('../src/assets.js', import.meta.url), 'utf8'), committedAssets);
- assert.match(committedAssets, /Run npm run build before serving the Worker/);
+test('importing the asset builder does not change the existing asset module', () => {
+ const before = readFileSync(checkoutAssetsUrl);
+ const builderUrl = new URL('../scripts/build-assets.mjs', import.meta.url).href;
+ const imported = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(builderUrl)});`], {
+  cwd: fileURLToPath(new URL('..', import.meta.url)),
+  encoding: 'utf8',
+  timeout: 20000
+ });
+ assert.ifError(imported.error);
+ assert.equal(imported.status, 0, imported.stderr);
+ assert.deepEqual(readFileSync(checkoutAssetsUrl), before);
 });
 
 test('asset generation copies vendor files and serves only declared public routes', async () => {
  const [left, right] = await Promise.all([fixture('left'), fixture('right')]);
+ const checkoutBefore = readFileSync(checkoutAssetsUrl);
  await Promise.all([
   buildAssets({root: rootUrl(left), writeVersion: async () => 'left-version'}),
   buildAssets({root: rootUrl(right), writeVersion: async () => 'right-version'})
@@ -50,7 +60,7 @@ test('asset generation copies vendor files and serves only declared public route
  assert.match(canvas, /left-canvas/);
  assert.equal(leftModule.asset({url: 'http://hub.test/missing'}).status, 404);
  assert.equal(await readFile(path.join(left, 'public', 'vendor', 'html2canvas-LICENSE.txt'), 'utf8'), 'left-license');
- assert.equal(readFileSync(new URL('../src/assets.js', import.meta.url), 'utf8'), committedAssets);
+ assert.deepEqual(readFileSync(checkoutAssetsUrl), checkoutBefore);
 });
 
 test('copy and public-read failures reject before writing the asset module', async () => {
