@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+const browserErrorsFile=fileURLToPath(new URL('../public/browser-errors.js',import.meta.url));
 const source=await readFile(new URL('../public/browser-errors.js',import.meta.url),'utf8');
 const html=await readFile(new URL('../public/index.html',import.meta.url),'utf8');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
@@ -14,7 +16,7 @@ async function client(stored='false',values){
  }
  let respond=async()=>({ok:true,json:async()=>({requestId:'123e4567-e89b-42d3-a456-426614174000'})});
  const settings=new Element(),sandbox={document:{getElementById:id=>id==='view-settings'?settings:elements[id],createElement:()=>new Element(),createTextNode:text=>String(text),querySelector:()=>({dataset:{view:'chat'}})},window:{addEventListener(name,fn){listeners[name]=fn;}},localStorage:{getItem:key=>values.get(key)||null,setItem:(key,value)=>values.set(key,value)},fetch:async(url,options)=>{requests.push({url,options});return respond();}};
- vm.runInNewContext(source,sandbox);
+ vm.runInNewContext(source,sandbox,{filename:browserErrorsFile});
  return {elements,listeners,requests,values,setResponse:fn=>{respond=fn;}};
 }
 test('browser reporting is off by default and requires a device-level opt-in',async()=>{

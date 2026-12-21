@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+const appFile=fileURLToPath(new URL('../public/app.js',import.meta.url));
 
 const app=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
 const html=await readFile(new URL('../public/index.html',import.meta.url),'utf8');
@@ -31,7 +33,7 @@ async function client(person={name:'Owner',role:'owner',aiEnabled:true},initialI
   const overridden=await intercept?.(entry)||await initialIntercept?.(entry);if(overridden)return overridden;
   const route=u.pathname.slice(5);return response(route==='me'?currentPerson:route==='google/status'?{configured:false,connected:false}:route==='messages'?messages[entry.room]:route==='approvals'?approvals[entry.room]:[]);
  }};
- vm.runInNewContext(app+'\n;globalThis.hooks={refresh,calendarBoundary,listRecords,getRoom:()=>room};',sandbox);
+ vm.runInNewContext(app+'\n;globalThis.hooks={refresh,calendarBoundary,listRecords,getRoom:()=>room};',sandbox,{filename:appFile});
  for(let i=0;i<8;i++)await tick();
  return {elements,reminderNotice,document,tabs,listeners,intervals,requests,response,messages,approvals,hooks:sandbox.hooks,setIntercept(fn){intercept=fn;},setPerson(value){currentPerson=value;},draft(text){elements.content.value=text;elements.content.events.input();},switchRoom:room=>elements[room].onclick()};
 }

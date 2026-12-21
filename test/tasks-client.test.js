@@ -1,4 +1,5 @@
-import test from 'node:test';import assert from 'node:assert/strict';import vm from 'node:vm';import {readFile} from 'node:fs/promises';
+import test from 'node:test';import assert from 'node:assert/strict';import vm from 'node:vm';import {readFile} from 'node:fs/promises';import {fileURLToPath} from 'node:url';
+const tasksFile=fileURLToPath(new URL('../public/tasks.js',import.meta.url));
 const source=await readFile(new URL('../public/tasks.js',import.meta.url),'utf8'),tick=()=>new Promise(r=>setImmediate(r));
 async function client(role='owner',{initialFailure=false}={}){
  const elements={},all=[],requests=[],events=[];let intercept,revision=1;
@@ -11,7 +12,7 @@ async function client(role='owner',{initialFailure=false}={}){
  const sandbox={document:{getElementById:id=>elements[id],createElement:tag=>new E(tag),addEventListener(){},dispatchEvent(event){events.push(event);}},crypto,CustomEvent,navigator:{clipboard:{async writeText(){}}},Event,fetch:async(path,opt={})=>{
   const req={path,body:opt.body?JSON.parse(opt.body):undefined,options:opt};requests.push(req);const custom=await intercept?.(req);if(custom)return custom;
   if(path==='/api/me'){if(initialFailure){initialFailure=false;return Response.json({error:'temporarily unavailable'},{status:503});}return Response.json(owner);}if(path.startsWith('/api/tasks/options'))return Response.json(options);if(path.startsWith('/api/tasks/create'))return Response.json({...task,id:req.body.id}, {status:201});if(path.startsWith('/api/tasks/update')){revision++;return Response.json({...task,version:revision});}return Response.json({tasks:[],more:false});
- },AbortSignal:{timeout:()=>AbortSignal.timeout(10)}};vm.runInNewContext(source+'\n;globalThis.hooks=familyTaskUI;',sandbox);const settle=async()=>{for(let i=0;i<10;i++)await tick();};await settle();return {elements,all,requests,events,task,hooks:sandbox.hooks,intercept:fn=>{intercept=fn;},settle,async submit(){await elements['task-form'].onsubmit({preventDefault(){}});}};
+ },AbortSignal:{timeout:()=>AbortSignal.timeout(10)}};vm.runInNewContext(source+'\n;globalThis.hooks=familyTaskUI;',sandbox,{filename:tasksFile});const settle=async()=>{for(let i=0;i<10;i++)await tick();};await settle();return {elements,all,requests,events,task,hooks:sandbox.hooks,intercept:fn=>{intercept=fn;},settle,async submit(){await elements['task-form'].onsubmit({preventDefault(){}});}};
 }
 test('task creation requires audience consent, preserves failed draft/id, and confirms a saved report despite refresh failure',async()=>{
  const c=await client();c.elements['task-title'].value='My synthetic task';await c.submit();assert.equal(c.requests.some(r=>r.body),false);assert.match(c.elements['task-status'].textContent,/audience/);

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+const parkingFile=fileURLToPath(new URL('../public/parking.js',import.meta.url));
 import {catalog,now,report} from './parking-fixture.js';
 const source=readFileSync(new URL('../public/parking.js',import.meta.url),'utf8');
 const saved=()=>({id:crypto.randomUUID(),zoneCode:'50123',vehicleId:'sedan',status:'active',revision:3,startedAt:now,expiresAt:now+3600000,totalCostCents:450,currency:'USD'});
@@ -34,7 +36,7 @@ async function client({storage=new Map(),intercept,sessions=[]}={}){
    if(options.body)return Response.json({ok:true});
    return Response.json({sessions});
   }};
- await vm.runInNewContext('(async()=>{'+source+'\n})()',sandbox);
+ await vm.runInNewContext('(async()=>{'+source+'\n})()',sandbox,{filename:parkingFile});
  function fill(){
   const body=report();
   for(const [id,value] of Object.entries({'parking-zone':body.zoneCode,'parking-vehicle':body.vehicleId,'parking-buy-minutes':'60','parking-duration':'60','parking-start':body.startedAt,'parking-expiry':body.expiresAt,'parking-amount':'450','parking-currency':'USD'}))elements[id].value=value;
