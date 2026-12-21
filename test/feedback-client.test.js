@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+const feedbackFile=fileURLToPath(new URL('../public/feedback.js',import.meta.url));
 const html=await readFile(new URL('../public/index.html',import.meta.url),'utf8');
-const source=(await readFile(new URL('../public/feedback.js',import.meta.url),'utf8')).replace(/^import \{captureFeedbackPage\} from '.\/feedback-capture\.js';\r?\n/,'');
+const source=(await readFile(feedbackFile,'utf8')).replace(/^import \{captureFeedbackPage\} from '\.\/feedback-capture\.js';/,'/* vm harness injects captureFeedbackPage */');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 async function client({capture=async()=>null,autoOpen=true}={}){
  const elements={},requests=[],objects=[],events=[];let intercept;
@@ -28,7 +30,7 @@ async function client({capture=async()=>null,autoOpen=true}={}){
   if(url.includes('/report?id='))return Response.json({id:url.split('=')[1],title:'Synthetic',details:'Safe',reporter:'Iyanah',state:'pending',context:'chat',hasScreenshot:false});
   return Response.json({reports:[],nextCursor:null});
  }};
- vm.runInNewContext(source+'\n;globalThis.hooks={prepareFeedback,openFeedback,feedbackRun,clearFeedbackPreview,getDraft:()=>feedbackDraft,showFeedbackReport,listFeedback,getId:()=>feedbackId,getPage:()=>feedbackPage};',sandbox);
+ vm.runInNewContext(source+'\n;globalThis.hooks={prepareFeedback,openFeedback,feedbackRun,clearFeedbackPreview,getDraft:()=>feedbackDraft,showFeedbackReport,listFeedback,getId:()=>feedbackId,getPage:()=>feedbackPage};',sandbox,{filename:feedbackFile});
  if(autoOpen)await sandbox.hooks.openFeedback();
  return {elements,requests,objects,events,hooks:sandbox.hooks,setIntercept:fn=>{intercept=fn;},async settle(){for(let i=0;i<6;i++)await tick();}};
 }

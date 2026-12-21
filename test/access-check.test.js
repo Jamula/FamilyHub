@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
+const accessCheckFile=fileURLToPath(new URL('../public/access-check.js',import.meta.url));
 const source=await readFile(new URL('../public/access-check.js',import.meta.url),'utf8');
 function harness(person={id:'cyrus',role:'owner'},override){
  class Element{constructor(){this.children=[];this.textContent='';}append(node){this.children.push(node);}replaceChildren(){this.children=[];}}
@@ -12,7 +14,7 @@ function harness(person={id:'cyrus',role:'owner'},override){
   const denied=(path.includes('parents')&&person.role==='child')||(!path.includes('messages')&&person.role!=='owner');
   return {status:denied?403:200,headers:new Headers({'content-type':'application/json'}),body:{cancel:async()=>cancelled.push(path)},json(){throw Error('Private JSON must not be read');},text(){throw Error('Private text must not be read');}};
  };
- vm.runInNewContext(source,{document:{getElementById:id=>elements[id],createElement:()=>new Element()},fetch,AbortSignal});
+ vm.runInNewContext(source,{document:{getElementById:id=>elements[id],createElement:()=>new Element()},fetch,AbortSignal},{filename:accessCheckFile});
  return {elements,requests,cancelled,run:()=>elements['run-check'].onclick()};
 }
 test('access checks require a click and discard every private response for all roles',async()=>{
